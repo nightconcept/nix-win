@@ -245,8 +245,15 @@ fn a_link_is_refused_and_what_it_leads_to_stays() {
 
     let strict = LiveRegistry::below(&key.0).refusing_links();
     let refused = strict.set(&link, "Value", &RawValue::dword(2)).unwrap_err();
-    assert!(refused.to_string().contains("is a link to"), "{refused:#}");
+    assert!(
+        format!("{refused:#}").contains("is a link to"),
+        "{refused:#}"
+    );
+    let below = link.below("Made\\Deeper");
+    assert!(strict.set(&below, "Value", &RawValue::dword(2)).is_err());
+    assert!(!plain.key_exists(&target.below("Made")).unwrap());
     assert!(strict.delete_value(&link, "Value").is_err());
+    assert!(strict.delete_key_if_empty(&link).is_err());
     assert_eq!(
         plain.get(&target, "Value").unwrap(),
         Some(RawValue::dword(1))
@@ -255,6 +262,9 @@ fn a_link_is_refused_and_what_it_leads_to_stays() {
     strict.delete_value(&target, "Value").unwrap();
     strict.delete_key_if_empty(&target).unwrap();
     assert!(!plain.key_exists(&target).unwrap());
+    let deep = target.below("Made\\Deeper");
+    strict.set(&deep, "Value", &RawValue::dword(4)).unwrap();
+    assert_eq!(plain.get(&deep, "Value").unwrap(), Some(RawValue::dword(4)));
 }
 
 #[test]

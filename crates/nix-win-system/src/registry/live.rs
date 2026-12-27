@@ -1,16 +1,18 @@
 use anyhow::{Context, Result, bail};
 use windows::Wdk::System::Registry::{
-    KeyNameInformation, KeyValuePartialInformation, NtQueryKey, NtQueryValueKey, NtSetValueKey,
+    KeyNameInformation, KeyValuePartialInformation, NtDeleteKey, NtQueryKey, NtQueryValueKey,
+    NtSetValueKey,
 };
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, HANDLE,
     STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
     WIN32_ERROR,
 };
+use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
-    KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, RegCloseKey, RegCreateKeyExW,
-    RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_READ,
+    KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryInfoKeyW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -72,6 +74,14 @@ impl LiveRegistry {
 
     fn open(&self, key: &Key, access: REG_SAM_FLAGS) -> windows::core::Result<Option<Open>> {
         let (root, path) = self.locate(key);
+        Self::open_at(root, &path, access)
+    }
+
+    fn open_at(
+        root: HKEY,
+        path: &str,
+        access: REG_SAM_FLAGS,
+    ) -> windows::core::Result<Option<Open>> {
         let mut opened = HKEY::default();
         // SAFETY: the strings and `opened` outlive the call.
         let error = unsafe {
@@ -95,23 +105,81 @@ impl LiveRegistry {
             .with_context(|| format!("open {key}"))
     }
 
-    /// Check on the open handle, so that nothing can change between this check and the write.
     fn check_link(&self, opened: &Open, key: &Key) -> Result<()> {
+        let (root, path) = self.locate(key);
+        self.check_link_at(opened, root, &path)
+    }
+
+    // What is changed afterwards is changed through the same handle: another process can put a link
+    // at the path in the meantime.
+    fn check_link_at(&self, opened: &Open, root: HKEY, path: &str) -> Result<()> {
         if !self.refuse_links {
             return Ok(());
         }
-        let (root, path) = self.locate(key);
         let wanted = if root == HKEY_LOCAL_MACHINE {
             format!("\\REGISTRY\\MACHINE\\{path}")
         } else {
             format!("\\REGISTRY\\USER\\{}\\{path}", own_sid()?)
         };
-        let actual = full_name(opened).with_context(|| format!("look up {key}"))?;
+        let actual = full_name(opened).with_context(|| format!("look up {wanted}"))?;
         if fold(&actual) != fold(&wanted) {
-            bail!("{key} is a link to {actual}; left alone");
+            bail!("{wanted} is a link to {actual}; left alone");
         }
         Ok(())
     }
+
+    fn open_or_create(&self, key: &Key) -> Result<Open> {
+        const WRITE: REG_SAM_FLAGS = REG_SAM_FLAGS(KEY_SET_VALUE.0 | KEY_QUERY_VALUE.0);
+        if let Some(opened) = self.open(key, WRITE)? {
+            self.check_link(&opened, key)?;
+            return Ok(opened);
+        }
+        let (root, path) = self.locate(key);
+        let ends = path.match_indices('\\').map(|(at, _)| at);
+        let ends: Vec<usize> = ends.chain([path.len()]).collect();
+        let mut above = None;
+        let mut missing = 0;
+        for (index, end) in ends.iter().enumerate().rev() {
+            let found = Self::open_at(root, &path[..*end], KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE)?;
+            if let Some(found) = found {
+                self.check_link_at(&found, root, &path[..*end])?;
+                (above, missing) = (Some(found), index + 1);
+                break;
+            }
+        }
+        for index in missing..ends.len() {
+            let start = index.checked_sub(1).map_or(0, |before| ends[before] + 1);
+            let parent = above.as_ref().map_or(root, |open: &Open| open.0);
+            let made = create(
+                parent,
+                &path[start..ends[index]],
+                WRITE | KEY_CREATE_SUB_KEY,
+            )?;
+            self.check_link_at(&made, root, &path[..ends[index]])?;
+            above = Some(made);
+        }
+        above.context("a registry key has no name")
+    }
+}
+
+fn create(parent: HKEY, name: &str, access: REG_SAM_FLAGS) -> Result<Open> {
+    let mut made = HKEY::default();
+    // SAFETY: the parent is open, and the name and `made` outlive the call.
+    let error = unsafe {
+        RegCreateKeyExW(
+            parent,
+            &HSTRING::from(name),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            access | KEY_WOW64_64KEY,
+            None,
+            &mut made,
+            None,
+        )
+    };
+    error.ok()?;
+    Ok(Open(made))
 }
 
 /// Windows links `CurrentControlSet` to a numbered set, and shares some keys between the views.
@@ -200,25 +268,9 @@ impl Registry for LiveRegistry {
     }
 
     fn set(&self, key: &Key, name: &str, value: &RawValue) -> Result<()> {
-        let (root, path) = self.locate(key);
-        let mut opened = HKEY::default();
-        // SAFETY: the strings and `opened` outlive the call.
-        let error = unsafe {
-            RegCreateKeyExW(
-                root,
-                &HSTRING::from(path),
-                None,
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
-                None,
-                &mut opened,
-                None,
-            )
-        };
-        check(error, || format!("open {key} to write"))?;
-        let opened = Open(opened);
-        self.check_link(&opened, key)?;
+        let opened = self
+            .open_or_create(key)
+            .with_context(|| format!("open {key} to write"))?;
         let mut wide: Vec<u16> = name.encode_utf16().collect();
         // `RegSetValueExW` looks past the data for a NUL and stores it too, so it can't put back a
         // string that had none.
@@ -260,7 +312,10 @@ impl Registry for LiveRegistry {
     }
 
     fn delete_key_if_empty(&self, key: &Key) -> Result<()> {
-        let Some(opened) = self.open_to_read(key)? else {
+        let opened = self
+            .open(key, KEY_READ | REG_SAM_FLAGS(DELETE.0))
+            .with_context(|| format!("open {key} to delete it"))?;
+        let Some(opened) = opened else {
             return Ok(());
         };
         self.check_link(&opened, key)?;
@@ -286,11 +341,9 @@ impl Registry for LiveRegistry {
         if keys + values > 0 {
             return Ok(());
         }
-        drop(opened);
-        let (root, path) = self.locate(key);
-        // SAFETY: the path outlives the call.
-        let error = unsafe { RegDeleteKeyExW(root, &HSTRING::from(path), KEY_WOW64_64KEY.0, None) };
-        check(error, || format!("delete {key}"))
+        // SAFETY: the handle is open until `opened` drops.
+        let status = unsafe { NtDeleteKey(HANDLE(opened.0.0)) };
+        status.ok().with_context(|| format!("delete {key}"))
     }
 
     fn list(&self, key: &Key) -> Result<Option<Listing>> {
