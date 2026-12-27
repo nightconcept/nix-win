@@ -11,7 +11,7 @@ use crate::kinds::{Appliers, Comparison};
 use crate::nova::{NovaNix, OVERRIDE};
 use crate::packages::{self, Goal, Packages, Updated, Wanted};
 use crate::plan::{Built, Entry, Plan, pc_file};
-use crate::run_lock::RunLock;
+use crate::run_lock::{Held, RunLock};
 
 /// Names another cache folder, for tests and development.
 pub const CACHE_OVERRIDE: &str = "NIX_WIN_CACHE";
@@ -54,6 +54,7 @@ pub struct Session<'a> {
     environment: Environment,
     appliers: Appliers,
     nova: NovaNix,
+    lock: RunLock,
     say: &'a dyn Fn(&str),
 }
 
@@ -66,6 +67,7 @@ impl<'a> Session<'a> {
         let mut nova = NovaNix::find(&environment.cache, environment.nova_nix.clone(), say)?;
         nova.show_trace = environment.show_trace;
         Ok(Self {
+            lock: RunLock::new(&environment.cache),
             environment,
             appliers,
             nova,
@@ -122,11 +124,16 @@ impl<'a> Session<'a> {
         self.with_packages(|packages| packages.update_versions(&evaluated, &flake.dir))?
     }
 
+    /// The only way a command takes the lock. One that holds it can call the others.
+    pub fn hold_lock(&self) -> Result<Held> {
+        self.lock.hold(self.say)
+    }
+
     fn with_packages<T>(&self, work: impl FnOnce(&Packages) -> T) -> Result<T> {
         let cache = &self.environment.cache;
-        let lock = RunLock::take(cache, self.say)?;
+        let held = self.hold_lock()?;
         let var = |name: &str| std::env::var(name).ok();
-        Ok(work(&Packages::new(cache, &SystemRunner, &var, &lock)))
+        Ok(work(&Packages::new(cache, &SystemRunner, &var, &held)))
     }
 
     /// Every change a switch would make, as text.
@@ -251,4 +258,29 @@ fn indented(text: &str) -> String {
         .lines()
         .map(|line| format!("  {line}\n"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_that_holds_the_lock_can_call_one_that_needs_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let nova = temp.path().join("nova-nix.exe");
+        std::fs::write(&nova, "").unwrap();
+        let environment = Environment {
+            cache: temp.path().join("cache"),
+            nova_nix: Some(nova),
+            computer: "pc".into(),
+            profile: None,
+            show_trace: false,
+        };
+        let say = |text: &str| panic!("{text}");
+        let session = Session::new(environment, Appliers::standard(), &say).unwrap();
+        let _held = session.hold_lock().unwrap();
+        session
+            .with_packages(|_| session.with_packages(|_| ()).unwrap())
+            .unwrap();
+    }
 }

@@ -28,7 +28,7 @@ use nix_win_packages::{
     Action, Activation, Change, Manager, Plan, Problem, Report, Runner, npm, redact, scoop, winget,
 };
 
-use crate::run_lock::RunLock;
+use crate::run_lock::Held;
 
 pub use nix_win_packages::AppRecord;
 pub use versions::Updated;
@@ -146,7 +146,7 @@ impl<'a> Packages<'a> {
         cache: &Path,
         runner: &'a dyn Runner,
         var: &'a dyn Fn(&str) -> Option<String>,
-        _held: &'a RunLock,
+        _held: &'a Held,
     ) -> Self {
         Self {
             runner,

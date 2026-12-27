@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::plan::{Entry, Level};
+use crate::run_lock::RunLock;
 
 fn entry(kind: &str, value: Value) -> Entry {
     Entry {
@@ -320,8 +321,8 @@ impl Pc {
             _ => None,
         };
         let cache = self.path("cache");
-        let lock = RunLock::take(&cache, &|_| {}).unwrap();
-        work(&Packages::new(&cache, self, &var, &lock))
+        let held = RunLock::new(&cache).hold(&|_| {}).unwrap();
+        work(&Packages::new(&cache, self, &var, &held))
     }
 
     fn compare(&self, entries: &[Entry], goal: Goal) -> Changes {

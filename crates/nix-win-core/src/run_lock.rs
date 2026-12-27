@@ -1,23 +1,45 @@
+use std::cell::RefCell;
 use std::fs::{File, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 
 use anyhow::{Context, Result};
 
-/// Held while win-rebuild reads or changes what another run must not touch meanwhile. Windows gives it
-/// back when the process ends, however that happens.
-pub struct RunLock(#[allow(dead_code)] File);
+/// Keeps other runs away while win-rebuild reads or changes what two must not touch at once.
+///
+/// A run makes one, and everything in it that needs the lock calls [`hold`](Self::hold). So a command can
+/// hold it and call another that does too.
+pub struct RunLock {
+    path: PathBuf,
+    held: RefCell<Weak<File>>,
+}
+
+/// The lock is given back when the last of these is dropped. Windows does it when the process ends, however
+/// that happens.
+pub struct Held(#[allow(dead_code)] Rc<File>);
 
 impl RunLock {
-    /// Waits for another run of this user, and says so.
-    pub fn take(cache: &Path, say: &dyn Fn(&str)) -> Result<Self> {
-        let path = cache.join("lock");
+    pub fn new(cache: &Path) -> Self {
+        Self {
+            path: cache.join("lock"),
+            held: RefCell::default(),
+        }
+    }
+
+    /// Waits for another run of this user, and says so. Doesn't wait when this run holds it already.
+    pub fn hold(&self, say: &dyn Fn(&str)) -> Result<Held> {
+        if let Some(file) = self.held.borrow().upgrade() {
+            return Ok(Held(file));
+        }
         let lock = || -> std::io::Result<File> {
-            std::fs::create_dir_all(cache)?;
+            if let Some(folder) = self.path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
             let file = File::options()
                 .create(true)
                 .truncate(false)
                 .write(true)
-                .open(&path)?;
+                .open(&self.path)?;
             match file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
@@ -28,9 +50,10 @@ impl RunLock {
             }
             Ok(file)
         };
-        Ok(Self(lock().with_context(|| {
-            format!("failed to lock {}", path.display())
-        })?))
+        let file = lock().with_context(|| format!("failed to lock {}", self.path.display()))?;
+        let file = Rc::new(file);
+        self.held.replace(Rc::downgrade(&file));
+        Ok(Held(file))
     }
 }
 
@@ -42,23 +65,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_second_run_waits_for_the_first() {
+    fn a_second_run_waits_until_the_first_has_let_go_everywhere() {
         let cache = tempfile::tempdir().unwrap();
-        let first = RunLock::take(cache.path(), &|_| panic!("nothing to wait for")).unwrap();
+        let first = RunLock::new(cache.path());
+        // Waiting for itself would never end.
+        let hold = || first.hold(&|_| panic!("nothing to wait for")).unwrap();
+        let outer = hold();
+        let inner = hold();
         let (send, events) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let send = send;
                 let said = send.clone();
-                let _second =
-                    RunLock::take(cache.path(), &move |_| said.send("waits").unwrap()).unwrap();
+                let second = RunLock::new(cache.path());
+                let _held = second.hold(&move |_| said.send("waits").unwrap()).unwrap();
                 send.send("has it").unwrap();
             });
             assert_eq!(events.recv().unwrap(), "waits");
+            drop(outer);
             let early = events.recv_timeout(Duration::from_millis(100));
             assert!(early.is_err(), "{early:?}");
-            drop(first);
+            drop(inner);
             assert_eq!(events.recv().unwrap(), "has it");
         });
+        drop(hold());
     }
 }
