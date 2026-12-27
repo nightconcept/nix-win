@@ -9,7 +9,7 @@ impl TestKey {
     pub fn new() -> Self {
         let name = tempfile::Builder::new().rand_bytes(12).tempfile().unwrap();
         let name = name.path().file_name().unwrap().to_string_lossy();
-        Self(format!("Software\\nix-win-test\\{}", &name[4..]))
+        Self(format!("Software\\nix-win-test-{}", &name[4..]))
     }
 
     fn pc(&self) -> Pc {
@@ -22,16 +22,15 @@ impl TestKey {
 
 impl Drop for TestKey {
     fn drop(&mut self) {
-        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW, RegDeleteTreeW};
-        use windows::core::{HSTRING, w};
-        assert!(self.0.starts_with("Software\\nix-win-test\\"));
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+        use windows::core::HSTRING;
+        assert!(self.0.starts_with("Software\\nix-win-test-"));
         for link in ["Link", "Policies\\Link"] {
             links::delete(&format!("{}\\HKCU\\Software\\{link}", self.0));
         }
-        // SAFETY: the strings outlive the calls, which only delete below the test key.
+        // SAFETY: the string outlives the call, which deletes only the test key.
         unsafe {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(self.0.as_str()));
-            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, w!("Software\\nix-win-test"));
         }
     }
 }
@@ -179,6 +178,22 @@ fn apply_then_undo_gives_back_any_value_in_the_real_registry() {
         let key = TestKey::new();
         apply_and_undo(&key.pc(), seed);
     }
+}
+
+#[test]
+fn test_keys_that_come_and_go_at_once_leave_each_other_alone() {
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    let key = TestKey::new();
+                    let registry = LiveRegistry::below(&key.0);
+                    let made = Key::parse("HKCU\\Software\\A").unwrap();
+                    registry.set(&made, "", &RawValue::dword(1)).unwrap();
+                }
+            });
+        }
+    });
 }
 
 #[test]

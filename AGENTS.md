@@ -16,7 +16,7 @@ How it fits together, the plan format and how to add a kind: [docs/architecture.
   variables, Path and most HKCU values through `nova-nix pc`. nix-win applies the rest.
 - Take no code from other Windows Nix tools (winpkgs, nix-windows): they have no licence. Yuki
   (`~/git/yuki`, MIT, ours) is the source to copy from.
-- Tests never touch the real PC: temporary folders, `HKCU\Software\nix-win-test\<random>`, fake package
+- Tests never touch the real PC: temporary folders, `HKCU\Software\nix-win-test-<random>`, fake package
   managers, dry runs. No test installs, removes, elevates, restarts Explorer or writes outside those.
 - `win-rebuild switch` is never run against this PC by an agent. Only Danny starts the first real switch.
 - Never print credentials, tokens or remote URLs that hold them.
