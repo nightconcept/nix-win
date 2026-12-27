@@ -471,6 +471,9 @@ impl Engine<'_> {
             ));
         }
         let state = &mut open.state;
+        let back = matches!(target, Target::Generation(number)
+            if state.current.is_some_and(|current| number < current)
+                || state.unfinished_rollback() == Some(number));
         let number = match (target, state.current) {
             (Target::Generation(number), _) => number,
             (Target::Config, Some(current)) if state.generation(current)?.plan == plan => current,
@@ -494,6 +497,7 @@ impl Engine<'_> {
         state.explorer |= changes.explorer;
         state.runs.push(Run {
             generation: number,
+            back,
             apps_done: false,
             apps: None,
         });

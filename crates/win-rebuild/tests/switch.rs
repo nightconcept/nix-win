@@ -139,6 +139,12 @@ impl Bench {
         shown(&output)
     }
 
+    // As an editor that lets others read the file, but not replace it.
+    fn hold(&self, name: &str) -> std::fs::File {
+        let mut open = std::fs::File::options();
+        open.read(true).share_mode(1).open(self.at(name)).unwrap()
+    }
+
     fn binary(&self, name: &str, hex: &str) -> Value {
         let value = json!({ "type": "binary", "value": hex });
         self.registry(name, value)
@@ -288,9 +294,7 @@ fn an_edit_after_a_switch_that_failed_is_not_lost() {
             bench.fails(&["switch"]);
             std::fs::remove_file(bench.at("nova-nix-fails")).unwrap();
         } else {
-            // As an editor that lets others read the file, but not replace it.
-            let mut open = std::fs::File::options();
-            let open = open.read(true).share_mode(1).open(bench.at("f")).unwrap();
+            let open = bench.hold("f");
             bench.fails(&["switch"]);
             drop(open);
         }
@@ -304,6 +308,25 @@ fn an_edit_after_a_switch_that_failed_is_not_lost() {
         assert_eq!(read(&kept.next().unwrap().unwrap().path()), "mine");
         bench.works(&["restore"]);
     }
+}
+
+#[test]
+fn a_rollback_that_did_not_finish_is_finished_by_the_next_one() {
+    let bench = bench();
+    for text in ["one", "two", "three"] {
+        bench.config(json!([bench.file("f", text)]));
+        bench.works(&["switch"]);
+    }
+    let open = bench.hold("f");
+    bench.fails(&["--rollback"]);
+    drop(open);
+    assert_eq!(read(&bench.at("f")), "three");
+    let said = bench.works(&["--rollback"]);
+    assert_eq!(read(&bench.at("f")), "two", "{said}");
+    assert!(said.contains("--switch-generation"), "{said}");
+    bench.works(&["--rollback"]);
+    assert_eq!(read(&bench.at("f")), "one");
+    bench.works(&["restore"]);
 }
 
 #[test]

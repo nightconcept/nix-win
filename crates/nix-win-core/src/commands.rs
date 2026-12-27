@@ -367,7 +367,15 @@ impl<'a> Session<'a> {
         let mut open = self.open()?;
         let number = match number {
             Some(number) => number,
-            None => open.state.before_current()?,
+            None => {
+                if let Some(number) = open.state.unfinished_rollback() {
+                    (self.say)(&format!(
+                        "The rollback to generation {number} didn't finish, so this finishes it. \
+                         To go further back, use --switch-generation NUMBER"
+                    ));
+                }
+                open.state.rollback_target()?
+            }
         };
         let built = Built::read(&store.plan_of(open.state.generation(number)?))?;
         self.switch_to(&mut open, &built, Target::Generation(number), force)

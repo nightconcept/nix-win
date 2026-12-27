@@ -63,6 +63,8 @@ pub struct Kept {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Run {
     pub generation: u64,
+    /// It went back from a later generation, or goes on with a run that did.
+    pub back: bool,
     /// The package managers did what this generation asks, or said what they couldn't.
     pub apps_done: bool,
     pub apps: Option<Value>,
@@ -92,8 +94,19 @@ impl State {
         self.settings.iter().find(|kept| kept.setting.key() == key)
     }
 
+    /// The generation that a rollback went to without finishing.
+    pub fn unfinished_rollback(&self) -> Option<u64> {
+        let run = self.runs.last().filter(|run| run.back)?;
+        let generation = self.generation(self.current?).ok()?;
+        let unfinished = generation.ended != Ended::Finished;
+        (unfinished && generation.number == run.generation).then_some(run.generation)
+    }
+
     /// The generation that `--rollback` goes to.
-    pub fn before_current(&self) -> Result<u64> {
+    pub fn rollback_target(&self) -> Result<u64> {
+        if let Some(number) = self.unfinished_rollback() {
+            return Ok(number);
+        }
         let current = self
             .current
             .context("no generation is current; name one with --switch-generation")?;
@@ -307,6 +320,7 @@ mod tests {
     fn state(runs: &[(u64, bool)]) -> State {
         let runs = runs.iter().enumerate().map(|(at, (generation, done))| Run {
             generation: *generation,
+            back: false,
             apps_done: *done,
             apps: Some(json!(at)),
         });
