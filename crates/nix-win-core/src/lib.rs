@@ -9,6 +9,7 @@ pub mod packages;
 pub mod plan;
 pub mod render;
 pub mod run_lock;
+pub mod state;
 pub mod wanted;
 
 pub mod redact {

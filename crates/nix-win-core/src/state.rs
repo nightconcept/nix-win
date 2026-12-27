@@ -1,0 +1,390 @@
+//! What nix-win remembers about this PC between two runs.
+
+use std::fs::{File, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use nix_win_system::{Record, Setting};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const VERSION: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct State {
+    version: u64,
+    pub generations: Vec<Generation>,
+    /// The generation this PC was last brought to, or was on the way to.
+    pub current: Option<u64>,
+    /// What win-rebuild set and hasn't put back, in the order it was first set.
+    pub settings: Vec<Kept>,
+    /// Each time a generation was applied, the oldest first.
+    pub runs: Vec<Run>,
+    /// nova-nix may hold settings of a generation.
+    pub nova_nix: bool,
+    /// Explorer has to restart before a change shows.
+    pub explorer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Generation {
+    pub number: u64,
+    /// Seconds since 1970.
+    pub made: u64,
+    /// The folder of its plan, below `plans`.
+    pub plan: String,
+    pub ended: Ended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Ended {
+    Unfinished,
+    Partial(Vec<String>),
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Kept {
+    pub option: String,
+    pub setting: Setting,
+    pub record: Record,
+    /// The PC had it as `setting` says when win-rebuild last looked. If it hasn't any more, someone
+    /// else changed it.
+    pub held: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Run {
+    pub generation: u64,
+    /// The package managers did what this generation asks, or said what they couldn't.
+    pub apps_done: bool,
+    pub apps: Option<Value>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            generations: Vec::new(),
+            current: None,
+            settings: Vec::new(),
+            runs: Vec::new(),
+            nova_nix: false,
+            explorer: false,
+        }
+    }
+}
+
+impl State {
+    pub fn generation(&self, number: u64) -> Result<&Generation> {
+        let found = self.generations.iter().find(|g| g.number == number);
+        found.with_context(|| format!("there is no generation {number}"))
+    }
+
+    pub fn kept(&self, key: &str) -> Option<&Kept> {
+        self.settings.iter().find(|kept| kept.setting.key() == key)
+    }
+
+    /// The generation that `--rollback` goes to.
+    pub fn before_current(&self) -> Result<u64> {
+        let current = self
+            .current
+            .context("no generation is current; name one with --switch-generation")?;
+        let older = self.generations.iter().map(|g| g.number);
+        older
+            .filter(|number| *number < current)
+            .max()
+            .with_context(|| format!("there is no generation before {current}"))
+    }
+
+    /// The records of the apps that came and went since a generation was last current. Those of a
+    /// rollback to it that didn't finish are among them.
+    pub fn apps_since(&self, generation: u64) -> Vec<Value> {
+        let of_it = |run: &Run| run.generation == generation;
+        let tries = self.runs.iter().rev().take_while(|run| of_it(run)).count();
+        let before = &self.runs[..self.runs.len() - tries];
+        let start = match self
+            .runs
+            .iter()
+            .rposition(|run| of_it(run) && run.apps_done)
+        {
+            Some(at) => at + 1,
+            None => match before.iter().rposition(of_it) {
+                Some(at) => at + 1,
+                None => before.len(),
+            },
+        };
+        let since = self.runs[start..].iter();
+        since.filter_map(|run| run.apps.clone()).collect()
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(text)?;
+        if value["version"] != VERSION {
+            bail!(
+                "it has the version {}, and this win-rebuild reads version {VERSION}",
+                value["version"]
+            );
+        }
+        Ok(serde_json::from_value(value)?)
+    }
+}
+
+pub fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
+}
+
+/// Where a state is written. Tests keep it in memory.
+pub trait Disk {
+    fn save(&self, state: &str) -> Result<()>;
+    /// Keep a copy of a file that is about to be replaced. Gives the path of the copy.
+    fn keep_replaced(&self, path: &Path, contents: &[u8]) -> Result<PathBuf>;
+}
+
+/// The folder of the state.
+#[derive(Debug, Clone)]
+pub struct Store {
+    folder: PathBuf,
+}
+
+/// A state that no other run can change.
+pub struct Open {
+    pub state: State,
+    saved: String,
+    disk: Box<dyn Disk>,
+}
+
+struct Locked {
+    folder: PathBuf,
+    // Windows gives it back when the process ends, however that happens.
+    _lock: File,
+}
+
+impl Store {
+    pub fn new(folder: PathBuf) -> Self {
+        Self { folder }
+    }
+
+    pub fn plans(&self) -> PathBuf {
+        self.folder.join("plans")
+    }
+
+    pub fn plan_of(&self, generation: &Generation) -> PathBuf {
+        self.plans().join(&generation.plan).join("plan.json")
+    }
+
+    /// The state to look at. Another run may be changing it.
+    pub fn read(&self) -> Result<State> {
+        let path = self.folder.join("state.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
+        };
+        State::parse(&text).with_context(|| format!("failed to read {}", path.display()))
+    }
+
+    /// The state to change. Waits for another run of this user, and says so.
+    pub fn open(&self, say: &dyn Fn(&str)) -> Result<Open> {
+        let path = self.folder.join("lock");
+        let lock = || -> std::io::Result<File> {
+            std::fs::create_dir_all(&self.folder)?;
+            let file = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    say("Waiting for another win-rebuild to finish");
+                    file.lock()?;
+                }
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+            Ok(file)
+        };
+        let lock = lock().with_context(|| format!("failed to lock {}", path.display()))?;
+        let disk = Locked {
+            folder: self.folder.clone(),
+            _lock: lock,
+        };
+        Open::new(self.read()?, Box::new(disk))
+    }
+}
+
+impl Disk for Locked {
+    fn save(&self, state: &str) -> Result<()> {
+        let path = self.folder.join("state.json");
+        let write = || -> Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(&self.folder)?;
+            file.write_all(state.as_bytes())?;
+            file.as_file().sync_all()?;
+            // A program that reads the file, such as a virus scanner, holds this up for a moment.
+            let mut wait = Duration::from_millis(20);
+            loop {
+                match file.persist(&path) {
+                    Ok(_) => return Ok(()),
+                    Err(e) if wait > Duration::from_secs(2) => return Err(e.error.into()),
+                    Err(e) => file = e.file,
+                }
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+        };
+        write().with_context(|| format!("failed to write {}", path.display()))
+    }
+
+    fn keep_replaced(&self, path: &Path, contents: &[u8]) -> Result<PathBuf> {
+        let folder = self.folder.join("replaced");
+        let name = path.file_name().context("not a file")?.to_string_lossy();
+        let mut number = 1;
+        let mut write = || -> std::io::Result<PathBuf> {
+            std::fs::create_dir_all(&folder)?;
+            loop {
+                let copy = folder.join(format!("{}-{number}-{name}", now()));
+                match File::create_new(&copy) {
+                    Ok(mut file) => {
+                        file.write_all(contents)?;
+                        file.sync_all()?;
+                        return Ok(copy);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        write().with_context(|| format!("failed to keep a copy of {}", path.display()))
+    }
+}
+
+impl Open {
+    pub fn new(state: State, disk: Box<dyn Disk>) -> Result<Self> {
+        Ok(Self {
+            saved: serde_json::to_string(&state)?,
+            state,
+            disk,
+        })
+    }
+
+    /// Write the state down if it changed. After an error nothing more may be changed on the PC.
+    pub fn save(&mut self) -> Result<()> {
+        let text = serde_json::to_string(&self.state)?;
+        if text != self.saved {
+            self.disk.save(&text)?;
+            self.saved = text;
+        }
+        Ok(())
+    }
+
+    pub fn keep_replaced(&self, path: &Path, contents: &[u8]) -> Result<PathBuf> {
+        self.disk.keep_replaced(path, contents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn state(runs: &[(u64, bool)]) -> State {
+        let runs = runs.iter().enumerate().map(|(at, (generation, done))| Run {
+            generation: *generation,
+            apps_done: *done,
+            apps: Some(json!(at)),
+        });
+        State {
+            runs: runs.collect(),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn a_rollback_gets_the_apps_since_its_generation_was_current() {
+        for (runs, to, since) in [
+            (&[(1, true), (2, true)][..], 1, json!([1])),
+            (&[(1, true), (2, true), (3, true)], 1, json!([1, 2])),
+            (&[(1, true), (2, true), (1, true), (3, true)], 1, json!([3])),
+            (
+                &[(1, true), (2, true), (1, true), (3, true)],
+                2,
+                json!([2, 3]),
+            ),
+            // A rollback that was ended is tried again, and one that finished isn't.
+            (&[(1, true), (2, true), (1, false)], 1, json!([1, 2])),
+            (&[(1, true), (2, true), (1, true)], 1, json!([])),
+            // The first try of the older generation didn't finish either.
+            (&[(1, false), (2, true)], 1, json!([1])),
+            (&[(1, false), (2, true), (1, false)], 1, json!([1, 2])),
+            (&[(1, false)], 1, json!([0])),
+        ] {
+            assert_eq!(json!(state(runs).apps_since(to)), since, "{runs:?} to {to}");
+        }
+    }
+
+    #[test]
+    fn a_state_is_saved_whole_and_a_newer_one_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("state"));
+        assert_eq!(store.read().unwrap(), State::default());
+        let say = |text: &str| panic!("{text}");
+        let mut open = store.open(&say).unwrap();
+        open.save().unwrap();
+        let path = temp.path().join("state/state.json");
+        assert!(!path.exists(), "nothing changed");
+        open.state.explorer = true;
+        open.state.current = Some(3);
+        open.save().unwrap();
+        assert_eq!(store.read().unwrap(), open.state);
+        let copies = [b"a", b"b"].map(|bytes| {
+            let copy = open.keep_replaced(Path::new("D:/x/f.txt"), bytes);
+            std::fs::read(copy.unwrap()).unwrap()
+        });
+        assert_eq!(copies, [b"a", b"b"]);
+        drop(open);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        for damaged in [
+            text.replace("\"version\":1", "\"version\":2"),
+            text.replace("\"explorer\"", "\"other\""),
+            text[..text.len() / 2].to_string(),
+            String::new(),
+        ] {
+            std::fs::write(&path, &damaged).unwrap();
+            assert!(store.open(&say).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn a_second_run_waits_and_then_sees_what_the_first_one_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().to_path_buf());
+        let mut first = store.open(&|_| panic!("nothing to wait for")).unwrap();
+        let (send, events) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let store = store.clone();
+            scope.spawn(move || {
+                let said = |_: &str| send.send(None).unwrap();
+                let second = store.open(&said).unwrap();
+                send.send(second.state.current).unwrap();
+            });
+            assert_eq!(events.recv().unwrap(), None);
+            first.state.current = Some(7);
+            first.save().unwrap();
+            drop(first);
+            assert_eq!(events.recv().unwrap(), Some(7));
+        });
+    }
+}
