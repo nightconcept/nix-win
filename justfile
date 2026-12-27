@@ -14,7 +14,7 @@ lint:
 
 # Runs the real nova-nix on example/. The first run downloads nixpkgs.
 e2e:
-    cargo test --package win-rebuild --test e2e --test e2e_packages -- --ignored
+    cargo test --package win-rebuild --test e2e --test e2e_packages --test e2e_system -- --ignored
 
 # Reads this PC's packages and settings and prints what differs; changes nothing.
 smoke:
