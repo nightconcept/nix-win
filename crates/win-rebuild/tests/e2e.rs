@@ -566,6 +566,27 @@ fn options_of_another_program_never_reach_powershells_command() {
 
 #[test]
 #[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn an_alias_with_arguments_passes_on_its_input() {
+    let settings = r#"
+        home.shellAliases = {
+          fs = "findstr /i";
+          findstr = "findstr /i";
+          sort = "sort -Unique";
+          up = "Sort-Object -Descending; Write-Output then";
+          both = "findstr /i x && Write-Output";
+          sorted = "sort.exe /r";
+        };
+    "#;
+    let code = "'Abc', 'xyz' | fs abc; 'Abc', 'xyz' | findstr abc; 'b', 'a', 'b' | sort; 1, 2 | up; 'X' | both yes; \
+                Set-Content file 'Abc', 'xyz'; fs abc file; sorted file; sort -InputObject 5; @() | sorted; 'end'";
+    assert_eq!(
+        session(settings, code),
+        "Abc\nAbc\na\nb\n2\n1\nthen\nX\nyes\nAbc\nxyz\nAbc\n5\nend\n"
+    );
+}
+
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
 fn an_alias_can_be_a_statement() {
     let settings = r#"
         programs.powershell.shellAliases = {

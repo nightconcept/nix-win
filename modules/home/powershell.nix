@@ -48,7 +48,13 @@ let
       lib.toLower command
     ) != null;
 
-  call = command: "${command} @args\n";
+  # A function gets what is piped to it in $input, and has to hand it on. Without that test, a
+  # program with nothing piped to it would get an empty input in place of the console.
+  call = command: ''
+    if ($MyInvocation.ExpectingInput) { $input | ${command} @args
+    } else { ${command} @args
+    }
+  '';
 
   optionsOf =
     command:

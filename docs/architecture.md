@@ -45,7 +45,8 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   skipped by `pwsh -Command` and scripts. An alias with the name of what it runs, such as `ls = "ls -Force"`, calls
   PowerShell's own command of that name (`powershell-names.nix`) when that has each option by its full name. With any other
   option, as in `cp -i` or `ls --color=auto`, it calls the program of that name on Path, and without one it gives an error
-  and runs nothing. Only `mkdir -p` works without a program.
+  and runs nothing. Only `mkdir -p` works without a program. What is piped to an alias with arguments goes on to its
+  command as text or objects, once all of it is there.
 - **Stale locks.** `flake.rs` compares flake.lock with flake.nix before the evaluation. A `follows` that an
   input's own flake may declare is checked after it, when that input is here.
 - **Output.** Everything is printed by `print_out` and `print_err` in `win-rebuild`'s `main.rs`, which take logins
