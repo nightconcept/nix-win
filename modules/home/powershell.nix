@@ -18,7 +18,16 @@ let
   # As a quoted text, code with a mistake in it fails alone. Written out, it would stop PowerShell
   # from reading any of the profile.
   block = text: "([scriptblock]::Create(${quote text}))";
-  run = text: lib.optionalString (text != "") ". ${block text}\n";
+
+  # A `throw` or a stray `break` would end the whole profile. Inside `try`, though, PowerShell
+  # ends the code at every error; the trap lets it go on after those that aren't a `throw`.
+  run =
+    text:
+    lib.optionalString (text != "") ''
+      do { try { . ${
+        block (text + "\ntrap { if ($_.Exception.WasThrownFromThrowStatement) { break } }")
+      } } catch { Write-Error -ErrorRecord $_ -ErrorAction Continue } } while ($false)
+    '';
 
   # An alias that is there already, such as PowerShell's own `gc`, would hide the function.
   removeAlias = name: "Remove-Alias -Name ${quote name} -Force -ErrorAction Ignore\n";
@@ -56,7 +65,9 @@ let
     option: names: lib.optional (lib.elem "" names) "${option} has an empty name";
 
   interactive =
-    lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases) + run cfg.interactiveShellInit;
+    lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases)
+    + run cfg.interactiveShellInit
+    + lib.concatMapStrings run cfg.hooks;
 
   # PowerShell reads the profile for `pwsh -Command` and `pwsh script.ps1` too, and has nothing
   # that tells them from a session someone types in.
@@ -84,6 +95,12 @@ in
     enable = lib.mkEnableOption "PowerShell 7, with a profile that nix-win owns whole";
     shellInit = code "PowerShell code for every session.";
     interactiveShellInit = code "PowerShell code for interactive sessions.";
+    hooks = mkOption {
+      type = types.listOf types.lines;
+      default = [ ];
+      internal = true;
+      description = "Code that runs after interactiveShellInit, each apart from the others.";
+    };
     shellAliases = mkOption {
       type = types.attrsOf types.str;
       default = { };

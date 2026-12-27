@@ -269,6 +269,17 @@ fn pwsh_output(path: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Programs whose hooks add their name and arguments to `$order`.
+fn fake_programs(dir: &Path) -> PathBuf {
+    let fakes = dir.join("fakes");
+    std::fs::create_dir(&fakes).unwrap();
+    for name in ["starship", "mise", "zoxide"] {
+        let hook = format!("@echo $global:order += '{name} %*'\r\n");
+        std::fs::write(fakes.join(format!("{name}.cmd")), hook).unwrap();
+    }
+    fakes
+}
+
 const PROFILE: &str = "Documents/PowerShell/Microsoft.PowerShell_profile.ps1";
 
 #[test]
@@ -289,7 +300,7 @@ fn the_powershell_profile_survives_every_value() {
               "it's ’[x]" = "param($a) \"‘$a’ 'q'\"";
               gc = "'mine'";
               late = "'here'";
-              wrong = "}\n'@ \" (";
+              wrong = "MISTAKE";
             };
             shellAliases = {
               "a' + (exit 9) + '" = "x";
@@ -297,7 +308,7 @@ fn the_powershell_profile_survives_every_value() {
               args = "Write-Output one";
               hostname = "hostname /?";
               cd = "late";
-              open = "'";
+              open = "late MISTAKE";
             };
           };
           programs.starship.enable = true;
@@ -310,15 +321,10 @@ fn the_powershell_profile_survives_every_value() {
     let text = value_of(&plan, "path", PROFILE)["text"].as_str().unwrap();
     assert!(!plan.to_string().contains("\"powershell\""));
 
-    let fakes = dir.path().join("fakes");
-    std::fs::create_dir(&fakes).unwrap();
-    for name in ["starship", "mise", "zoxide"] {
-        let hook = format!("@echo $global:order += '{name} %*'\r\n");
-        std::fs::write(fakes.join(format!("{name}.cmd")), hook).unwrap();
-    }
-    let profile = dir.path().join("profile.ps1");
-    std::fs::write(&profile, text).unwrap();
-    let profile = profile.display();
+    let fakes = fake_programs(dir.path());
+    let file = dir.path().join("profile.ps1");
+    std::fs::write(&file, text).unwrap();
+    let profile = file.display();
 
     let parse = format!(
         "$errors = $null; \
@@ -328,11 +334,16 @@ fn the_powershell_profile_survives_every_value() {
     assert_eq!(pwsh(&fakes, &["-Command", &parse]), "0 errors\n");
 
     let use_it = format!(
-        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; . '{profile}' 2>$null; $global:order; & 'HKLM:'; & \"it's `u{{2019}}[x]\" 1; gc; two; args two; cd; \
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; . '{profile}'; $global:order; & 'HKLM:'; & \"it's `u{{2019}}[x]\" 1; gc; two; args two; cd; \
          (Get-Command hostname).Definition; [bool](Get-Command wrong, open -ErrorAction Ignore); exit"
     );
-    let typed = pwsh(&fakes, &["-NoExit", "-Command", &use_it]);
-    let expected = [
+    let run = || {
+        let output = pwsh_output(&fakes, &["-NoExit", "-Command", &use_it]);
+        let typed = String::from_utf8(output.stdout).unwrap();
+        let typed: Vec<_> = typed.lines().map(String::from).collect();
+        (typed, String::from_utf8(output.stderr).unwrap())
+    };
+    let mut expected = [
         "init",
         "user",
         "starship init powershell --print-full-init",
@@ -346,22 +357,30 @@ fn the_powershell_profile_survives_every_value() {
         "two",
         "here",
         "& (Get-Command -Name 'hostname' -CommandType Application, Cmdlet, ExternalScript -TotalCount 1) /? @args",
-        "False",
+        "True",
     ];
-    assert_eq!(typed.lines().collect::<Vec<_>>(), expected);
+    let (typed, errors) = run();
+    assert_eq!(typed, expected);
+    assert_eq!(errors, "");
 
-    let script = pwsh(
+    let script = pwsh_output(
         &fakes,
         &[
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            &format!(
-                ". '{profile}' 2>$null; $global:order; late; [bool](Get-Alias g -ErrorAction Ignore)"
-            ),
+            &format!(". '{profile}'; $global:order; late; [bool](Get-Alias g -ErrorAction Ignore)"),
         ],
     );
-    assert_eq!(script, "init\nhere\nFalse\n");
+    let typed = String::from_utf8(script.stdout).unwrap();
+    assert_eq!(typed.lines().collect::<Vec<_>>(), ["init", "here", "False"]);
+    assert_eq!(String::from_utf8_lossy(&script.stderr), "");
+
+    std::fs::write(&file, text.replace("MISTAKE", "}\n\" (")).unwrap();
+    expected[expected.len() - 1] = "False";
+    let (typed, errors) = run();
+    assert_eq!(typed, expected, "{errors}");
+    assert_ne!(errors, "");
 }
 
 /// What `code` prints in a session whose profile has `settings`, and which has only Windows' own
@@ -413,6 +432,68 @@ fn any_name_makes_an_alias_or_function() {
 }
 
 #[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn hooks_load_whatever_the_users_code_does() {
+    let (dir, flake) = flake_with(
+        r#"
+        {
+          home.stateVersion = "26.11";
+          programs = {
+            powershell = {
+              enable = true;
+              shellInit = "SHELL_INIT";
+              interactiveShellInit = "INTERACTIVE";
+            };
+            starship.enable = true;
+            mise.enable = true;
+            zoxide.enable = true;
+          };
+        }
+        "#,
+    );
+    let plan = plan_of(&flake);
+    let text = value_of(&plan, "path", PROFILE)["text"].as_str().unwrap();
+    let fakes = fake_programs(dir.path());
+    let profile = dir.path().join("profile.ps1");
+    let ends = r#"$global:order += "before"; "#;
+    for (code, before, error) in [
+        ("return", true, ""),
+        ("throw \"mine\"", true, "mine"),
+        ("break", true, ""),
+        (
+            "$ErrorActionPreference = \"Stop\"; Get-Item nowhere",
+            true,
+            "nowhere",
+        ),
+        ("if (", false, "Missing condition"),
+    ] {
+        for place in ["SHELL_INIT", "INTERACTIVE"] {
+            let code = format!("{ends}{code}; $global:order += \"after\"");
+            let text = text.replace(place, &code);
+            let text = text.replace("SHELL_INIT", "").replace("INTERACTIVE", "");
+            std::fs::write(&profile, text).unwrap();
+            let typed = format!("$order = @(); . '{}'; $order; exit", profile.display());
+            let output = pwsh_output(&fakes, &["-NoExit", "-Command", &typed]);
+            let order = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+            let errors = String::from_utf8_lossy(&output.stderr);
+            let expected = format!(
+                "{}starship init powershell --print-full-init\nmise activate pwsh\nzoxide init powershell\n",
+                if before { "before\n" } else { "" }
+            );
+            assert_eq!(order, expected, "{place} {code}: {errors}");
+            assert!(errors.contains(error), "{error} in {errors}");
+            assert_eq!(errors.is_empty(), error.is_empty(), "{errors}");
+        }
+    }
+
+    let code = "nowhere; $global:order = @(\"went on\")";
+    let text = text.replace("INTERACTIVE", code).replace("SHELL_INIT", "");
+    std::fs::write(&profile, text).unwrap();
+    let typed = format!(". '{}'; $order[0]; exit", profile.display());
+    assert_eq!(pwsh(&fakes, &["-NoExit", "-Command", &typed]), "went on\n");
+}
+
+#[test]
 #[ignore = "needs the network and nixpkgs"]
 fn shell_hooks_are_turned_off_as_in_home_manager() {
     let profile = |settings: &str| {
@@ -442,7 +523,7 @@ fn shell_hooks_are_turned_off_as_in_home_manager() {
     };
     let text = profile("home.shell.enableShellIntegration = false;");
     assert!(
-        text.ends_with(" switch.\n. ([scriptblock]::Create('$a = 1'))\n"),
+        text.contains(" switch.\ndo { try { . ([scriptblock]::Create('$a = 1\n"),
         "{text}"
     );
     let text = profile(

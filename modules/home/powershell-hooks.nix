@@ -25,23 +25,29 @@ in
 
   # Starship replaces the prompt. The hooks of mise and zoxide wrap the one they find, so they
   # come after it, and zoxide asks to be last.
-  config.programs.powershell.interactiveShellInit = lib.mkMerge [
+  config.programs.powershell.hooks = lib.mkMerge [
     (lib.mkIf (starship.enable && starship.enablePowerShellIntegration) (
-      lib.mkOrder 1900 ''
-        if ($env:TERM -notin 'dumb', 'linux') {
-            Invoke-Expression (& starship init powershell --print-full-init | Out-String)
-        }
-      ''
+      lib.mkOrder 1900 [
+        ''
+          if ($env:TERM -notin 'dumb', 'linux') {
+              Invoke-Expression (& starship init powershell --print-full-init | Out-String)
+          }
+        ''
+      ]
     ))
     (lib.mkIf (mise.enable && mise.enablePowerShellIntegration && mise.package != null) (
-      lib.mkOrder 1950 ''
-        & mise activate pwsh | Out-String | Invoke-Expression
-      ''
+      lib.mkOrder 1950 [
+        ''
+          & mise activate pwsh | Out-String | Invoke-Expression
+        ''
+      ]
     ))
     (lib.mkIf (zoxide.enable && zoxide.enablePowerShellIntegration) (
-      lib.mkOrder 2000 ''
-        Invoke-Expression (& zoxide init powershell ${lib.concatStringsSep " " zoxide.options} | Out-String)
-      ''
+      lib.mkOrder 2000 [
+        ''
+          Invoke-Expression (& zoxide init powershell ${lib.concatStringsSep " " zoxide.options} | Out-String)
+        ''
+      ]
     ))
   ];
 }

@@ -39,8 +39,8 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   where it is. A file below an XDG folder with no location gets a note. VS Code, VSCodium, Cursor and Windsurf use
   Scoop's portable folder, unless their `package` is null and `scoop.apps` doesn't have them.
 - **The PowerShell profile** is a file entry made in `modules/home/powershell.nix`, below `xdg.userDirs.documents`. All
-  code in it is quoted, so a mistake fails alone. The hooks of starship, mise and zoxide (`powershell-hooks.nix`) have
-  `enablePowerShellIntegration`, as Home Manager has for its shells. Aliases, `interactiveShellInit` and the hooks are
+  code in it is quoted, and `shellInit`, `interactiveShellInit` and each hook run apart, so a mistake fails alone. The
+  hooks of starship, mise and zoxide (`powershell-hooks.nix`) have `enablePowerShellIntegration`, as Home Manager has for its shells. Aliases, `interactiveShellInit` and the hooks are
   skipped by `pwsh -Command` and scripts.
 - **Stale locks.** `flake.rs` compares flake.lock with flake.nix before the evaluation. A `follows` that an
   input's own flake may declare is checked after it, when that input is here.
