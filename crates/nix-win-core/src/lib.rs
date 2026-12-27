@@ -1,6 +1,9 @@
 pub mod fetch;
 pub mod flake;
+pub mod kinds;
 pub mod lock;
 pub mod nar;
 pub mod nova;
+pub mod plan;
 pub mod redact;
+pub mod render;
