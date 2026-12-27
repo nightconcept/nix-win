@@ -21,6 +21,7 @@
 //! Everything reaches Windows through the traits in [`Pc`]. `testing` has a PC in memory.
 
 mod app;
+mod child;
 pub mod elevate;
 mod environment;
 mod explorer;
@@ -47,6 +48,7 @@ pub mod pc;
 pub mod testing;
 
 pub use app::{Apps, DeprovisionApp, LiveApps, RemoveApp};
+pub use child::output_with_us;
 pub use environment::{Announcer, LiveAnnouncer, MachinePathEntry, MachineVariable, PathState};
 pub use explorer::{Explorer, LiveExplorer, NoExplorer, Restart, Shell, restart_explorer};
 pub use feature::{Features, LiveFeatures, OptionalFeature};

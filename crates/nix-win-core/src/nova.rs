@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail};
+use nix_win_system::output_with_us;
 use sha2::{Digest, Sha256};
 
 use crate::fetch::{Download, download, move_into_place};
@@ -90,7 +91,7 @@ impl NovaNix {
         if let Some(plan) = plan {
             command.arg(pc_file(plan));
         }
-        let output = command.output().with_context(|| self.not_started())?;
+        let output = output_with_us(&mut command).with_context(|| self.not_started())?;
         let text = String::from_utf8_lossy(&output.stdout);
         let text = format!("{text}{}", String::from_utf8_lossy(&output.stderr));
         if !output.status.success() {

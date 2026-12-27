@@ -5,6 +5,7 @@ use std::process::{Command, Output, Stdio};
 use anyhow::{Context, Result, bail};
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 
+use crate::child::output_with_us;
 use crate::environment::MACHINE;
 use crate::registry::{Key, LiveRegistry, Registry};
 use crate::script::program_files;
@@ -54,9 +55,7 @@ impl Tools {
     }
 
     pub fn run(&self, program: &str, args: &[&str]) -> Result<Output> {
-        self.command(system32()?.join(program))
-            .args(args)
-            .output()
+        output_with_us(self.command(system32()?.join(program)).args(args))
             .with_context(|| format!("start {program}"))
     }
 

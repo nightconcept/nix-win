@@ -120,6 +120,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   to come can't be taken back. Windows gives both locks back when a process ends, so a crash leaves none, and nothing
   goes by process numbers, which Windows uses again. `status`, `check` and `dry-activate` don't wait: they say that
   what they show may change. The locks are for one user; two users of a PC don't wait for each other.
+- **What win-rebuild and the administrator's step start** (nova-nix, scripts, Windows' own tools) Windows ends together
+  with them, so a kill leaves no writer behind. nova-nix takes back what a stopped run did at its next start. A program
+  that an activation script started goes on: nix-win doesn't know what it is for.
 - **An edit by someone else** is told from the records and the PC alone, however the last run ended: the value is not
   what nix-win last wrote, not the original, not what the last config asked for and not what is wanted now. A switch
   then refuses before it changes anything, and an undo leaves it and names it. What someone else writes after step 2,

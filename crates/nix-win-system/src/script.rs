@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
+use crate::child::status_with_us;
 use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, Registry};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
@@ -152,9 +153,8 @@ impl LiveScripts {
         // A file and not a pipe: a program the script leaves running would keep a pipe open.
         let printed = folder.path().join("output.txt");
         let output = File::create(&printed)?;
-        let status = self
-            .tools
-            .command(powershell)
+        let mut command = self.tools.command(powershell);
+        command
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -164,8 +164,8 @@ impl LiveScripts {
             .arg("-File")
             .arg(&start)
             .stdout(output.try_clone()?)
-            .stderr(output)
-            .status()
+            .stderr(output);
+        let status = status_with_us(&mut command)
             .with_context(|| format!("start {}", powershell.display()))?;
         let output = std::fs::read(&printed)?;
         Ok(ScriptRun {
