@@ -2,7 +2,7 @@
 //! run downloads nixpkgs. Everything it does to this PC is in nix-win's cache folder.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use nix_win_core::nar::{Dir, Node, nar_hash};
 use serde_json::{Value, json};
@@ -271,6 +271,7 @@ fn pwsh_output(path: &Path, args: &[&str]) -> Output {
         .env("PATH", path)
         .env("PSModuleAnalysisCachePath", path.join("modules"))
         .env_remove("TERM")
+        .stdin(Stdio::null())
         .output()
         .unwrap()
 }
@@ -617,16 +618,149 @@ fn an_alias_gets_its_input_as_it_arrives() {
           wrong = "Select-String -Nope";
           each = "foreach -Process";
           quiet = "cmd.exe /c more 2>$null";
+          text = "Select-String -NotMatch -SimpleMatch 'a > b' -CaseSensitive";
+          block = "ForEach-Object { '}'; ($_) > $null; $_ }";
+          brackets = "Select-String -SimpleMatch (& { 'a' > $null; 'first' })";
         };
     "#;
     let code = "function lines { while ($true) { 'first'; Start-Sleep -Milliseconds 20 } }; \
-                foreach ($name in 'match', 'sls') { \"$(lines | & $name | Select-Object -First 1)\" }; \
+                foreach ($name in 'match', 'sls', 'text', 'block', 'brackets') { \"$(lines | & $name | Select-Object -First 1)\" }; \
                 (reply 127.0.0.1 | Select-Object -First 3).Count; \
                 stopped; \"$? $LASTEXITCODE\"; 'x' | stopped; \"$? $LASTEXITCODE\"; \
                 stopped && 'no'; $Error.Clear(); wrong 2>$null; $Error.Count; 'q' | quiet | Select-Object -First 1; 3 | each { $_ }; 'end'";
     assert_eq!(
         session(settings, code),
-        "first\nfirst\n3\nFalse 7\nFalse 7\n1\nq\n3\nend\n"
+        "first\nfirst\nfirst\n}\nfirst\n3\nFalse 7\nFalse 7\n1\nq\n3\nend\n"
+    );
+}
+
+/// Each value run through its alias has to do what it does when it is typed out.
+/// Only the start of an error may differ, where PowerShell names the function and the line.
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn an_alias_redirects_as_its_value_does() {
+    let values = [
+        ("out", "Write-Output a > log"),
+        ("append", "Write-Output a >> log"),
+        ("close", "Write-Output a>log"),
+        ("early", "Write-Output > log a"),
+        ("err", "Write-Error e 2> log"),
+        ("errappend", "Write-Error e 2>> log"),
+        (
+            "every",
+            "& { Write-Output a; Write-Warning w; Write-Error e } *> log",
+        ),
+        (
+            "everyappend",
+            "& { Write-Output a; Write-Warning w } *>> log",
+        ),
+        ("merge", "Write-Error e 2>&1"),
+        ("mergeall", "& { Write-Output a; Write-Warning w } *>&1"),
+        ("warning", "Write-Warning w 3> log"),
+        ("verbose", "Write-Verbose v -Verbose 4> log"),
+        ("debug", "Write-Debug d -Debug 5> log"),
+        ("information", "Write-Information i 6> log"),
+        ("host", "Write-Host h 6>&1"),
+        (
+            "several",
+            "& { Write-Output a; Write-Error e; Write-Warning w } > log 2> err 3>&1",
+        ),
+        (
+            "mergefile",
+            "& { Write-Output a; Write-Error e } 2>&1 > log",
+        ),
+        ("nothing", "Write-Output a > $null"),
+        ("spaces", "Write-Output a > \"a log\""),
+        ("variable", "Write-Output a > $target"),
+        ("braced", "Write-Output a > ${target}"),
+        ("computed", "Write-Output a > (Join-Path . \"b log\")"),
+        ("intext", "Write-Output \"a > log\" '2>&1'"),
+        ("escaped", "Write-Output a`>log"),
+        ("escapedquote", "Write-Output it`'s > 'log'"),
+        ("quoteintext", "Write-Output \"a`\"b\" > \"log\""),
+        ("inblock", "ForEach-Object { \"<$_>\" > log; $_ }"),
+        (
+            "innested",
+            "& { & { Write-Output a > log }; Write-Output b }",
+        ),
+        ("bracetext", "& { '}' } > 'log'"),
+        ("inparens", "Write-Output (& { Write-Output a > log; 'b' })"),
+        (
+            "insub",
+            "Write-Output $(Write-Error e 2>&1) $(Write-Output a > log)",
+        ),
+        ("insubtext", "Write-Output \"$(Write-Output a > log)b\""),
+        ("piped", "Select-String -SimpleMatch a > log"),
+        (
+            "middle",
+            "ForEach-Object { $_; Write-Error e } 2> log | Sort-Object",
+        ),
+        ("middleall", "Write-Output b a > log | Sort-Object"),
+        (
+            "middlemerge",
+            "Write-Error e 2>&1 | ForEach-Object { \"got $_\" }",
+        ),
+        ("last", "Sort-Object | Select-Object -First 1 > log"),
+        ("option", "Write-Output > log -InputObject"),
+        ("two", "Write-Output a > log; Write-Output b"),
+        ("native", "cmd.exe /c echo native > log"),
+        (
+            "nativeerr",
+            "cmd.exe /c 'echo out& echo err>&2& exit 3' 2> log",
+        ),
+        ("nativemerge", "cmd.exe /c 'echo err>&2& exit 3' 2>&1"),
+        ("nativeall", "cmd.exe /c 'echo err>&2& exit 3' *> log"),
+        ("nativeinput", "findstr.exe /n a > log"),
+        (
+            "nativemiddle",
+            "findstr.exe /n a 2>&1 | Sort-Object -Descending > log",
+        ),
+        ("ls", "ls -Name > own"),
+        ("gci", "gci 2>&1 -Name"),
+        ("sort", "sort > own"),
+        ("echo", "echo a > log"),
+        ("cmd", "cmd /c echo native > log"),
+    ];
+    let aliases: String = values
+        .map(|(name, value)| format!("{name} = {};\n", format!("{value:?}").replace("${", "\\${")))
+        .concat();
+    let report = |settings: &str, typed: fn(&(&str, &str)) -> String| {
+        let lines = values
+            .each_ref()
+            .map(|value| format!("'{}'", typed(value).replace('\'', "''")));
+        let code = format!(
+            "$target = 'c log'; $start = '(?m)^[\\w-]+: (\\r\\nLine \\|\\r\\n.*\\r\\n.*\\r\\n +\\| )?'; \
+             foreach ($line in {}) {{ foreach ($before in '', \"'b', 'a' | \") {{ foreach ($after in '', ' z') {{ \
+             Push-Location (New-Item -ItemType Directory (New-Guid)); Set-Content log old; $global:LASTEXITCODE = 0; \
+             $said = @(try {{ . ([scriptblock]::Create($before + $line + $after)) 2> ../2 3> ../3 4> ../4 5> ../5 6> ../6 | ForEach-Object {{ \"$($_.GetType().Name) $_\" }} }} catch {{ \"threw $_\" }}); \
+             $files = @(Get-Item ../?, * | ForEach-Object {{ \"$($_.Name): $((Get-Content -Raw $_) -replace $start, 'error: ')\" }}); \
+             ConvertTo-Json -Compress @(\"$before$after\", \"$LASTEXITCODE\", $said, $files).ForEach({{ $_ }}).Replace(\"$PWD\", ''); Pop-Location }} }} }}",
+            lines.join(", ")
+        );
+        session(settings, &code)
+    };
+    let direct = report("", |(_, value)| value.to_string());
+    let through = report(
+        &format!("home.shellAliases = {{ {aliases} }};"),
+        |(name, _)| name.to_string(),
+    );
+    assert_eq!(direct.lines().count(), values.len() * 4, "{direct}");
+    assert_eq!(through.lines().count(), values.len() * 4, "{through}");
+    let wrong: Vec<_> = direct
+        .lines()
+        .zip(through.lines())
+        .enumerate()
+        .filter(|(_, (direct, through))| direct != through)
+        .map(|(at, (direct, through))| {
+            let (name, value) = values[at / 4];
+            format!("{name} = {value}\n  direct {direct}\n  alias  {through}\n")
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.concat()
     );
 }
 

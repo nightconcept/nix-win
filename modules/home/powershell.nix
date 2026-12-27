@@ -58,15 +58,20 @@ let
     }
   '';
 
-  # What is left of a command line without its texts and blocks.
+  # What is left of a command line without its texts, blocks and parts in round brackets.
   bare =
     text:
+    let
+      quoted = "`.|\"([^\"`]|`.)*\"|'[^']*'";
+      between = open: close: "[${open}](${quoted}|[^${open}${close}\"'`])*[${close}]";
+    in
     lib.concatStrings (
-      lib.filter lib.isString (builtins.split "\"[^\"]*\"|'[^']*'|[{][^{}]*[}]" text)
+      lib.filter lib.isString (builtins.split "${quoted}|${between "{" "}"}|${between "(" ")"}" text)
     );
 
   # A pipeline is stepped through, so that input reaches it as it arrives and a program with nothing
-  # piped to it keeps the console. PowerShell can't step through several, or through `2>$null`.
+  # piped to it keeps the console. PowerShell can't step through several, and one that is stepped
+  # through leaves the files it redirects to empty.
   # The `??` leaves the variable empty when the pipeline fails to begin.
   call =
     choice: text:
@@ -77,7 +82,7 @@ let
       begin =
         choice + lib.optionalString (ends != null) "$args = & { , $args } ${lib.last ends} @args\n";
     in
-    if builtins.match ".*(;|&&|[|][|]|\n|>[[:space:]]*[$]null).*" (bare command) != null then
+    if builtins.match ".*(;|&&|[|][|]|\n|>).*" (bare command) != null then
       ''
         ${begin}if ($MyInvocation.ExpectingInput) { $input | ${command} @args
         } else { ${command} @args

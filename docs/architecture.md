@@ -47,8 +47,8 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   each option by its full name. With any other option, as in `cp -i` or `ls --color=auto`, it calls the program of that
   name on Path, and without one it gives an error and runs nothing. Only `mkdir -p` works without a program.
   An alias with arguments steps through its pipeline, so input reaches the command as it arrives, as text or objects. A
-  value with several statements (`;`, `&&`) or `2>$null` gets its input once all of it is there: PowerShell can't step
-  through those.
+  value with several statements (`;`, `&&`) or a redirection (`> log`, `2>&1`) collects its piped input first, since
+  PowerShell can't step through those. Inside quotes, `{ }` and `( )` they don't count.
 - **Stale locks.** `flake.rs` compares flake.lock with flake.nix before the evaluation. A `follows` that an
   input's own flake may declare is checked after it, when that input is here.
 - **Output.** Everything is printed by `print_out` and `print_err` in `win-rebuild`'s `main.rs`, which take logins
