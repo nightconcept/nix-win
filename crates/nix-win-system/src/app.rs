@@ -52,6 +52,11 @@ fn plan_undo(live: &[String], record: &Record<Vec<String>>, why: impl FnOnce() -
     }
 }
 
+// One that came back after it was removed. The user wants it, and removing it can't be undone.
+fn is_back(live: &[String], record: &Record<Vec<String>>) -> bool {
+    !live.is_empty() && record.applied.is_empty()
+}
+
 impl Kind for RemoveApp {
     /// The full names of the packages. Empty is an absent app.
     type State = Vec<String>;
@@ -94,6 +99,10 @@ impl Kind for RemoveApp {
                 self.name
             )
         })
+    }
+
+    fn is_foreign(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> bool {
+        is_back(live, record)
     }
 
     fn put_back(&self, _: &Pc, _: &Vec<String>, _: &Record<Vec<String>>) -> Result<Outcome> {
@@ -142,6 +151,10 @@ impl Kind for DeprovisionApp {
         plan_undo(live, record, || {
             format!("new users of this PC still won't get {}", self.name)
         })
+    }
+
+    fn is_foreign(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> bool {
+        is_back(live, record)
     }
 
     fn put_back(&self, _: &Pc, _: &Vec<String>, _: &Record<Vec<String>>) -> Result<Outcome> {

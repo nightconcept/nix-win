@@ -304,6 +304,22 @@ impl Kind for Startup {
         Undo::of_parts([self.plan_entry(live, record), plan_approved(live, record)])
     }
 
+    fn after_lost_apply(&self, applied: &StartupState, live: &StartupState) -> StartupState {
+        if self.compare(live) == Comparison::Same {
+            return live.clone();
+        }
+        let mut left = applied.clone();
+        if let (Some(command), StartupEntry::Run(run)) = (&self.command, &live.entry)
+            && run.value == Data::text(command).to_raw()
+        {
+            left.entry = live.entry.clone();
+        }
+        if live.is_on() == self.enable && applied.is_on() != self.enable {
+            left.approved = live.approved.clone();
+        }
+        left
+    }
+
     fn put_back(
         &self,
         pc: &Pc,

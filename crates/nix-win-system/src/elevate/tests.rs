@@ -113,7 +113,16 @@ fn refusal(ran: Result<Elevated>) -> (String, Vec<Record>) {
 
 fn applying(pc: &Pc, setting: Setting) -> Operation {
     let record = setting.record(pc, None).unwrap();
-    Operation::Apply { setting, record }
+    applying_with(pc, setting, record)
+}
+
+fn applying_with(pc: &Pc, setting: Setting, record: Record) -> Operation {
+    let found = setting.read(pc).unwrap();
+    Operation::Apply {
+        setting,
+        record,
+        found,
+    }
 }
 
 fn undoing(setting: &Setting, original: Value, applied: Value) -> Operation {
@@ -228,6 +237,27 @@ fn an_edit_by_hand_survives_the_elevated_step() {
 }
 
 #[test]
+fn what_someone_else_writes_while_the_prompt_is_open_is_not_replaced() {
+    let mut bench = bench();
+    let fake = bench.process.fake.clone();
+    let wanted = dword("HKLM\\SOFTWARE\\X", "V");
+    let by_hand = json!({ "key": "HKLM\\SOFTWARE\\X", "name": "V", "value": 5 });
+    let by_hand = apply("registry", by_hand);
+    let edit = by_hand.clone();
+    bench.process.between = Some(Box::new(move |_, _| {
+        edit.apply_once(&fake.pc()).unwrap();
+    }));
+    let results = bench.results(vec![wanted, service("a")]);
+    let OperationResult::Failed { error, .. } = &results[0] else {
+        panic!("{results:?}")
+    };
+    assert!(error.contains("stays as it is"), "{error}");
+    assert!(matches!(results[1], OperationResult::Done { .. }));
+    let live = by_hand.read(&bench.process.fake.pc()).unwrap();
+    assert_eq!(by_hand.compare(&live).unwrap(), crate::Comparison::Same);
+}
+
+#[test]
 fn nothing_to_do_starts_nothing() {
     let bench = bench();
     assert_eq!(bench.run(vec![]).unwrap(), Elevated::Ran(vec![]));
@@ -263,6 +293,7 @@ fn the_normal_process_never_writes_what_needs_an_administrator() {
     let apply = Operation::Apply {
         setting: on(),
         record: serde_json::from_value(is_off).unwrap(),
+        found: json!(false),
     };
     let undo = undoing(&on(), json!(true), json!(false));
     for operation in [apply, undo] {
@@ -334,8 +365,7 @@ fn a_foreign_change_after_a_declined_or_refused_plan_comes_back_at_undo() {
         bench.process.declines = false;
         let again = wanted.iter().zip(&records).map(|(setting, record)| {
             let record = setting.record(&pc, Some(record)).unwrap();
-            let setting = setting.clone();
-            Operation::Apply { setting, record }
+            applying_with(&pc, setting.clone(), record)
         });
         let done = results(bench.run_operations(again.collect()));
         let undo = done.into_iter().zip(&wanted).map(|(result, setting)| {
@@ -533,10 +563,12 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
     let applying_startup = serde_json::to_value(applying_startup).unwrap();
     for unknown in [
         json!({ "do": "run", "setting": hibernate, "record": record }),
-        json!({ "do": "apply", "setting": command, "record": record }),
-        json!({ "do": "apply", "setting": hibernate, "record": record, "then": "calc" }),
-        json!({ "do": "apply", "setting": hibernate }),
-        json!({ "do": "apply", "setting": hibernate, "record": with("original", json!("on")) }),
+        json!({ "do": "apply", "setting": command, "record": record, "found": true }),
+        json!({ "do": "apply", "setting": hibernate, "record": record, "found": true, "then": "calc" }),
+        json!({ "do": "apply", "setting": hibernate, "found": true }),
+        json!({ "do": "apply", "setting": hibernate, "record": record }),
+        json!({ "do": "apply", "setting": hibernate, "record": record, "found": "on" }),
+        json!({ "do": "apply", "setting": hibernate, "record": with("original", json!("on")), "found": true }),
         json!({ "do": "undo", "setting": hibernate, "record": with("original", json!("on")) }),
         json!({ "do": "undo", "setting": hibernate, "record": with("original", json!(null)) }),
         json!({ "do": "undo", "setting": hibernate, "record": with("applied", json!(null)) }),

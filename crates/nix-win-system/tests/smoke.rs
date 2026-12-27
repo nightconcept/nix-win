@@ -263,8 +263,14 @@ fn this_pc_already_has_what_yuki_applied() {
         setting.validate().unwrap();
         if setting.needs_admin() {
             let record = setting.record(&pc, None).unwrap();
+            let found = setting.read(&pc).unwrap();
             let setting = setting.clone();
-            elevate::check(&Operation::Apply { setting, record }).unwrap();
+            elevate::check(&Operation::Apply {
+                setting,
+                record,
+                found,
+            })
+            .unwrap();
         }
         total += 1;
         match setting.read(&pc).and_then(|live| setting.compare(&live)) {

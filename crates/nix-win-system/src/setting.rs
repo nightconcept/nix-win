@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -215,12 +215,31 @@ pub trait Kind: Serialize + DeserializeOwned {
         Ok(last.reopened(|last| self.merge(last, &live, &live)))
     }
 
+    /// Whether applying would replace what someone else left there: neither the original nor what
+    /// nix-win last wrote.
+    fn is_foreign(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
+        self.plan_undo(live, record) == Undo::ChangedByHand
+    }
+
     fn apply(&self, pc: &Pc, record: &mut Record<Self::State>) -> Result<Outcome> {
+        self.apply_since(pc, record, None)
+    }
+
+    /// With `found`, what someone else wrote since the PC read like that stays, as an error.
+    fn apply_since(
+        &self,
+        pc: &Pc,
+        record: &mut Record<Self::State>,
+        found: Option<&Self::State>,
+    ) -> Result<Outcome> {
         self.validate()?;
         self.check_record(record)?;
         let live = self.read(pc)?;
         if let Some(outcome) = self.keep(&live, record) {
             return Ok(outcome);
+        }
+        if found.is_some_and(|found| *found != live) && self.is_foreign(&live, record) {
+            bail!("someone else changed it while this ran, so it stays as it is");
         }
         let mut outcome = self.write_recorded(pc, &live, record)?;
         outcome.notes.extend(self.remark(&live));
@@ -293,14 +312,28 @@ pub trait Kind: Serialize + DeserializeOwned {
         true
     }
 
+    /// What a lost apply left, as far as the PC tells: `applied`, with those parts of `live` that
+    /// are as wanted. A setting with several writes can have been ended between two of them.
+    fn after_lost_apply(&self, applied: &Self::State, live: &Self::State) -> Self::State {
+        match self.compare(live) {
+            Comparison::Same => live.clone(),
+            _ => applied.clone(),
+        }
+    }
+
     // Someone else may have written the very same. Putting back the original is then still what
     // the user asks for, while leaving it would lose the original of everything that a killed
     // elevated step did.
     fn settle(&self, live: &Self::State, record: &mut Record<Self::State>) {
-        let written = *live != record.applied && self.compare(live) == Comparison::Same;
-        if record.in_doubt() && written && self.tells_a_lost_apply() {
-            record.set(self.merge(record, &record.applied, live));
-            record.close();
+        if !record.in_doubt() || !self.tells_a_lost_apply() {
+            return;
+        }
+        let left = self.after_lost_apply(&record.applied, live);
+        if left != record.applied {
+            record.set(self.merge(record, &record.applied, &left));
+            if left == *live {
+                record.close();
+            }
         }
     }
 
@@ -415,6 +448,33 @@ macro_rules! settings {
             #[cfg(test)]
             pub(crate) fn apply_once(&self, pc: &Pc) -> Result<Outcome> {
                 self.apply(pc, &mut self.record(pc, None)?)
+            }
+
+            /// The same for a PC of which `read` gave `found`. An error, and no change, when
+            /// someone else changed the target since.
+            pub fn apply_since(
+                &self,
+                pc: &Pc,
+                record: &mut Record,
+                found: &Value,
+            ) -> Result<Outcome> {
+                match self { $(Self::$variant(k) => {
+                    let mut typed = record.typed()?;
+                    let found = state::<$kind>(found)?;
+                    let done = k.apply_since(pc, &mut typed, Some(&found));
+                    *record = typed.to_json()?;
+                    done
+                })+ }
+            }
+
+            /// Whether applying this, or another setting of the same target, would replace what
+            /// someone else left there. Ask it of a record that was settled.
+            pub fn is_foreign(&self, live: &Value, record: &Record) -> Result<bool> {
+                match self { $(Self::$variant(k) => {
+                    let live = state::<$kind>(live)?;
+                    let differs = matches!(k.compare(&live), Comparison::Differs(_));
+                    Ok(differs && k.is_foreign(&live, &record.typed()?))
+                })+ }
             }
 
             /// What `undo` would do to a PC of which `read` gives `live`.

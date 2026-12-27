@@ -784,6 +784,11 @@ impl Kind for Taskbar {
         Undo::of_parts([live.plan_files(record), live.plan_pins(record)])
     }
 
+    // Pins that the user made have a place in the record of their own.
+    fn is_foreign(&self, live: &TaskbarState, record: &Record<TaskbarState>) -> bool {
+        live.plan_files(record) == Undo::ChangedByHand
+    }
+
     fn put_back(
         &self,
         pc: &Pc,

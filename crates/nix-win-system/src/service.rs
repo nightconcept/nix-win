@@ -283,6 +283,29 @@ impl Kind for Service {
         Undo::of_parts([Undo::of(&Some(now.startup_type), &startup_type), running])
     }
 
+    // Services start and stop by themselves, so only the start type tells of someone else.
+    fn is_foreign(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
+        let start = |state: &Self::State| state.0.as_ref().map(|state| state.startup_type);
+        Undo::of(&start(live), &record.part(start)) == Undo::ChangedByHand
+    }
+
+    fn after_lost_apply(&self, applied: &Self::State, live: &Self::State) -> Self::State {
+        let (Some(last), Some(now)) = (&applied.0, &live.0) else {
+            return applied.clone();
+        };
+        if self.compare(live) == Comparison::Same {
+            return live.clone();
+        }
+        let mut left = last.clone();
+        if now.startup_type == self.startup_type {
+            left.startup_type = now.startup_type;
+        }
+        if self.running.map(|on| Some(on).into()) == Some(now.running) {
+            left.running = now.running;
+        }
+        Found(Some(left))
+    }
+
     fn put_back(
         &self,
         pc: &Pc,

@@ -298,6 +298,7 @@ impl Engine<'_> {
                 Operation::Apply {
                     setting: setting.clone(),
                     record: record.clone(),
+                    found: live.clone(),
                 },
                 changes,
             );
@@ -716,7 +717,11 @@ impl Work<'_, '_> {
             } = kept.clone();
             operations.push(match undo {
                 true => Operation::Undo { setting, record },
-                false => Operation::Apply { setting, record },
+                false => Operation::Apply {
+                    found: setting.read(self.engine.pc)?,
+                    setting,
+                    record,
+                },
             });
         }
         let reads = operations.iter().any(|o| reads_at_start(o.setting()));

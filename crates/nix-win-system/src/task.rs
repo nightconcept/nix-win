@@ -307,6 +307,19 @@ impl Kind for ScheduledTask {
         }
     }
 
+    fn after_lost_apply(&self, applied: &TaskState, live: &TaskState) -> TaskState {
+        let xml = |state: &TaskState| state.task.as_ref().and_then(|task| task.own_xml.clone());
+        let is_new = xml(live) != xml(applied);
+        let made = xml(live).and_then(|xml| TaskDefinition::from_xml(&xml));
+        // Made, but not yet turned on or off.
+        if self.compare(live) == Comparison::Same
+            || (is_new && made.is_some() && made == self.create)
+        {
+            return live.clone();
+        }
+        applied.clone()
+    }
+
     fn put_back(&self, pc: &Pc, live: &TaskState, record: &Record<TaskState>) -> Result<Outcome> {
         let original = &record.original;
         match &original.task {

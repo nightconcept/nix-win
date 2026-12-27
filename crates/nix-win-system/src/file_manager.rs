@@ -167,6 +167,20 @@ impl Kind for FileManager {
         Undo::of_parts(plan_values(live, record))
     }
 
+    fn after_lost_apply(&self, applied: &Self::State, live: &Self::State) -> Self::State {
+        let (Ok(places), Ok(values)) = (Self::places(), self.values()) else {
+            return applied.clone();
+        };
+        std::array::from_fn(|at| {
+            let mut wanted = values.iter();
+            let wanted = wanted.find(|value| value.target() == places[at].target());
+            match wanted.is_some_and(|value| value.compare(&live[at]) == Comparison::Same) {
+                true => live[at].clone(),
+                false => applied[at].clone(),
+            }
+        })
+    }
+
     fn put_back(
         &self,
         pc: &Pc,

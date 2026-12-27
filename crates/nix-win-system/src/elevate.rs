@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{
@@ -49,8 +50,17 @@ const LARGEST_PLAN: u64 = 64 << 20;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Operation {
-    Apply { setting: Setting, record: Record },
-    Undo { setting: Setting, record: Record },
+    Apply {
+        setting: Setting,
+        record: Record,
+        /// What `read` gave when the user was told of the change. What someone else wrote since
+        /// then isn't replaced.
+        found: Value,
+    },
+    Undo {
+        setting: Setting,
+        record: Record,
+    },
 }
 
 impl Operation {
@@ -69,7 +79,7 @@ impl Operation {
     fn carry_out(&self, pc: &Pc) -> OperationResult {
         let mut record = self.record().clone();
         let done = match self {
-            Self::Apply { setting, .. } => setting.apply(pc, &mut record),
+            Self::Apply { setting, found, .. } => setting.apply_since(pc, &mut record, found),
             Self::Undo { setting, .. } => setting.undo(pc, &mut record),
         };
         match done {

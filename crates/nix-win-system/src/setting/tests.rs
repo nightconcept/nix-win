@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde_json::json;
 
 use super::*;
@@ -261,8 +263,23 @@ fn the_first_original_does_for_any_later_form_of_a_setting() {
     }
 }
 
+// Of an edit since `found` was read.
+fn assert_survives_an_apply(fake: &FakePc, next: &Setting, record: &Record, found: &Value) {
+    let pc = fake.pc();
+    let before = fake.world().clone();
+    let live = next.read(&pc).unwrap();
+    assert!(next.is_foreign(&live, record).unwrap(), "{next:?}");
+    let refused = next.apply_since(&pc, &mut record.clone(), found);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("stays as it is"), "{refused}");
+    assert_eq!(*fake.world(), before, "{next:?}");
+    let forced = next.apply_since(&pc, &mut record.clone(), &live).unwrap();
+    assert!(forced.changed, "{next:?}");
+    *fake.world() = before;
+}
+
 #[test]
-fn an_edit_by_hand_of_any_kind_survives_an_undo() {
+fn an_edit_by_hand_of_any_kind_survives_an_undo_and_an_apply() {
     let registry = |value: u32| json!({ "key": "HKLM\\SOFTWARE\\X", "name": "V", "value": value });
     let service = |start: &str| json!({ "name": "a", "startupType": start });
     let task = |program: &str| json!({ "path": "\\x\\T", "create": { "program": program, "triggers": [{ "type": "logon" }] } });
@@ -297,7 +314,9 @@ fn an_edit_by_hand_of_any_kind_survives_an_undo() {
         let (ours, by_hand) = (setting(kind, ours), setting(kind, by_hand));
         let mut record = ours.record(&pc, None).unwrap();
         ours.apply(&pc, &mut record).unwrap();
+        let found = ours.read(&pc).unwrap();
         by_hand.apply_once(&pc).unwrap();
+        assert_survives_an_apply(&fake, &ours, &record, &found);
         let before = fake.world().clone();
         let undone = ours.undo(&pc, &mut record).unwrap();
         assert!(!undone.changed, "{kind}");
@@ -325,12 +344,30 @@ fn an_edit_by_hand_of_any_kind_survives_an_undo() {
         let on = setting(kind, on);
         let mut record = on.record(&pc, None).unwrap();
         on.apply(&pc, &mut record).unwrap();
+        let found = on.read(&pc).unwrap();
         setting(kind, off).apply_once(&pc).unwrap();
+        assert_survives_an_apply(&fake, &on, &record, &found);
         let before = fake.world().clone();
         let undone = on.undo(&pc, &mut record).unwrap();
         assert!(undone.changed_by_hand.is_some(), "{kind}");
         assert_eq!(*fake.world(), before, "{kind}");
     }
+}
+
+#[test]
+fn a_store_app_that_came_back_is_not_removed_again_without_asking() {
+    let fake = FakePc::default();
+    let pc = fake.pc();
+    let app = setting("removeApp", json!({ "name": "App" }));
+    fake.world().installed.insert("App_1_x64__h".into());
+    let mut record = app.record(&pc, None).unwrap();
+    // It was updated before nix-win ever removed it.
+    fake.world().installed = BTreeSet::from(["App_2_x64__h".into()]);
+    let live = app.read(&pc).unwrap();
+    assert!(!app.is_foreign(&live, &record).unwrap());
+    app.apply(&pc, &mut record).unwrap();
+    fake.world().installed.insert("App_2_x64__h".into());
+    assert!(app.is_foreign(&live, &record).unwrap());
 }
 
 #[test]
