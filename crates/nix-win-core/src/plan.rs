@@ -17,6 +17,7 @@ pub const PLAN_VERSION: u64 = 1;
 const PLAN_FILE: &str = "plan.json";
 const PC_DATA: &str = "pc.json";
 const PC_FILE: &str = "pc.nix";
+const FILES: &str = "files";
 const PC_EXPRESSION: &str = "builtins.fromJSON (builtins.readFile ./pc.json)\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +73,52 @@ pub struct Built {
     files: BTreeMap<String, Vec<u8>>,
 }
 
+/// Targets are compared in full, since a file outside the profile can be where a folder above it is.
+fn files_inside_files(entries: &[Entry], home: Option<&str>) -> Vec<String> {
+    let mut by_path = BTreeMap::new();
+    for entry in entries.iter().filter(|entry| entry.kind == "file") {
+        let path = entry.value["path"].as_str().unwrap_or("");
+        let full = match home {
+            Some(home) if !path.contains(':') => format!("{home}/{path}"),
+            _ => path.to_string(),
+        };
+        by_path.insert(full.to_lowercase(), (path, &entry.option));
+    }
+    let mut found = Vec::new();
+    for (full, (path, option)) in &by_path {
+        for (at, _) in full.match_indices('/') {
+            if let Some((outer, outer_option)) = by_path.get(&full[..at]) {
+                found.push(format!(
+                    "{outer_option} makes {outer} a file, and {option} puts {path} inside it"
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// Bring a plan's folder to exactly `parts`, file by file, since another run may be reading it.
+fn make_whole(dir: &Path, parts: &BTreeMap<String, Vec<u8>>, plans: &Path) -> Result<()> {
+    let copies = dir.join(FILES);
+    std::fs::create_dir_all(&copies)?;
+    for copy in std::fs::read_dir(&copies)? {
+        let copy = copy?;
+        let name = format!("{FILES}/{}", copy.file_name().to_string_lossy());
+        if !parts.contains_key(&name) {
+            std::fs::remove_file(copy.path())?;
+        }
+    }
+    for (name, contents) in parts {
+        let path = dir.join(name);
+        if !std::fs::read(&path).is_ok_and(|found| found == *contents) {
+            let mut file = tempfile::NamedTempFile::new_in(plans)?;
+            std::io::Write::write_all(&mut file, contents)?;
+            file.persist(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_version(value: &Value, made_by: &str) -> Result<()> {
     match value["version"].as_u64() {
         Some(PLAN_VERSION) => Ok(()),
@@ -121,6 +168,7 @@ impl Built {
                 }
             }
         }
+        errors.extend(files_inside_files(&entries, prepare.home().ok()));
         if !errors.is_empty() {
             bail!(
                 "this config can't be applied:\n  - {}",
@@ -140,35 +188,48 @@ impl Built {
         })
     }
 
-    /// Write the plan below `plans` in a folder named after what is in it.
+    /// Write the plan below `plans` in a folder named after what is in it. A folder that is there
+    /// already is used only if it holds what this would write.
     pub fn write(&self, plans: &Path, appliers: &Appliers) -> Result<PathBuf> {
         let text = format!("{}\n", serde_json::to_string_pretty(&self.plan)?);
-        let hash = format!("{:x}", Sha256::digest(&text));
+        // The same plan is split otherwise once a kind moves to nova-nix or away from it.
+        let split = self.plan.pc_part(appliers, Path::new(""))?;
+        let hash = format!("{:x}", Sha256::digest(format!("{text}{split}")));
         let dir = plans.join(&hash[..32]);
-        let path = dir.join(PLAN_FILE);
-        if path.is_file() {
-            return Ok(path);
+        let pc = self.plan.pc_part(appliers, &dir)?;
+
+        let mut parts = BTreeMap::from([
+            (PLAN_FILE.to_string(), text.into_bytes()),
+            (
+                PC_DATA.to_string(),
+                format!("{}\n", serde_json::to_string_pretty(&pc)?).into_bytes(),
+            ),
+            (PC_FILE.to_string(), PC_EXPRESSION.into()),
+        ]);
+        for (hash, contents) in &self.files {
+            parts.insert(format!("{FILES}/{hash}"), contents.clone());
         }
+
         std::fs::create_dir_all(plans)
             .with_context(|| format!("failed to make {}", plans.display()))?;
-        let staging = tempfile::Builder::new()
-            .prefix(".partial-")
-            .tempdir_in(plans)
-            .context("failed to make a folder in the cache")?;
-        let at = staging.path();
-        std::fs::create_dir(at.join("files"))?;
-        for (hash, contents) in &self.files {
-            std::fs::write(at.join("files").join(hash), contents)?;
+        if !dir.exists() {
+            let staging = tempfile::Builder::new()
+                .prefix(".partial-")
+                .tempdir_in(plans)
+                .context("failed to make a folder in the cache")?;
+            make_whole(staging.path(), &parts, plans)?;
+            move_into_place(staging.path(), &dir)?;
         }
-        let pc = self.plan.pc_part(appliers, &dir)?;
-        std::fs::write(
-            at.join(PC_DATA),
-            format!("{}\n", serde_json::to_string_pretty(&pc)?),
-        )?;
-        std::fs::write(at.join(PC_FILE), PC_EXPRESSION)?;
-        std::fs::write(at.join(PLAN_FILE), text)?;
-        move_into_place(at, &dir)?;
-        Ok(path)
+        // A file that another run is writing or reading can't be replaced for a moment.
+        let mut wait = std::time::Duration::from_millis(50);
+        while let Err(e) = make_whole(&dir, &parts, plans) {
+            if wait.as_secs() >= 5 {
+                return Err(e).with_context(|| format!("failed to write {}", dir.display()));
+            }
+            std::thread::sleep(wait);
+            wait *= 2;
+        }
+        Ok(dir.join(PLAN_FILE))
     }
 }
 
@@ -191,8 +252,18 @@ impl Plan {
         Ok(json!({ "form": "pc-1", "changes": changes }))
     }
 
-    /// The entries win-rebuild applies itself.
+    /// The entries win-rebuild applies itself. Refused when `appliers` split the plan otherwise
+    /// than the ones that wrote it, since an entry could then be in neither part or in both.
     pub fn own_part(&self, appliers: &Appliers, dir: &Path) -> Result<Vec<&Entry>> {
+        let path = dir.join(PC_DATA);
+        let written =
+            std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+        if serde_json::from_slice::<Value>(&written).ok() != Some(self.pc_part(appliers, dir)?) {
+            bail!(
+                "{} isn't what this win-rebuild leaves to nova-nix; build the plan again",
+                path.display()
+            );
+        }
         let mut own = Vec::new();
         for entry in &self.entries {
             if appliers.get(&entry.kind)?.pc_change(entry, dir)?.is_none() {
@@ -275,6 +346,131 @@ mod tests {
         let kinds: Vec<_> = own.iter().map(|entry| entry.option.as_str()).collect();
         assert_eq!(kinds, ["b", "k"]);
         assert!(pc_file(&path).is_file());
+    }
+
+    #[test]
+    fn a_damaged_plan_is_written_again() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("raw"), [0, 1]).unwrap();
+        let contents = json!({ "source": source.path().join("raw") });
+        let built = build(evaluated(json!([
+            text_file("a", ".a", "1"),
+            entry("file", "b", json!({ "path": ".b", "contents": contents })),
+        ])))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let write = || {
+            let path = built.write(cache.path(), &Appliers::standard()).unwrap();
+            path.parent().unwrap().to_path_buf()
+        };
+        let dir = write();
+        let copy = dir.join("files").join(built.files.keys().next().unwrap());
+        for part in [dir.join("pc.json"), dir.join("pc.nix"), copy] {
+            let good = std::fs::read(&part).unwrap();
+            std::fs::write(&part, r#"{"form":"pc-1","changes":[]}"#).unwrap();
+            assert_eq!(write(), dir);
+            assert_eq!(std::fs::read(&part).unwrap(), good, "{}", part.display());
+            std::fs::remove_file(&part).unwrap();
+            assert_eq!(write(), dir);
+            assert_eq!(std::fs::read(&part).unwrap(), good, "{}", part.display());
+        }
+        std::fs::write(dir.join("files/extra"), "x").unwrap();
+        write();
+        assert!(!dir.join("files/extra").exists());
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn runs_at_the_same_time_leave_one_whole_plan() {
+        let built = build(evaluated(json!([text_file("a", ".a", "1")]))).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let write = || built.write(cache.path(), &Appliers::standard()).unwrap();
+        let path = write();
+        for _ in 0..10 {
+            std::fs::remove_file(pc_file(&path)).unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(write);
+                }
+            });
+            assert!(pc_file(&path).is_file());
+        }
+    }
+
+    struct Service {
+        by_nova_nix: bool,
+    }
+
+    impl crate::kinds::Applier for Service {
+        fn kind(&self) -> &'static str {
+            "service"
+        }
+        fn prepare(&self, entry: Entry, _: &mut Prepare) -> Result<Vec<Entry>> {
+            Ok(vec![entry])
+        }
+        fn target(&self, _: &Entry) -> Result<String> {
+            Ok("x".into())
+        }
+        fn pc_change(&self, _: &Entry, _: &Path) -> Result<Option<Value>> {
+            Ok(self.by_nova_nix.then(|| json!({ "kind": "service" })))
+        }
+        fn read(&self, _: &Entry) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn compare(&self, _: &Entry, _: &Value, _: &Path) -> Result<crate::kinds::Comparison> {
+            Ok(crate::kinds::Comparison::Same)
+        }
+        fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_entry_is_in_one_part_whichever_applier_its_kind_has() {
+        let cache = tempfile::tempdir().unwrap();
+        let split = |by_nova_nix, path: Option<PathBuf>| -> Result<(usize, usize, PathBuf)> {
+            let mut appliers = Appliers::standard();
+            appliers.register(Box::new(Service { by_nova_nix }));
+            let value = evaluated(json!([entry("service", "s", json!({}))]));
+            let built = Built::from_evaluation(value, &appliers)?;
+            let path = match path {
+                Some(path) => path,
+                None => built.write(cache.path(), &appliers)?,
+            };
+            let dir = path.parent().unwrap();
+            let pc: Value = serde_json::from_slice(&std::fs::read(dir.join(PC_DATA))?)?;
+            let own = Plan::read(&path)?.own_part(&appliers, dir)?.len();
+            Ok((own, pc["changes"].as_array().unwrap().len(), path))
+        };
+        let (own, pc, first) = split(false, None).unwrap();
+        assert_eq!((own, pc), (1, 0));
+        let (own, pc, second) = split(true, None).unwrap();
+        assert_eq!((own, pc), (0, 1));
+        assert_eq!(split(false, None).unwrap().2, first);
+
+        assert!(split(true, Some(first)).is_err());
+        assert!(split(false, Some(second)).is_err());
+    }
+
+    #[test]
+    fn a_file_inside_another_file_names_both_options() {
+        for (outer, inner) in [
+            (".clash", ".clash/a/b"),
+            ("D:/x", "d:/X/y"),
+            ("C:/Users", ".a"),
+        ] {
+            let text = error(evaluated(json!([
+                text_file("one", inner, "1"),
+                text_file("two", outer, "2"),
+                text_file("three", &format!("{outer}-other"), "3"),
+            ])));
+            assert!(text.contains("two makes"), "{text}");
+            assert!(text.contains("and one puts"), "{text}");
+            assert!(!text.contains("three"), "{text}");
+        }
     }
 
     #[test]
