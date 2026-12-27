@@ -11,7 +11,12 @@
 //!
 //! `undo` puts back only what nix-win wrote itself and what nobody changed since.
 //!
-//! What needs an administrator goes through [`elevate::run`], in one process for all of it.
+//! What needs an administrator goes through [`elevate::run`], in one process for all of it. It
+//! gives back a record for each operation, also when the user declines the prompt or the plan is
+//! refused: save those. Only after an error, or for a result that is unknown, keep the ones saved
+//! before.
+//!
+//! A new layout of the [`Taskbar`] needs [`Taskbar::restart`] once its policy is set.
 //!
 //! Everything reaches Windows through the traits in [`Pc`]. `testing` has a PC in memory.
 

@@ -106,8 +106,13 @@ pub enum OperationResult {
 pub enum Elevated {
     /// One result for each operation, in their order. Some may have failed.
     Ran(Vec<OperationResult>),
-    /// The user said no to the prompt. Nothing changed.
-    Declined,
+    /// The user said no to the prompt. Nothing changed. Save these records, one for each operation.
+    Declined(Vec<Record>),
+    /// One of the operations isn't allowed, so none was done. Save these records likewise.
+    Refused {
+        reason: String,
+        records: Vec<Record>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -134,6 +139,8 @@ trait Launcher {
 ///
 /// `arguments` make this program call [`serve`] with the arguments that follow them:
 /// `win-rebuild elevated-step ...` for `["elevated-step"]`.
+///
+/// After an error it isn't known what was done. Keep the records that the operations had.
 pub fn run(pc: &Pc, operations: Vec<Operation>, arguments: &[&str]) -> Result<Elevated> {
     let launcher = SelfAsAdministrator {
         program: std::env::current_exe().context("find this program")?,
@@ -157,14 +164,27 @@ fn settled(pc: &Pc, operation: &Operation) -> Option<OperationResult> {
     Some(OperationResult::Done { outcome, record })
 }
 
+// An undo may have the record of an apply that ended without a word, long before this.
+fn nothing_written(operation: &Operation) -> Record {
+    let mut record = operation.record().clone();
+    if let Operation::Apply { .. } = operation {
+        record.close();
+    }
+    record
+}
+
 fn run_with(
     pc: &Pc,
     operations: Vec<Operation>,
     launcher: &dyn Launcher,
     store: &Store,
 ) -> Result<Elevated> {
-    for operation in &operations {
-        check(operation)?;
+    let untouched: Vec<Record> = operations.iter().map(nothing_written).collect();
+    if let Err(error) = operations.iter().try_for_each(check) {
+        return Ok(Elevated::Refused {
+            reason: format!("{error:#}"),
+            records: untouched,
+        });
     }
     let mut results: Vec<Option<OperationResult>> = operations
         .iter()
@@ -191,12 +211,20 @@ fn run_with(
             user: pc.user_sid.clone(),
         };
         let Some(code) = launcher.launch(&job.to_args())? else {
-            return Ok(Elevated::Declined);
+            return Ok(Elevated::Declined(untouched));
         };
         let text = store.read_results(&job.run, &job.user).with_context(|| {
             format!("the administrator process (exit code {code}) left no result to trust")
         })?;
-        let mut ran = parse_results(&text, &job.sha256, count)?.into_iter();
+        let mut ran = match parse_results(&text, &job.sha256, count)? {
+            Answer::Ran(ran) => ran.into_iter(),
+            Answer::Refused(reason) => {
+                return Ok(Elevated::Refused {
+                    reason,
+                    records: untouched,
+                });
+            }
+        };
         for result in results.iter_mut().filter(|result| result.is_none()) {
             *result = ran.next();
         }
@@ -204,7 +232,13 @@ fn run_with(
     Ok(Elevated::Ran(results.into_iter().flatten().collect()))
 }
 
-fn parse_results(text: &str, sha256: &str, count: usize) -> Result<Vec<OperationResult>> {
+#[derive(Debug)]
+enum Answer {
+    Ran(Vec<OperationResult>),
+    Refused(String),
+}
+
+fn parse_results(text: &str, sha256: &str, count: usize) -> Result<Answer> {
     let mut results = vec![OperationResult::Unknown; count];
     // A process that is ended while it writes leaves half a line.
     let mut lines = text
@@ -212,9 +246,7 @@ fn parse_results(text: &str, sha256: &str, count: usize) -> Result<Vec<Operation
         .map_while(|line| serde_json::from_str::<Line>(line).ok());
     match lines.next() {
         Some(Line::Accepted { sha256: found }) if found == sha256 => {}
-        Some(Line::Refused { reason }) => {
-            bail!("the administrator process refused the plan: {reason}")
-        }
+        Some(Line::Refused { reason }) => return Ok(Answer::Refused(reason)),
         _ => bail!("the administrator process gave no result for this plan"),
     }
     for line in lines {
@@ -224,7 +256,7 @@ fn parse_results(text: &str, sha256: &str, count: usize) -> Result<Vec<Operation
             *slot = *result;
         }
     }
-    Ok(results)
+    Ok(Answer::Ran(results))
 }
 
 fn sha256(bytes: &[u8]) -> String {

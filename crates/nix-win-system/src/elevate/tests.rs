@@ -100,7 +100,14 @@ impl Bench {
 fn results(ran: Result<Elevated>) -> Vec<OperationResult> {
     match ran.unwrap() {
         Elevated::Ran(results) => results,
-        Elevated::Declined => panic!("declined"),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn refusal(ran: Result<Elevated>) -> (String, Vec<Record>) {
+    match ran.unwrap() {
+        Elevated::Refused { reason, records } => (reason, records),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -283,8 +290,81 @@ fn a_prompt_that_is_declined_changes_nothing() {
     let mut bench = bench();
     bench.process.declines = true;
     let before = bench.process.fake.world().clone();
-    assert_eq!(bench.run(vec![service("a")]).unwrap(), Elevated::Declined);
+    let declined = bench.run(vec![service("a")]).unwrap();
+    assert!(matches!(declined, Elevated::Declined(records) if records.len() == 1));
     assert_eq!(*bench.process.fake.world(), before);
+}
+
+#[test]
+fn a_foreign_change_after_a_declined_or_refused_plan_comes_back_at_undo() {
+    let key = "HKLM\\SOFTWARE\\Pro";
+    let value = |value: &str| {
+        let value = json!({ "key": key, "name": "V", "value": value });
+        apply("registry", value)
+    };
+    let protected = dword("HKLM\\SOFTWARE\\Microsoft\\Command Processor", "AutoRun");
+    for refused_by in [None, Some("this process"), Some("the administrator")] {
+        let mut bench = bench();
+        let fake = bench.process.fake.clone();
+        let pc = fake.pc();
+        value("A").apply_once(&pc).unwrap();
+        let wanted = [value("B"), service("b")];
+        fake.world().services.get_mut("b").unwrap().startup_type = StartType::Disabled;
+        let mut settings = wanted.to_vec();
+        match refused_by {
+            None => bench.process.declines = true,
+            Some("this process") => settings.push(protected.clone()),
+            Some(_) => {
+                bench.process.me = "S-1-5-21-9-9-9-500".into();
+                settings.push(dword(POLICY, "LockedStartLayout"));
+            }
+        }
+        let count = settings.len();
+        let records = match bench.run(settings).unwrap() {
+            Elevated::Declined(records) if refused_by.is_none() => records,
+            Elevated::Refused { records, .. } if refused_by.is_some() => records,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(records.len(), count);
+        assert!(records.iter().all(|record| !record.in_doubt()));
+
+        value("C").apply_once(&pc).unwrap();
+        fake.world().services.get_mut("b").unwrap().startup_type = StartType::Manual;
+        let before = fake.world().clone();
+        bench.process.declines = false;
+        let again = wanted.iter().zip(&records).map(|(setting, record)| {
+            let record = setting.record(&pc, Some(record)).unwrap();
+            let setting = setting.clone();
+            Operation::Apply { setting, record }
+        });
+        let done = results(bench.run_operations(again.collect()));
+        let undo = done.into_iter().zip(&wanted).map(|(result, setting)| {
+            let OperationResult::Done { record, .. } = result else {
+                panic!("{result:?}")
+            };
+            let setting = setting.clone();
+            Operation::Undo { setting, record }
+        });
+        results(bench.run_operations(undo.collect()));
+        assert_eq!(*fake.world(), before, "{refused_by:?}");
+    }
+}
+
+#[test]
+fn a_declined_undo_keeps_the_doubt_of_an_apply_that_was_cut_off() {
+    let mut bench = bench();
+    bench.process.declines = true;
+    let on = apply("hibernate", json!({ "enable": true }));
+    let cut_off = on.record(&bench.process.fake.pc(), None).unwrap();
+    bench.process.fake.world().hibernate = true;
+    let mut applied = cut_off.clone();
+    applied.applied = json!(true);
+    let undo = Operation::Undo {
+        setting: on,
+        record: applied.clone(),
+    };
+    let declined = bench.run_operations(vec![undo]).unwrap();
+    assert_eq!(declined, Elevated::Declined(vec![applied]));
 }
 
 #[test]
@@ -360,7 +440,9 @@ fn a_failure_tells_what_is_there_afterwards() {
             ..bench.process.fake.pc()
         };
         let plan = serde_json::to_value(plan).unwrap();
-        let results = serve_raw_with(&bench, &plan, pc).unwrap();
+        let Answer::Ran(results) = serve_raw_with(&bench, &plan, pc) else {
+            panic!("refused")
+        };
         let OperationResult::Failed { error, record } = &results[0] else {
             panic!("{results:?}")
         };
@@ -391,20 +473,28 @@ fn a_plan_that_changed_after_hashing_is_refused() {
             }
             std::fs::write(plan, bytes).unwrap();
         }));
-        let refused = bench.run(vec![service("a")]).unwrap_err();
-        assert!(
-            refused.to_string().contains("was changed on its way"),
-            "{refused:#}"
-        );
+        let (refused, _) = refusal(bench.run(vec![service("a")]));
+        assert!(refused.contains("was changed on its way"), "{refused}");
         assert_eq!(*bench.process.fake.world(), before, "seed {seed}");
     }
 }
 
-fn serve_raw(bench: &Bench, plan: &Value) -> Result<Vec<OperationResult>> {
+fn serve_raw(bench: &Bench, plan: &Value) -> Answer {
     serve_raw_with(bench, plan, bench.process.fake.pc())
 }
 
-fn serve_raw_with(bench: &Bench, plan: &Value, pc: Pc) -> Result<Vec<OperationResult>> {
+fn refused_raw(answer: Answer) -> String {
+    match answer {
+        Answer::Refused(reason) => reason,
+        Answer::Ran(results) => panic!("{results:?}"),
+    }
+}
+
+fn serve_raw_with(bench: &Bench, plan: &Value, pc: Pc) -> Answer {
+    try_serve_raw(bench, plan, pc).unwrap()
+}
+
+fn try_serve_raw(bench: &Bench, plan: &Value, pc: Pc) -> Result<Answer> {
     let bytes = serde_json::to_vec(plan)?;
     let file = bench._temp.path().join("plan.json");
     std::fs::write(&file, &bytes)?;
@@ -456,13 +546,13 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
         applying_startup,
     ] {
         let plan = json!({ "version": 1, "operations": [good, unknown] });
-        let refused = serve_raw(&bench, &plan).unwrap_err().to_string();
-        assert!(refused.contains("refused the plan"), "{unknown}: {refused}");
+        refused_raw(serve_raw(&bench, &plan));
         assert_eq!(*bench.process.fake.world(), before, "{unknown}");
     }
     let newer = json!({ "version": 2, "operations": [good] });
-    assert!(serve_raw(&bench, &newer).is_err());
-    assert!(serve_raw(&bench, &json!({ "version": 1, "operations": [good] })).is_ok());
+    refused_raw(serve_raw(&bench, &newer));
+    let known = serve_raw(&bench, &json!({ "version": 1, "operations": [good] }));
+    assert!(matches!(known, Answer::Ran(_)));
 }
 
 // Whether a plan is refused before the service operation that comes first in it.
@@ -471,8 +561,7 @@ fn assert_refuses_all(bench: &Bench, operation: Operation, pc: Pc, why: &str) {
     let first = applying(&fake.pc(), service("a"));
     let before = fake.world().clone();
     let plan = json!({ "version": 1, "operations": [first, operation] });
-    let refused = serve_raw_with(bench, &plan, pc).unwrap_err().to_string();
-    assert!(refused.contains("refused the plan"), "{refused}");
+    let refused = refused_raw(serve_raw_with(bench, &plan, pc));
     assert!(refused.contains(why), "{refused}");
     assert_eq!(*fake.world(), before, "{refused}");
 }
@@ -706,8 +795,7 @@ fn a_damaged_record_of_any_kind_refuses_the_whole_plan() {
         for undo in halves {
             let undo = serde_json::to_value(undo).unwrap();
             let plan = json!({ "version": 1, "operations": [good, undo] });
-            let refused = serve_raw(&bench, &plan).unwrap_err().to_string();
-            assert!(refused.contains("refused the plan"), "{undo}: {refused}");
+            refused_raw(serve_raw(&bench, &plan));
             assert_eq!(*bench.process.fake.world(), before, "{undo}");
         }
     }
@@ -723,8 +811,8 @@ fn another_administrator_never_writes_the_registry_of_the_user() {
         dword(POLICY, "LockedStartLayout"),
         apply("activationScript", script),
     ] {
-        let refused = bench.run(vec![service("a"), operation]).unwrap_err();
-        assert!(refused.to_string().contains("another one"), "{refused:#}");
+        let (refused, _) = refusal(bench.run(vec![service("a"), operation]));
+        assert!(refused.contains("another one"), "{refused}");
         assert_eq!(*bench.process.fake.world(), before);
     }
     bench.results(vec![service("a"), dword("HKLM\\SOFTWARE\\X", "V")]);
@@ -821,7 +909,9 @@ fn a_process_that_ends_early_leaves_the_rest_unknown() {
     };
     let line = |line: &Line| serde_json::to_string(line).unwrap();
     let text = format!("{}\n{}\n{{\"line\":\"oper", line(&accepted), line(&done));
-    let results = parse_results(&text, "ab", 3).unwrap();
+    let Answer::Ran(results) = parse_results(&text, "ab", 3).unwrap() else {
+        panic!("refused")
+    };
     assert!(matches!(results[0], OperationResult::Failed { .. }));
     assert_eq!(
         results[1..],
