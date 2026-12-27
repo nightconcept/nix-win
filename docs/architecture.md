@@ -27,8 +27,12 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   input that isn't here. `flake.rs` fetches it and starts again.
 - **Home Manager** is its own shared NixOS/nix-darwin module with a changed `lib`, in `lib/overlay.nix`:
   `types.path` and submodules take `C:/...`.
-- **No builds.** A file has to give its `text`, its data (`pkgs.formats.toml` and `json`) or a path outside
-  the store. `modules/home/files.nix` decides, and names any other file as an error.
+- **No builds.** A file has to come from `writeTextFile` as nixpkgs has it, from data (`pkgs.formats.toml` and
+  `json`) or from a path outside the store. `modules/home/files.nix` decides, and names any other file as an error.
+- **Stale locks.** `flake.rs` compares flake.lock with flake.nix before the evaluation. A `follows` that an
+  input's own flake may declare is checked after it, when that input is here.
+- **Output.** Everything is printed by `print_out` and `print_err` in `win-rebuild`'s `main.rs`, which take logins
+  out of URLs. A command gives its text to `say` or returns it.
 - **Slow to evaluate:** the `outPath` of a package. Compare and name packages with `lib.getName`.
 
 ## The plan
@@ -46,6 +50,10 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   "notes": ["what the config sets that is left out"]
 }
 ```
+
+The folder's name comes from `plan.json` and from how the appliers split it, so a kind that moves to nova-nix
+gets a new folder. A folder that is there already is compared with what this run would write, and mended.
+`own_part` refuses a plan that other appliers split.
 
 Raise `PLAN_VERSION` in `plan.rs` and `version` in `modules/system/plan.nix` together, for any change that an
 older `win-rebuild` would read wrongly. Any other version is refused.
@@ -69,6 +77,7 @@ Every other kind has its options and entries in `modules/`, and `kinds/not_yet.r
    names what it sets, so that two options can't set the same thing; `read`, `compare`, `apply` and `undo` work on the
    PC. If nova-nix can apply it, return the change from `pc_change` instead. A registry value below HKCU
    can do that, and one below HKLM returns `None`.
+   `build` also calls `compare` with null as the live value and lists each `NotApplied`.
 3. **Register** it: `Appliers::register` replaces the stand-in with the same kind. An applier in a crate that
    depends on `nix-win-core` is registered in `win-rebuild`'s `main.rs`. One that wraps a crate without that
    dependency can go in `kinds/`, registered in `Appliers::standard`; then take its kind out of `not_yet.rs`.
