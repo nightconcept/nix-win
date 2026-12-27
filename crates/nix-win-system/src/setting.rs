@@ -10,6 +10,7 @@ use crate::app::{DeprovisionApp, RemoveApp};
 use crate::environment::{MachinePathEntry, MachineVariable};
 use crate::feature::OptionalFeature;
 use crate::file_manager::FileManager;
+use crate::files::inherit_missing_folders;
 use crate::hibernate::Hibernate;
 use crate::own_file::OwnFile;
 use crate::record::Record;
@@ -560,15 +561,35 @@ settings! {
     ActivationScript(ActivationScript),
 }
 
+const MISSING_FOLDERS: &str = "missingFolders";
+
 impl Setting {
-    /// Lets a registry value that is new in this generation take over the keys that nix-win made
-    /// for another in an earlier one, whose record is `earlier`. The last of them to be undone then
-    /// removes the keys, whichever that is. Call it between `record` and `apply`.
-    pub fn inherit_missing_keys(&self, record: &mut Record, earlier: &Record) -> Result<()> {
-        if let Setting::Registry(value) = self {
-            let (mut typed, earlier) = (record.typed()?, earlier.typed()?);
-            value.inherit_missing_keys(&mut typed, &earlier);
-            *record = typed.to_json()?;
+    /// Lets a setting that is new in this generation take over the registry keys or folders that
+    /// nix-win made for another in an earlier one, whose record is `earlier`. The last of them to be
+    /// undone then removes them, whichever that is. Call it between `record` and `apply`.
+    pub fn inherit_missing(
+        &self,
+        record: &mut Record,
+        of: &Setting,
+        earlier: &Record,
+    ) -> Result<()> {
+        match (self, of) {
+            (Setting::Registry(value), Setting::Registry(_)) => {
+                let (mut typed, earlier) = (record.typed()?, earlier.typed()?);
+                value.inherit_missing_keys(&mut typed, &earlier);
+                *record = typed.to_json()?;
+            }
+            (Setting::File(OwnFile { path, .. }), Setting::File(_) | Setting::Shortcut(_))
+            | (Setting::Shortcut(Shortcut { path, .. }), Setting::File(_) | Setting::Shortcut(_)) =>
+            {
+                let made = &earlier.original[MISSING_FOLDERS];
+                let made = serde_json::from_value(made.clone())?;
+                let first = &mut record.original[MISSING_FOLDERS];
+                let mut missing = serde_json::from_value(first.take())?;
+                inherit_missing_folders(path, &mut missing, made);
+                *first = serde_json::to_value(missing)?;
+            }
+            _ => {}
         }
         Ok(())
     }

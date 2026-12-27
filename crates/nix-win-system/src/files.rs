@@ -43,12 +43,32 @@ pub(crate) fn missing_folders(files: &dyn Files, path: &Path) -> Result<Vec<Path
     Ok(missing)
 }
 
+fn id(path: &Path) -> PathBuf {
+    saved_form(&path.display().to_string())
+        .to_lowercase()
+        .into()
+}
+
+fn is_above(folder: &Path, file: &Path) -> bool {
+    let (folder, file) = (id(folder), id(file));
+    folder != file && file.ancestors().any(|above| above == folder)
+}
+
+pub(crate) fn inherit_missing_folders(
+    file: &Path,
+    missing: &mut Vec<PathBuf>,
+    earlier: Vec<PathBuf>,
+) {
+    for folder in earlier.into_iter().filter(|folder| is_above(folder, file)) {
+        if !missing.iter().any(|known| id(known) == id(&folder)) {
+            missing.push(folder);
+        }
+    }
+    missing.sort_by_key(|folder| folder.components().count());
+}
+
 pub(crate) fn check_missing_folders(missing: &[PathBuf], file: &Path) -> Result<()> {
-    let id = |path: &Path| saved_form(&path.display().to_string()).to_lowercase();
-    let file_id = id(file);
-    let above: Vec<&Path> = Path::new(&file_id).ancestors().skip(1).collect();
-    let is_above = |folder: &PathBuf| above.contains(&Path::new(&id(folder)));
-    match missing.iter().find(|folder| !is_above(folder)) {
+    match missing.iter().find(|folder| !is_above(folder, file)) {
         Some(other) => bail!("{} isn't above {}", other.display(), file.display()),
         None => Ok(()),
     }

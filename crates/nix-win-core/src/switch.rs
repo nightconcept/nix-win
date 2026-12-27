@@ -409,9 +409,7 @@ impl Engine<'_> {
         let mut record = setting.record(self.pc, kept.map(|kept| &kept.record))?;
         if kept.is_none() {
             for earlier in &state.settings {
-                if matches!(earlier.setting, Setting::Registry(_)) {
-                    setting.inherit_missing_keys(&mut record, &earlier.record)?;
-                }
+                setting.inherit_missing(&mut record, &earlier.setting, &earlier.record)?;
             }
         }
         Ok(record)

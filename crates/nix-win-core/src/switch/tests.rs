@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use nix_win_system::elevate::outlived::{Outlived, wait_in};
 use nix_win_system::elevate::{Pretend, pretend};
-use nix_win_system::testing::{FakePc, FakeService, Random};
+use nix_win_system::testing::{FakePc, FakeService, Random, World};
 use nix_win_system::{Contents, Key, RawValue, StartType, nova_nix_takes};
 use serde_json::json;
 
@@ -97,6 +97,8 @@ impl Administrator for FakeAdministrator {
 
 type Place = (Key, String, Option<RawValue>);
 type Book = Vec<(Setting, Record)>;
+/// The places it was to write, the keys that weren't there, and its book.
+type Stopped = (Vec<Place>, Vec<Key>, Book);
 
 /// Does with registry values what nova-nix does: all or nothing, and a run that was stopped is
 /// taken back by the next one.
@@ -104,7 +106,7 @@ struct FakeNova {
     fake: FakePc,
     plans: RefCell<BTreeMap<PathBuf, Vec<RegistryValue>>>,
     book: RefCell<Book>,
-    stopped: RefCell<Option<(Vec<Place>, Book)>>,
+    stopped: RefCell<Option<Stopped>>,
     calls: RefCell<Vec<&'static str>>,
     /// It fails after its dry run, before it changes anything.
     fails: Cell<bool>,
@@ -113,13 +115,16 @@ struct FakeNova {
 impl FakeNova {
     fn take_back(&self) -> Result<()> {
         let stopped = self.stopped.borrow().clone();
-        if let Some((places, book)) = stopped {
+        if let Some((places, missing, book)) = stopped {
             let pc = self.fake.pc();
             for (key, name, value) in places {
                 match value {
                     Some(value) => pc.registry.set(&key, &name, &value)?,
                     None => pc.registry.delete_value(&key, &name)?,
                 }
+            }
+            for key in missing.iter().rev() {
+                pc.registry.delete_key_if_empty(key)?;
             }
             *self.book.borrow_mut() = book;
             *self.stopped.borrow_mut() = None;
@@ -140,15 +145,20 @@ impl FakeNova {
         let held = self.book.borrow().clone();
         let wanted: Vec<Setting> = wanted.iter().cloned().map(Setting::Registry).collect();
         let all = held.iter().map(|(setting, _)| setting).chain(&wanted);
-        let mut places = Vec::new();
+        let (mut places, mut missing) = (Vec::new(), Vec::new());
         for setting in all {
             let Setting::Registry(value) = setting else {
                 unreachable!()
             };
+            for key in value.key.chain() {
+                if !pc.registry.key_exists(&key)? && !missing.contains(&key) {
+                    missing.push(key);
+                }
+            }
             let found = pc.registry.get(&value.key, &value.name)?;
             places.push((value.key.clone(), value.name.clone(), found));
         }
-        *self.stopped.borrow_mut() = Some((places, held.clone()));
+        *self.stopped.borrow_mut() = Some((places, missing, held.clone()));
         let work = || -> Result<Book> {
             let mut book = Vec::new();
             for (setting, mut record) in held.iter().cloned().rev() {
@@ -516,6 +526,10 @@ fn random_pc(random: &mut Random) -> Bench {
     let pc = fake.pc();
     pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
     put(&pc, ENVIRONMENT, "Path", "C:\\Windows");
+    for software in ["hkcu\\software", "hklm\\software"] {
+        let mut world = fake.world();
+        world.registry.entry(software.into()).or_default();
+    }
     for (key, name) in [
         ("HKCU\\Software\\N", "A"),
         ("HKCU\\Software\\N", "C"),
@@ -623,7 +637,7 @@ impl Bench {
         });
         // What a run of nova-nix that was stopped puts back first.
         let stopped = self.user.stopped.borrow().clone();
-        let stopped = json!(stopped.map(|(places, _)| places));
+        let stopped = json!(stopped.map(|(places, ..)| places));
         let mut all = originals.chain(copies).chain([live, stopped]);
         all.any(|found| holds(&found, &edit.wrote))
     }
@@ -750,6 +764,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             }
         }
         let before = seen(&pc, &settings);
+        let world = bench.fake.world().clone();
         let mut story = Story {
             bench: &bench,
             steps: vec![format!("seed {seed}")],
@@ -849,7 +864,24 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             "{story}"
         );
         assert!(!state.nova_nix && state.current.is_none());
+        if !others && state.settings.is_empty() && done.left.is_empty() {
+            assert_eq!(left_behind(&world, &bench.fake.world()), [""; 0], "{story}");
+        }
     }
+}
+
+// The empty keys and folders that a restore forgot. A key that both nova-nix and win-rebuild wrote
+// in can stay, since neither knows which of them made it for the other. So can a folder of tasks,
+// after a kill between the making of two.
+fn left_behind(before: &World, now: &World) -> Vec<String> {
+    let is_new = |key: &&String| {
+        !before.registry.contains_key(*key) && !key.starts_with("hkcu\\software\\n")
+    };
+    let keys = now.registry.keys().filter(is_new);
+    let folders = now.folders.difference(&before.folders);
+    // After a kill nix-win's own cache may keep the folder of the taskbar's layout.
+    let folders = folders.filter(|folder| !folder.starts_with("c:\\users"));
+    keys.chain(folders).cloned().collect()
 }
 
 fn binary(name: &str, hex: &str) -> Setting {
@@ -1177,6 +1209,91 @@ fn what_an_elevated_step_did_before_the_run_was_killed_is_put_back() {
     let done = bench.restore();
     assert_eq!((done.problems.len(), done.left.len()), (0, 0));
     assert_eq!(live(&bench, &machine), theirs);
+}
+
+#[test]
+fn an_undo_that_has_to_wait_keeps_its_record_until_it_is_done() {
+    let bench = bench();
+    let pc = bench.fake.pc();
+    pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
+    bench.fake.world().shell.taskbar_process = 1;
+    let before = bench.fake.world().clone();
+    let taskbar = setting("taskbar", json!({ "pins": ["C:\\arke.exe"] }));
+    bench.switch(&bench.plan("1", vec![taskbar]));
+    let is_kept = |bench: &Bench| {
+        let settings = bench.state().settings;
+        let mut settings = settings.iter().map(|kept| &kept.setting);
+        settings.any(|setting| matches!(setting, Setting::Taskbar(_)))
+    };
+    // While its policies are set, Windows would read the layout again.
+    bench.administrator.how.set(Pretend::Decline);
+    let next = bench.plan("2", vec![]);
+    for _ in 0..2 {
+        assert_eq!(bench.switch(&next).waits.len(), 1);
+        assert!(is_kept(&bench));
+    }
+    assert_eq!(bench.restore().waits.len(), 1);
+    assert!(is_kept(&bench));
+    bench.administrator.how.set(Pretend::Agree);
+    assert_eq!(bench.restore().waits, [""; 0]);
+    assert!(!is_kept(&bench));
+    assert_eq!(*bench.fake.world(), before);
+}
+
+#[test]
+fn what_was_set_last_is_put_back_first() {
+    let files = ["f", "g"].map(|name| {
+        let path = format!("D:\\data\\{name}");
+        setting("file", json!({ "path": path, "contents": "YQ==" }))
+    });
+    let machine = ["V", "W"].map(|name| registry("HKLM\\SOFTWARE\\M", name, json!(1)));
+    let mut half_way = [0, 0];
+    for writes in 0..40 {
+        let bench = bench();
+        for number in 1..3 {
+            let settings = [&files[..number], &machine[..number]].concat();
+            bench.switch(&bench.plan(&number.to_string(), settings));
+        }
+        bench.fake.refuse_after(writes, true);
+        let _ = bench.run(|engine, open| engine.restore(open, None));
+        let pc = bench.fake.pc();
+        for (both, half_way) in [&files, &machine].into_iter().zip(&mut half_way) {
+            let [first, second] = both.each_ref().map(|setting| is_so(setting, &pc));
+            assert!(first || !second, "{writes}");
+            *half_way += usize::from(first && !second);
+        }
+    }
+    assert!(half_way.iter().all(|count| *count > 0), "{half_way:?}");
+}
+
+#[test]
+fn whoever_goes_last_takes_the_folders_and_keys_away() {
+    let file = |name: &str| {
+        let path = format!("D:\\data\\new\\{name}");
+        setting("file", json!({ "path": path, "contents": "YQ==" }))
+    };
+    let machine = |name: &str| registry("HKLM\\SOFTWARE\\New\\Key", name, json!(1));
+    let link = json!({ "path": "D:\\data\\new\\a.lnk", "link": { "target": "C:\\x.exe" } });
+    // The first of each kind makes the folder and the key.
+    let first = [file("f"), machine("V")];
+    let second = [file("g"), machine("W"), setting("shortcut", link)];
+    let both = [&first[..], &second[..]].concat();
+    for last in [
+        None,
+        Some(vec![]),
+        Some(first.to_vec()),
+        Some(second.to_vec()),
+    ] {
+        let bench = bench();
+        let before = bench.fake.world().clone();
+        bench.switch(&bench.plan("1", first.to_vec()));
+        bench.switch(&bench.plan("2", both.clone()));
+        if let Some(last) = last {
+            bench.switch(&bench.plan("3", last));
+        }
+        bench.restore();
+        assert_eq!(*bench.fake.world(), before);
+    }
 }
 
 #[test]
