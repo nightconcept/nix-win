@@ -21,10 +21,12 @@ let
   run = text: lib.optionalString (text != "") ". ${block text}\n";
 
   # An alias that is there already, such as PowerShell's own `gc`, would hide the function.
-  removeAlias = name: "Remove-Item -LiteralPath ${quote "Alias:${name}"} -Force -ErrorAction Ignore\n";
+  removeAlias = name: "Remove-Alias -Name ${quote name} -Force -ErrorAction Ignore\n";
+  # Without the scope, PowerShell takes the names `.`, `..` and `\` for a folder.
   function =
     name: body:
-    removeAlias name + "Set-Item -LiteralPath ${quote "Function:${name}"} -Value ${block body} -Force\n";
+    removeAlias name
+    + "Set-Item -LiteralPath ${quote "Function:global:${name}"} -Value ${block body} -Force\n";
 
   alias =
     name: command:
@@ -49,6 +51,9 @@ let
     map (group: "${option} has ${lib.concatStringsSep " and " group}, which are one name in PowerShell") (
       lib.filter (group: lib.length group > 1) (lib.attrValues (lib.groupBy lib.toLower names))
     );
+
+  emptyName =
+    option: names: lib.optional (lib.elem "" names) "${option} has an empty name";
 
   interactive =
     lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases) + run cfg.interactiveShellInit;
@@ -114,7 +119,12 @@ in
 
       nix-win.plan.errors =
         sameNames "programs.powershell.functions" (lib.attrNames cfg.functions)
-        ++ sameNames "programs.powershell.shellAliases" (lib.attrNames cfg.shellAliases);
+        ++ sameNames "programs.powershell.shellAliases" (lib.attrNames cfg.shellAliases)
+        ++ emptyName "programs.powershell.functions" (lib.attrNames cfg.functions)
+        ++ emptyName "programs.powershell.shellAliases" (lib.attrNames cfg.shellAliases);
+
+      nix-win.plan.notes = lib.optional (cfg.shellAliases ? ".")
+        "programs.powershell.shellAliases.\".\" runs only as `& '.'`, since PowerShell reads a `.` that is typed as its own operator";
     })
   ];
 }

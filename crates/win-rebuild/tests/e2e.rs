@@ -200,7 +200,11 @@ fn what_windows_cannot_have_stops_the_build() {
               (old: { buildCommand = old.buildCommand + "check-jsonschema x; echo b >> $out"; });
           home.file.".tags".source = (pkgs.formats.yaml { tags = true; }).generate "tags" { a = 1; };
           home.file.".lua".source = (pkgs.formats.lua { }).generate "lua" { a = 1; };
-          programs.powershell = { enable = true; functions = { g = "1"; G = "2"; }; };
+          programs.powershell = {
+            enable = true;
+            functions = { g = "1"; G = "2"; "" = "3"; };
+            shellAliases."" = "git";
+          };
           home.file.".mine" = lib.mkIf true { text = "x"; onChange = lib.mkForce "echo x"; };
           xdg.configFile."mine" = { text = "x"; onChange = "echo x"; };
           home.sessionVariablesExtra = "export A=1";
@@ -230,6 +234,8 @@ fn what_windows_cannot_have_stops_the_build() {
         "home.file.\".tags\" is made by a build",
         "home.file.\".lua\" is made by a build",
         "programs.powershell.functions has G and g, which are one name",
+        "programs.powershell.functions has an empty name",
+        "programs.powershell.shellAliases has an empty name",
         "home.file.\".mine\".onChange is Bash",
         "xdg.configFile.mine.onChange is Bash",
         "home.sessionVariablesExtra is Bash",
@@ -248,15 +254,19 @@ fn what_windows_cannot_have_stops_the_build() {
 }
 
 fn pwsh(path: &Path, args: &[&str]) -> String {
-    let output = Command::new("pwsh")
+    let output = pwsh_output(path, args);
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+}
+
+fn pwsh_output(path: &Path, args: &[&str]) -> Output {
+    Command::new("pwsh")
         .arg("-NoProfile")
         .args(args)
         .env("PATH", path)
         .env("PSModuleAnalysisCachePath", path.join("modules"))
         .env_remove("TERM")
         .output()
-        .unwrap();
-    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+        .unwrap()
 }
 
 const PROFILE: &str = "Documents/PowerShell/Microsoft.PowerShell_profile.ps1";
@@ -352,6 +362,54 @@ fn the_powershell_profile_survives_every_value() {
         ],
     );
     assert_eq!(script, "init\nhere\nFalse\n");
+}
+
+/// What `code` prints in a session whose profile has `settings`, and which has only Windows' own
+/// programs. The profile and `code` may print no error.
+fn session(settings: &str, code: &str) -> String {
+    let (dir, flake) = flake_with(&format!(
+        "{{ home.stateVersion = \"26.11\"; programs.powershell.enable = true; {settings} }}"
+    ));
+    let plan = plan_of(&flake);
+    let text = value_of(&plan, "path", PROFILE)["text"].as_str().unwrap();
+    let profile = dir.path().join("profile.ps1");
+    std::fs::write(&profile, text).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let typed = format!(
+        "Set-Location '{}'; . '{}'; {code}; exit",
+        work.display(),
+        profile.display()
+    );
+    let path = Path::new(r"C:\Windows\System32");
+    let output = pwsh_output(path, &["-NoExit", "-Command", &typed]);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{text}");
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+}
+
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn any_name_makes_an_alias_or_function() {
+    let settings = r#"
+        programs.powershell = {
+          functions = {
+            "\\" = "'root'";
+            "two\nlines" = "'function'";
+            "?" = "'question'";
+          };
+          shellAliases = {
+            "." = "Write-Output here";
+            ".." = "Write-Output up";
+            "..." = "Write-Output";
+            "a\nb" = "Write-Output alias";
+          };
+        };
+    "#;
+    let code = "& '.'; .. 1; ... far; \\; & \"two`nlines\"; & \"a`nb\"; ?";
+    assert_eq!(
+        session(settings, code),
+        "here\nup\n1\nfar\nroot\nfunction\nalias\nquestion\n"
+    );
 }
 
 #[test]
