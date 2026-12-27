@@ -22,6 +22,7 @@ impl Session<'_> {
         let state = self.look()?;
         let mut text = String::new();
         let mut is_clean = true;
+        let go_on = state.command_to_go_on();
         let mut differs = |title: &str, lines: &str| {
             is_clean = false;
             text.push_str(&format!("{title}\n{}", indented(lines)));
@@ -35,19 +36,22 @@ impl Session<'_> {
                     .collect();
                 left.extend(state.nova_nix.then(|| "what nova-nix set".to_string()));
                 if !left.is_empty() {
-                    differs(
-                        "Not put back yet; run win-rebuild restore again:",
-                        &left.join("\n"),
-                    );
+                    let title = format!("Not put back yet; run {go_on} to go on:");
+                    differs(&title, &left.join("\n"));
                 }
                 "No generation is current\n".to_string()
             }
             Some((generation, changes)) => {
                 if let Ended::Partial(problems) = &generation.ended {
-                    differs("Failed at the last switch:", &problems.join("\n"));
+                    let title =
+                        "Failed at the last run; once what stopped it is out of the way, run";
+                    differs(&format!("{title} {go_on}:"), &problems.join("\n"));
                 }
                 if generation.ended == Ended::Unfinished {
-                    differs("The last switch was ended", "run win-rebuild switch again");
+                    differs(
+                        "The last run was ended before it was done",
+                        &format!("run {go_on} to go on"),
+                    );
                 }
                 if !changes_nothing(&changes.user) {
                     differs("Your settings, by nova-nix:", &changes.user);
@@ -75,7 +79,7 @@ impl Session<'_> {
         if state.explorer {
             differs(
                 "Explorer has to restart before all of it shows",
-                "close every folder window and run win-rebuild switch again",
+                &format!("close every folder window and run {go_on}"),
             );
         }
         if is_clean && state.current.is_some() {
@@ -92,7 +96,7 @@ impl Session<'_> {
         let mut open = self.open()?;
         let previous = self.plan_of_current(&open.state)?;
         let done = self.engine().restore(&mut open, previous.as_deref())?;
-        let worked = self.tell(&done);
+        let worked = self.tell(&done, &open.state);
         let state = &open.state;
         if state.settings.is_empty() && !state.nova_nix {
             let except = match done.left.is_empty() {

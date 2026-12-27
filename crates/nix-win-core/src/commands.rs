@@ -361,7 +361,7 @@ impl<'a> Session<'a> {
                  later switch\n",
             );
         }
-        if let Some(refusal) = changes.refusal(false) {
+        if let Some(refusal) = changes.refusal(Target::Config, false) {
             out.push_str(&format!("\nA switch wouldn't start: {refusal}\n"));
         }
         Ok(out)
@@ -384,7 +384,7 @@ impl<'a> Session<'a> {
                 if let Some(number) = open.state.unfinished_rollback() {
                     (self.say)(&format!(
                         "The rollback to generation {number} didn't finish, so this finishes it. \
-                         To go further back, use --switch-generation NUMBER"
+                         To go further back, use win-rebuild --switch-generation NUMBER"
                     ));
                 }
                 open.state.rollback_target()?
@@ -429,19 +429,22 @@ impl<'a> Session<'a> {
                 false => format!("Generation {number} is current, but only in part"),
             });
         }
-        Ok(self.tell(&done))
+        Ok(self.tell(&done, &open.state))
     }
 
     /// Say what is left to do. Tells whether nothing failed.
-    pub(crate) fn tell(&self, done: &Done) -> bool {
+    pub(crate) fn tell(&self, done: &Done, state: &State) -> bool {
         for (title, lines) in [("Waits:", &done.waits), ("Failed:", &done.problems)] {
             if !lines.is_empty() {
                 let list = indented(&lines.join("\n"));
                 (self.say)(&format!("{title}\n{}", list.trim_end()));
             }
         }
-        if !done.problems.is_empty() {
-            (self.say)("Run it again to do the rest");
+        if !done.problems.is_empty() || !done.waits.is_empty() {
+            (self.say)(&format!(
+                "Once what is in the way is gone, run {} to do the rest",
+                state.command_to_go_on()
+            ));
         }
         if done.restart_windows {
             (self.say)("Restart Windows to finish some of the changes");

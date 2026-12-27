@@ -107,14 +107,26 @@ impl State {
         if let Some(number) = self.unfinished_rollback() {
             return Ok(number);
         }
-        let current = self
-            .current
-            .context("no generation is current; name one with --switch-generation")?;
+        let current = self.current.context(
+            "no generation is current; win-rebuild --list-generations shows them, and win-rebuild \
+             --switch-generation NUMBER goes to one",
+        )?;
         let older = self.generations.iter().map(|g| g.number);
         older
             .filter(|number| *number < current)
             .max()
             .with_context(|| format!("there is no generation before {current}"))
+    }
+
+    /// The command that goes on with what the user last asked for. A new config is always the newest
+    /// generation, so any other was asked for by its number.
+    pub fn command_to_go_on(&self) -> String {
+        let newest = self.generations.iter().map(|g| g.number).max();
+        match self.current {
+            None => "win-rebuild restore".into(),
+            Some(number) if Some(number) == newest => "win-rebuild switch".into(),
+            Some(number) => format!("win-rebuild --switch-generation {number}"),
+        }
     }
 
     /// The records of the apps that came and went since a generation was last current. Those of a

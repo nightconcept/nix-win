@@ -155,7 +155,7 @@ impl Changes {
     }
 
     /// Why a switch wouldn't start.
-    pub fn refusal(&self, force: bool) -> Option<String> {
+    pub fn refusal(&self, target: Target, force: bool) -> Option<String> {
         let refused = self
             .edited
             .iter()
@@ -169,9 +169,15 @@ impl Changes {
             why.push(format!("nix-win can't do this:{}", list(&self.refused)));
         }
         if !force && !edited.is_empty() {
+            let way = match target {
+                Target::Config => "Put them in the config, or run win-rebuild switch".to_string(),
+                Target::Generation(number) => {
+                    format!("Put them back, or run win-rebuild --switch-generation {number}")
+                }
+            };
             why.push(format!(
                 "these are no longer as nix-win left them:{}\n\
-                 Put them in the config, or give --force to replace them; a copy is kept",
+                 {way} --force to replace them; a copy is kept",
                 list(&edited)
             ));
         }
@@ -489,7 +495,7 @@ impl Engine<'_> {
     ) -> Result<Done> {
         open.state = self.settled(&open.state);
         let changes = self.compare(&open.state, previous, wanted, target, force)?;
-        if let Some(refusal) = changes.refusal(force) {
+        if let Some(refusal) = changes.refusal(target, force) {
             bail!("nothing was changed: {refusal}");
         }
         for line in changes.lines() {

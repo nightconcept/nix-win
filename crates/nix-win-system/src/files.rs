@@ -95,6 +95,7 @@ impl Files for LiveFiles {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         check_no_link(self, path)?;
+        check_not_read_only(path)?;
         make_folder_of(path)?;
         // In one piece, since half a file after a kill would look like the work of someone else.
         let whole = || -> Result<()> {
@@ -184,6 +185,17 @@ pub(crate) fn check_no_link(files: &dyn Files, path: &Path) -> Result<()> {
         bail!(
             "{} is a symbolic link, which nix-win leaves alone; delete the link, or take the file \
              out of the config",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+// Windows says only that access is denied.
+fn check_not_read_only(path: &Path) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|file| file.permissions().readonly()) {
+        bail!(
+            "{} is read-only; clear that box in its properties first",
             path.display()
         );
     }

@@ -21,6 +21,9 @@ struct Cli {
     command: Option<Command>,
     #[command(flatten)]
     generations: Generations,
+    /// Replace what is no longer as nix-win left it, and keep a copy
+    #[arg(long, requires = "Generations")]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -110,7 +113,7 @@ fn run(cli: Cli) -> Result<bool> {
         Ok(Some(worked))
     };
     match cli.command {
-        None => return Ok(older(&cli.generations, false)?.unwrap_or(true)),
+        None => return Ok(older(&cli.generations, cli.force)?.unwrap_or(true)),
         Some(Command::Build(args)) => {
             let (flake, session) = start(&args)?;
             print_out(&format!("{}\n", session.build(&flake)?.display()));

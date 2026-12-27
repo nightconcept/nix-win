@@ -119,7 +119,38 @@ impl Bench {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        let output = self.command(args).output().unwrap();
+        for named in named_commands(&shown(&output)) {
+            let named = with_number_1(&named);
+            let mut help = self.command(&[named.as_slice(), &["--help"]].concat());
+            let help = help.output().unwrap();
+            assert!(help.status.success(), "{args:?} names {named:?}");
+        }
+        output
+    }
+
+    // A script that a run stays at until `hold` is gone.
+    fn waiting_script(&self) -> Value {
+        let text = format!(
+            "'x' > '{}'; while (Test-Path '{}') {{ Start-Sleep -Milliseconds 50 }}",
+            self.at("begun").display(),
+            self.at("hold").display()
+        );
+        let script = json!({ "name": "s", "text": text, "admin": false });
+        entry("activationScript", "script", script)
+    }
+
+    fn kill_in_script(&self, args: &[&str]) {
+        let _ = std::fs::remove_file(self.at("begun"));
+        std::fs::write(self.at("hold"), "").unwrap();
+        let mut child = self.command(args).stderr(Stdio::null()).spawn().unwrap();
+        while !self.at("begun").exists() {
+            assert_eq!(child.try_wait().unwrap(), None);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_file(self.at("hold")).unwrap();
     }
 
     fn works(&self, args: &[&str]) -> String {
@@ -176,6 +207,32 @@ fn entry(kind: &str, option: &str, value: Value) -> Value {
 fn shown(output: &Output) -> String {
     let both = [output.stdout.as_slice(), &output.stderr].concat();
     String::from_utf8(both).unwrap()
+}
+
+/// The arguments of each `win-rebuild ...` in a text. `NUMBER` is one that the user picks.
+fn named_commands(text: &str) -> Vec<Vec<String>> {
+    let words = text.split("win-rebuild ").skip(1).map(|rest| {
+        let mut command: Vec<String> = Vec::new();
+        for word in rest.split_whitespace() {
+            let plain = word.trim_end_matches([':', ';', ',', '.', ')']);
+            let is_number = plain == "NUMBER" || plain.parse::<u64>().is_ok();
+            let is_command = command.is_empty() && ["switch", "restore", "status"].contains(&plain);
+            if !is_number && !is_command && !plain.starts_with("--") {
+                break;
+            }
+            command.push(plain.to_string());
+            if plain != word {
+                break;
+            }
+        }
+        command
+    });
+    words.filter(|command| !command.is_empty()).collect()
+}
+
+fn with_number_1(command: &[String]) -> Vec<&str> {
+    let words = command.iter().map(String::as_str);
+    words.map(|w| if w == "NUMBER" { "1" } else { w }).collect()
 }
 
 fn read(path: &Path) -> String {
@@ -413,32 +470,12 @@ fn the_config_of_another_user_changes_nothing() {
 fn a_switch_that_is_killed_can_be_taken_back_or_completed() {
     for command in ["restore", "switch"] {
         let bench = bench();
-        let begun = bench.at("begun");
-        let hold = bench.at("hold");
-        std::fs::write(&hold, "").unwrap();
-        let text = format!(
-            "'x' > '{}'; while (Test-Path '{}') {{ Start-Sleep -Milliseconds 50 }}",
-            begun.display(),
-            hold.display()
-        );
-        let script = json!({ "name": "s", "text": text, "admin": false });
         bench.config(json!([
             bench.binary("A", "01"),
             bench.file("f", "ours"),
-            entry("activationScript", "script", script),
+            bench.waiting_script(),
         ]));
-        let mut child = bench
-            .command(&["switch"])
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        while !begun.exists() {
-            assert_eq!(child.try_wait().unwrap(), None);
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        child.kill().unwrap();
-        child.wait().unwrap();
-        std::fs::remove_file(&hold).unwrap();
+        bench.kill_in_script(&["switch"]);
         let status = bench.fails(&["status"]);
         assert!(status.contains("unfinished"), "{status}");
 
@@ -448,4 +485,139 @@ fn a_switch_that_is_killed_can_be_taken_back_or_completed() {
         bench.works(&["restore"]);
         assert_eq!((bench.value("A"), bench.at("f").exists()), (None, false));
     }
+}
+
+#[test]
+fn every_command_that_a_message_names_does_what_the_user_asked_for() {
+    type Journey = fn(&Bench) -> Vec<String>;
+    // Three generations, then what the user did. Each gives what was said, with nothing in the way
+    // any more, and the file has to end as named.
+    let journeys: [(&str, &str, Journey); 9] = [
+        ("an edit before a switch", "four", |bench| {
+            std::fs::write(bench.at("f"), "mine").unwrap();
+            bench.config(json!([bench.file("f", "four")]));
+            vec![bench.fails(&["switch"])]
+        }),
+        ("a switch that failed", "four", |bench| {
+            bench.config(json!([bench.file("f", "four")]));
+            let open = bench.hold("f");
+            let said = bench.fails(&["switch"]);
+            drop(open);
+            vec![said, bench.fails(&["status"])]
+        }),
+        ("a switch that was ended", "four", |bench| {
+            bench.config(json!([bench.file("f", "four"), bench.waiting_script()]));
+            bench.kill_in_script(&["switch"]);
+            vec![bench.fails(&["status"])]
+        }),
+        ("an edit before a rollback", "two", |bench| {
+            std::fs::write(bench.at("f"), "mine").unwrap();
+            vec![bench.fails(&["--rollback"])]
+        }),
+        ("a rollback that failed", "two", |bench| {
+            let open = bench.hold("f");
+            let said = bench.fails(&["--rollback"]);
+            drop(open);
+            vec![said, bench.fails(&["status"])]
+        }),
+        ("a rollback that was ended", "two", |bench| {
+            bench.config(json!([bench.file("f", "two"), bench.waiting_script()]));
+            bench.works(&["switch"]);
+            bench.config(json!([bench.file("f", "five")]));
+            bench.works(&["switch"]);
+            bench.kill_in_script(&["--rollback"]);
+            vec![bench.fails(&["status"])]
+        }),
+        ("an edit after a rollback that failed", "two", |bench| {
+            let open = bench.hold("f");
+            bench.fails(&["--rollback"]);
+            drop(open);
+            std::fs::write(bench.at("f"), "mine").unwrap();
+            vec![bench.fails(&["--rollback"])]
+        }),
+        ("a restore that failed", "theirs", |bench| {
+            let open = bench.hold("f");
+            let said = bench.fails(&["restore"]);
+            drop(open);
+            vec![said, bench.fails(&["status"])]
+        }),
+        ("a rollback after a restore", "one", |bench| {
+            bench.works(&["restore"]);
+            vec![bench.fails(&["--rollback"])]
+        }),
+    ];
+    let check = |(name, ends_as, journey): (&str, &str, Journey)| {
+        let bench = bench();
+        std::fs::write(bench.at("f"), "theirs").unwrap();
+        for text in ["one", "two", "three"] {
+            bench.config(json!([bench.file("f", text)]));
+            bench.works(&["switch"]);
+        }
+        let said = journey(&bench);
+        for text in &said {
+            let commands = named_commands(text);
+            assert!(!commands.is_empty(), "{name}: {text}");
+            for command in commands {
+                // Another generation is another wish.
+                if command.contains(&"NUMBER".to_string()) && ends_as != "one" {
+                    continue;
+                }
+                let command = with_number_1(&command);
+                let done = bench.works(&command);
+                if command != ["--list-generations"] {
+                    assert_eq!(read(&bench.at("f")), ends_as, "{name}: {text}{done}");
+                    bench.works(&["status"]);
+                }
+            }
+        }
+        bench.works(&["restore"]);
+        assert_eq!(read(&bench.at("f")), "theirs", "{name}");
+    };
+    std::thread::scope(|scope| {
+        for journey in journeys {
+            scope.spawn(move || check(journey));
+        }
+    });
+}
+
+#[test]
+fn what_waits_for_explorer_goes_on_with_what_the_user_asked_for() {
+    let bench = bench();
+    std::fs::write(bench.at("f"), "theirs").unwrap();
+    for text in ["one", "two"] {
+        bench.config(json!([bench.file("f", text), bench.explorer_value()]));
+        bench.works(&["switch"]);
+    }
+    for (args, ends_as) in [
+        (&["switch"][..], "two"),
+        (&["--rollback"], "one"),
+        (&["restore"], "theirs"),
+    ] {
+        let said = [bench.works(args), bench.fails(&["status"])];
+        for text in said {
+            let commands = named_commands(&text);
+            assert_eq!(commands.len(), 1, "{text}");
+            bench.works(&with_number_1(&commands[0]));
+            assert_eq!(read(&bench.at("f")), ends_as, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_read_only_file_is_named_as_what_is_in_the_way() {
+    let bench = bench();
+    std::fs::write(bench.at("f"), "theirs").unwrap();
+    let set = |read_only| {
+        let mut rights = std::fs::metadata(bench.at("f")).unwrap().permissions();
+        rights.set_readonly(read_only);
+        std::fs::set_permissions(bench.at("f"), rights).unwrap();
+    };
+    set(true);
+    bench.config(json!([bench.file("f", "ours")]));
+    let said = bench.fails(&["switch"]);
+    assert!(said.contains("is read-only"), "{said}");
+    set(false);
+    bench.works(&["switch"]);
+    assert_eq!(read(&bench.at("f")), "ours");
+    bench.works(&["restore"]);
 }
