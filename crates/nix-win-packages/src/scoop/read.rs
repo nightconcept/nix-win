@@ -148,8 +148,8 @@ impl Scoop<'_> {
     /// A list that can't be read is an error, so that it is never taken for an empty one. One app or
     /// bucket that can't be read is marked so in the result, for [`compare`](super::compare) to leave.
     pub fn read(&self, desired: &Desired) -> Result<Observed> {
-        desired.validate()?;
         super::config::recover(&self.setup).context("scoop")?;
+        desired.validate()?;
         if !self.setup.core().join("bin/scoop.ps1").exists() {
             bail!(
                 "scoop: Scoop is not installed in {}",

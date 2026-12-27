@@ -752,8 +752,15 @@ mod tests {
         leave();
         let setup = world.setup();
         let runner = &runner;
+        let scoop = Scoop { runner, setup };
         // There is no Scoop to read here, and the token goes first.
-        assert!(Scoop { runner, setup }.read(&world.desired).is_err());
+        assert!(scoop.read(&world.desired).is_err());
+        assert!(!world.path("scratch/private-download").exists());
+
+        leave();
+        world.declare("no-such-bucket", "app");
+        let error = scoop.read(&world.desired).unwrap_err().to_string();
+        assert!(error.contains("no-such-bucket is not declared"), "{error}");
         assert!(!world.path("scratch/private-download").exists());
     }
 
