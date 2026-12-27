@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::Pc;
@@ -65,6 +65,25 @@ pub(crate) fn restart_around(pc: &Pc, work: impl FnOnce() -> Result<()>) -> Resu
     explorer.start()?;
     worked?;
     Ok(Restart::Done)
+}
+
+/// For a try that is to leave Explorer alone.
+pub struct NoExplorer;
+
+impl Explorer for NoExplorer {
+    fn shell(&self) -> Result<Shell> {
+        Ok(Shell::default())
+    }
+
+    fn exit(&self, _: u32) -> Result<()> {
+        bail!("there is no Explorer to exit")
+    }
+
+    fn start(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn wait(&self) {}
 }
 
 /// The Explorer of this session.

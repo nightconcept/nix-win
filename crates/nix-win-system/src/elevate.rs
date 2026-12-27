@@ -164,6 +164,19 @@ pub fn run(pc: &Pc, operations: Vec<Operation>, arguments: &[&str]) -> Result<El
     run_with(pc, operations, &launcher, &Store::of_administrators()?)
 }
 
+struct Nobody;
+
+impl Launcher for Nobody {
+    fn launch(&self, _: &[String]) -> Result<Option<u32>> {
+        Ok(None)
+    }
+}
+
+/// What [`run`] does when the user says no, without asking.
+pub fn decline(pc: &Pc, operations: Vec<Operation>) -> Result<Elevated> {
+    run_with(pc, operations, &Nobody, &Store::of_administrators()?)
+}
+
 /// How the administrator's step of [`pretend`] goes.
 #[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
