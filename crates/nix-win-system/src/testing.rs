@@ -1,18 +1,39 @@
 //! A PC in memory, for tests that must not touch the real one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::Pc;
+use crate::app::Apps;
+use crate::feature::Features;
+use crate::hibernate::Power;
 use crate::registry::{Key, Listing, RawValue, Registry};
+use crate::service::{Services, StartType};
+use crate::task::{FoundTask, Tasks};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeService {
+    pub startup_type: StartType,
+    pub running: bool,
+    pub driver: bool,
+}
 
 /// What the PC holds. Two equal worlds are the same PC.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
     /// Keys and value names in lower case. The names as written are kept beside the data.
     pub registry: BTreeMap<String, BTreeMap<String, (String, RawValue)>>,
+    /// The other names are in lower case too.
+    pub services: BTreeMap<String, FakeService>,
+    pub features: BTreeMap<String, bool>,
+    pub tasks: BTreeMap<String, FoundTask>,
+    pub task_folders: BTreeSet<String>,
+    /// Full names of packages.
+    pub installed: BTreeSet<String>,
+    pub provisioned: BTreeSet<String>,
+    pub hibernate: bool,
 }
 
 /// A handle to a [`World`]. Its copies share the world.
@@ -28,6 +49,12 @@ impl FakePc {
     pub fn pc(&self) -> Pc {
         Pc {
             registry: Box::new(self.clone()),
+            services: Box::new(self.clone()),
+            features: Box::new(self.clone()),
+            tasks: Box::new(self.clone()),
+            apps: Box::new(self.clone()),
+            power: Box::new(self.clone()),
+            user_sid: "S-1-5-21-1-2-3-1001".into(),
         }
     }
 }
@@ -97,6 +124,144 @@ impl Registry for FakePc {
                 .map(str::to_string)
                 .collect(),
         }))
+    }
+}
+
+impl FakePc {
+    fn service<T>(&self, name: &str, change: impl FnOnce(&mut FakeService) -> T) -> Result<T> {
+        let mut world = self.world();
+        let service = world.services.get_mut(&name.to_lowercase());
+        Ok(change(service.context("no such service")?))
+    }
+}
+
+impl Services for FakePc {
+    fn start_type(&self, name: &str) -> Result<Option<StartType>> {
+        let world = self.world();
+        let service = world.services.get(&name.to_lowercase());
+        Ok(service.map(|service| service.startup_type))
+    }
+
+    fn is_program(&self, name: &str) -> Result<bool> {
+        let world = self.world();
+        let service = world.services.get(&name.to_lowercase());
+        Ok(service.is_none_or(|service| !service.driver))
+    }
+
+    fn is_running(&self, name: &str) -> Result<bool> {
+        self.service(name, |service| service.running)
+    }
+
+    fn set_start_type(&self, name: &str, start: StartType) -> Result<()> {
+        self.service(name, |service| service.startup_type = start)
+    }
+
+    fn set_running(&self, name: &str, running: bool) -> Result<()> {
+        self.service(name, |service| {
+            anyhow::ensure!(
+                !running || service.startup_type != StartType::Disabled,
+                "Windows doesn't start a disabled service"
+            );
+            service.running = running;
+            Ok(())
+        })?
+    }
+}
+
+impl Features for FakePc {
+    fn is_on(&self, name: &str) -> Result<Option<bool>> {
+        Ok(self.world().features.get(&name.to_lowercase()).copied())
+    }
+
+    fn set(&self, name: &str, on: bool) -> Result<bool> {
+        self.world().features.insert(name.to_lowercase(), on);
+        Ok(true)
+    }
+}
+
+impl Tasks for FakePc {
+    fn get(&self, path: &str) -> Result<Option<FoundTask>> {
+        Ok(self.world().tasks.get(&path.to_lowercase()).cloned())
+    }
+
+    fn register(&self, path: &str, xml: &str) -> Result<()> {
+        let task = FoundTask {
+            enabled: true,
+            xml: xml.to_string(),
+        };
+        self.world().tasks.insert(path.to_lowercase(), task);
+        Ok(())
+    }
+
+    fn set_enabled(&self, path: &str, enabled: bool) -> Result<()> {
+        let mut world = self.world();
+        let task = world.tasks.get_mut(&path.to_lowercase());
+        task.context("no such task")?.enabled = enabled;
+        Ok(())
+    }
+
+    fn delete(&self, path: &str) -> Result<()> {
+        self.world().tasks.remove(&path.to_lowercase());
+        Ok(())
+    }
+
+    fn folder_exists(&self, path: &str) -> Result<bool> {
+        Ok(self.world().task_folders.contains(&path.to_lowercase()))
+    }
+
+    fn create_folder(&self, path: &str) -> Result<()> {
+        self.world().task_folders.insert(path.to_lowercase());
+        Ok(())
+    }
+
+    fn delete_folder_if_empty(&self, path: &str) -> Result<()> {
+        let mut world = self.world();
+        let below = format!("{}\\", path.to_lowercase());
+        let used = world.tasks.keys().any(|task| task.starts_with(&below))
+            || world.task_folders.iter().any(|f| f.starts_with(&below));
+        if !used {
+            world.task_folders.remove(&path.to_lowercase());
+        }
+        Ok(())
+    }
+}
+
+fn packages(of: &BTreeSet<String>, name: &str) -> Vec<String> {
+    let start = format!("{}_", name.to_lowercase());
+    of.iter()
+        .filter(|package| package.to_lowercase().starts_with(&start))
+        .cloned()
+        .collect()
+}
+
+impl Apps for FakePc {
+    fn installed(&self, name: &str) -> Result<Vec<String>> {
+        Ok(packages(&self.world().installed, name))
+    }
+
+    fn remove(&self, full_name: &str) -> Result<()> {
+        self.world().installed.remove(full_name);
+        Ok(())
+    }
+
+    fn provisioned(&self, name: &str) -> Result<Vec<String>> {
+        Ok(packages(&self.world().provisioned, name))
+    }
+
+    fn deprovision(&self, full_name: &str) -> Result<()> {
+        self.world().provisioned.remove(full_name);
+        Ok(())
+    }
+}
+
+impl Power for FakePc {
+    fn can_hibernate(&self) -> Result<bool> {
+        Ok(self.world().hibernate)
+    }
+
+    fn set_hibernate(&self, on: bool) -> Result<()> {
+        self.world().hibernate = on;
+        Ok(())
     }
 }
 

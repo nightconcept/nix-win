@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub use live::LiveRegistry;
+pub(crate) use value::wide_bytes;
 pub use value::{Data, RawValue};
 
 use crate::Pc;

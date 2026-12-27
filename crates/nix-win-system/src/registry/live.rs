@@ -1,14 +1,17 @@
 use anyhow::{Context, Result, bail};
-use windows::Wdk::System::Registry::{KeyNameInformation, NtQueryKey};
+use windows::Wdk::System::Registry::{
+    KeyNameInformation, KeyValuePartialInformation, NtQueryKey, NtQueryValueKey, NtSetValueKey,
+};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-    ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, HANDLE,
+    STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
+    WIN32_ERROR,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
-    KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_VALUE_TYPE, RegCloseKey,
-    RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
+    KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, RegCloseKey, RegCreateKeyExW,
+    RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -126,6 +129,16 @@ fn fold(name: &str) -> String {
         .join("\\")
 }
 
+/// A string for the kernel, which points into `text`.
+fn unicode(text: &mut [u16]) -> Result<UNICODE_STRING> {
+    let length = u16::try_from(text.len() * 2).context("the name of a value is too long")?;
+    Ok(UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(text.as_mut_ptr()),
+    })
+}
+
 fn full_name(opened: &Open) -> Result<String> {
     // KEY_NAME_INFORMATION: the length in bytes, then the name.
     let mut buffer = vec![0u32; 1 + 32 * 1024 / 2];
@@ -154,35 +167,34 @@ impl Registry for LiveRegistry {
         let Some(opened) = self.open_to_read(key)? else {
             return Ok(None);
         };
-        let wide = HSTRING::from(name);
-        let mut bytes = Vec::new();
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        // KEY_VALUE_PARTIAL_INFORMATION: an index, the type, the length, then the data.
+        let mut buffer = vec![0u32; 64];
         loop {
-            let mut kind = REG_VALUE_TYPE::default();
-            let mut size = bytes.len() as u32;
-            // SAFETY: `size` is the length of `bytes`, and everything outlives the call.
-            let error = unsafe {
-                RegQueryValueExW(
-                    opened.0,
-                    &wide,
-                    None,
-                    Some(&mut kind),
-                    Some(bytes.as_mut_ptr()),
-                    Some(&mut size),
+            let mut needed = 0;
+            // SAFETY: the length given is that of `buffer`, which is aligned for the three u32.
+            let status = unsafe {
+                NtQueryValueKey(
+                    HANDLE(opened.0.0),
+                    &unicode(&mut wide)?,
+                    KeyValuePartialInformation,
+                    Some(buffer.as_mut_ptr().cast()),
+                    (buffer.len() * 4) as u32,
+                    &mut needed,
                 )
             };
-            if is_missing(error) {
-                return Ok(None);
+            match status {
+                STATUS_OBJECT_NAME_NOT_FOUND => return Ok(None),
+                STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL => {
+                    buffer.resize((needed as usize).div_ceil(4), 0);
+                    continue;
+                }
+                status => status.ok().with_context(|| format!("read {key}\\{name}"))?,
             }
-            let fits = size as usize <= bytes.len();
-            if error == ERROR_MORE_DATA || (error.is_ok() && !fits) {
-                bytes.resize(size as usize, 0);
-                continue;
-            }
-            check(error, || format!("read {key}\\{name}"))?;
-            bytes.truncate(size as usize);
+            let bytes = buffer[3..].iter().flat_map(|four| four.to_le_bytes());
             return Ok(Some(RawValue {
-                kind: kind.0,
-                bytes,
+                kind: buffer[1],
+                bytes: bytes.take(buffer[2] as usize).collect(),
             }));
         }
     }
@@ -207,17 +219,21 @@ impl Registry for LiveRegistry {
         check(error, || format!("open {key} to write"))?;
         let opened = Open(opened);
         self.check_link(&opened, key)?;
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        // `RegSetValueExW` looks past the data for a NUL and stores it too, so it can't put back a
+        // string that had none.
         // SAFETY: the name and the bytes outlive the call.
-        let error = unsafe {
-            RegSetValueExW(
-                opened.0,
-                &HSTRING::from(name),
+        let status = unsafe {
+            NtSetValueKey(
+                HANDLE(opened.0.0),
+                &unicode(&mut wide)?,
                 None,
-                REG_VALUE_TYPE(value.kind),
-                Some(&value.bytes),
+                value.kind,
+                Some(value.bytes.as_ptr().cast()),
+                value.bytes.len() as u32,
             )
         };
-        check(error, || format!("write {key}\\{name}"))
+        status.ok().with_context(|| format!("write {key}\\{name}"))
     }
 
     fn delete_value(&self, key: &Key, name: &str) -> Result<()> {

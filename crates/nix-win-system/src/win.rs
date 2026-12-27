@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, RPC_E_CHANGED_MODE};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PWSTR;
 
@@ -55,4 +56,29 @@ pub fn own_sid() -> Result<String> {
         ConvertSidToStringSidW(user.User.Sid, &mut text).context("write out the user's SID")?;
     }
     take_local(text)
+}
+
+/// COM on this thread, for as long as the value lives.
+pub struct Com(bool);
+
+impl Com {
+    pub fn start() -> Result<Self> {
+        // SAFETY: a call that succeeds is paired with the one in `drop`.
+        let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // The thread has COM already, with other threading, which does as well.
+        if started == RPC_E_CHANGED_MODE {
+            return Ok(Self(false));
+        }
+        started.ok().context("start COM")?;
+        Ok(Self(true))
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: pairs with the call in `start`.
+            unsafe { CoUninitialize() };
+        }
+    }
 }

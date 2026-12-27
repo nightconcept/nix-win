@@ -17,6 +17,7 @@ impl TestKey {
     fn pc(&self) -> Pc {
         Pc {
             registry: Box::new(LiveRegistry::below(&self.0)),
+            ..FakePc::default().pc()
         }
     }
 }

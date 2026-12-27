@@ -6,7 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Pc;
+use crate::app::{DeprovisionApp, RemoveApp};
+use crate::environment::{MachinePathEntry, MachineVariable};
+use crate::feature::OptionalFeature;
+use crate::hibernate::Hibernate;
 use crate::registry::RegistryValue;
+use crate::service::Service;
+use crate::task::ScheduledTask;
 
 /// How the PC stands to a wanted setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +31,8 @@ pub enum Comparison {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Outcome {
     pub changed: bool,
+    /// Machine variables changed. Call `announce_environment_change` once at the end.
+    pub environment_changed: bool,
     /// Windows has to restart before the change takes effect. Nothing here restarts it.
     pub restart_windows: bool,
     /// Explorer has to restart before the change shows.
@@ -169,4 +177,12 @@ macro_rules! settings {
 
 settings! {
     Registry(RegistryValue),
+    Service(Service),
+    OptionalFeature(OptionalFeature),
+    ScheduledTask(ScheduledTask),
+    RemoveApp(RemoveApp),
+    DeprovisionApp(DeprovisionApp),
+    Hibernate(Hibernate),
+    MachineVariable(MachineVariable),
+    MachinePathEntry(MachinePathEntry),
 }
