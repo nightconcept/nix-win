@@ -6,9 +6,10 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
 ```
 
 `win-rebuild` holds no Nix parser. Everything it writes is in `%LOCALAPPDATA%\nix-win`:
-`trees` (inputs, by `narHash`), `nova-nix`, `plans`, `store` (only if someone's Nix code fetches), `packages`
-(the package managers' scratch), `tmp` and `lock` (held by a run that reads or changes apps).
-`switch` isn't written yet, so nothing else on the PC changes.
+`trees` (inputs, by `narHash`), `nova-nix`, `plans`, `store` (only if someone's Nix code fetches), `packages` (the
+package managers' scratch), `lock` (held by a run that reads or changes apps), `tmp`, `taskbar` (the
+layout of the pins) and `state`. Only `state` can't be made again. With `NIX_WIN_CACHE` set to another folder, every
+administrator step counts as declined and Explorer is left alone, so a test of the real program can reach neither.
 
 ## Parts
 
@@ -19,6 +20,11 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
 | `core/src/nova.rs` | The pinned nova-nix: download, evaluate, `pc switch --dry-run` |
 | `core/src/plan.rs`, `render.rs` | The plan on disk, and TOML and JSON files |
 | `core/src/kinds/` | The `Applier` trait and the appliers |
+| `core/src/wanted.rs` | What a plan asks, as the settings of `crates/nix-win-system` |
+| `core/src/switch.rs` | The steps of a switch and of `restore`, over traits for nova-nix, the administrator and the apps |
+| `core/src/state.rs` | What is remembered, and the lock |
+| `core/src/status.rs` | `status` and `restore` |
+| `crates/nix-win-system` | Each kind of setting: read, compare, apply, undo, and the administrator's process |
 | `core/src/packages/` | Scoop, winget and npm apps of a plan: compare, apply, `update-versions` |
 | `crates/nix-win-packages` | How each package manager is read and driven; knows no plan and no Nix |
 | `core/src/commands.rs`, `crates/win-rebuild` | The commands |
@@ -144,8 +150,10 @@ older `win-rebuild` would read wrongly. Any other version is refused.
 | `file` | `path` below the profile or in full, and `text` or `sha256` | nova-nix; win-rebuild outside the profile |
 | `variable` | `name`, `value`, `expand` | nova-nix |
 | `pathEntry` | `entry` | nova-nix |
-| `package` | `name` from nixpkgs, and the Scoop `app` | win-rebuild, with Scoop's apps |
-| `scoop`, `winget`, `npm` | `settings`, or one `app` | win-rebuild, each manager as a whole |
+| `registry` | `key`, `name`, `value` | nova-nix below HKCU, where it can; win-rebuild the rest |
+| `service`, `scheduledTask`, `optionalFeature`, `removeApp`, `hibernate`, `machineVariable`, `machinePathEntry`, `activationScript` | the setting of that name in `crates/nix-win-system` | win-rebuild |
+| `package` | `name` from nixpkgs, and the Scoop `app` | win-rebuild, with Scoop's apps; not by `switch` yet |
+| `scoop`, `winget`, `npm` | `settings`, or one `app` | win-rebuild, each manager as a whole; not by `switch` yet |
 | `editorExtension` | `editor` (`vscode`, `cursor`, ...), `profile`, `id`, `version` | nobody yet: listed as not implemented |
 
 Every other kind has its options and entries in `modules/`, and `kinds/not_yet.rs` stops the build when one is set.
@@ -157,10 +165,10 @@ Every other kind has its options and entries in `modules/`, and `kinds/not_yet.r
    `nix-win.plan.errors` for what can't work and `nix-win.plan.notes` for what is left out. For a kind in
    `not_yet.rs`, that file is there already.
 2. **Rust:** implement `Applier` (`kinds/mod.rs`). `prepare` checks a value and may split the entry; `target`
-   names what it sets, so that two options can't set the same thing; `read`, `compare`, `apply` and `undo` work on the
-   PC. If nova-nix can apply it, return the change from `pc_change` instead. A registry value below HKCU
-   can do that, and one below HKLM returns `None`.
-   `build` also calls `compare` with null as the live value and lists each `NotApplied`.
+   names what it sets, so that two options can't set the same thing. If nova-nix can apply it, `pc_change` gives the
+   change; otherwise `own` gives a `Setting` of `crates/nix-win-system`, and the switch reads, compares, saves, applies
+   and undoes it. `Own::NotApplied` is for what can't be applied yet: `build` lists it, and `switch` leaves it out.
+   A kind whose `value` already is that of a `Setting` only needs its name in `KINDS` in `kinds/setting.rs`.
 3. **Register** it: `Appliers::register` replaces the stand-in with the same kind. An applier in a crate that
    depends on `nix-win-core` is registered in `win-rebuild`'s `main.rs`. One that wraps a crate without that
    dependency can go in `kinds/`, registered in `Appliers::standard`; then take its kind out of `not_yet.rs`.

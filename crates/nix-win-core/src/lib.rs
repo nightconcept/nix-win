@@ -10,6 +10,7 @@ pub mod plan;
 pub mod render;
 pub mod run_lock;
 pub mod state;
+pub mod status;
 pub mod switch;
 pub mod wanted;
 

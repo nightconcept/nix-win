@@ -309,7 +309,7 @@ fn source_info(locked: &Map<String, Value>) -> Map<String, Value> {
     info
 }
 
-fn utc_stamp(seconds: i64) -> String {
+pub(crate) fn utc_stamp(seconds: i64) -> String {
     let (days, time) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     // Counting years from 1 March puts the leap day at their end.
     let shifted = days + 719_468;

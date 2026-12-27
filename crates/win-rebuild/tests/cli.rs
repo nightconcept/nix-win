@@ -13,14 +13,6 @@ fn win_rebuild(args: &[&str]) -> Output {
         .unwrap()
 }
 
-#[test]
-fn switch_refuses() {
-    let output = win_rebuild(&["switch"]);
-    assert!(!output.status.success());
-    let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains("switch is not implemented yet"), "{text}");
-}
-
 /// Runs a command with a stand-in for nova-nix that answers with `plan` and `errors`.
 fn with_stand_in(plan: Value, errors: &str, exit: u8, args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
@@ -208,4 +200,11 @@ fn a_folder_without_a_flake_is_named() {
         assert!(text.contains("has no flake.nix"), "{text}");
         assert!(text.contains(dir.path().to_str().unwrap()), "{text}");
     }
+}
+
+#[test]
+fn the_elevated_step_is_reached_and_takes_no_other_arguments() {
+    let output = win_rebuild(&["elevated-step"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(shown(&output).contains("wrong arguments for the elevated step"));
 }

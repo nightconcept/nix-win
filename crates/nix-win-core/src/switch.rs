@@ -92,6 +92,15 @@ struct Line {
     text: String,
     option: String,
     admin: bool,
+    /// It runs at every switch, whatever the PC has.
+    runs: bool,
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let admin = if self.admin { ", as administrator" } else { "" };
+        write!(f, "{}{admin} ({})", self.text, self.option)
+    }
 }
 
 /// How a switch or a restore ended.
@@ -109,11 +118,13 @@ pub struct Done {
 
 impl Changes {
     pub fn lines(&self) -> Vec<String> {
-        let line = |line: &Line| {
-            let admin = if line.admin { ", as administrator" } else { "" };
-            format!("{}{admin} ({})", line.text, line.option)
-        };
-        self.lines.iter().map(line).collect()
+        self.lines.iter().map(Line::to_string).collect()
+    }
+
+    /// The lines of what isn't as the plan wants it.
+    pub fn differences(&self) -> Vec<String> {
+        let differences = self.lines.iter().filter(|line| !line.runs);
+        differences.map(Line::to_string).collect()
     }
 
     pub fn apps(&self) -> Option<&dyn AppChanges> {
@@ -266,6 +277,7 @@ impl Engine<'_> {
             text,
             option: kept.option.clone(),
             admin,
+            runs: false,
         });
         Ok(())
     }
@@ -298,11 +310,13 @@ impl Engine<'_> {
         {
             edited = Some(format!("{} ({option})", setting.target()));
         }
+        let runs = matches!(comparison, Comparison::Runs(_));
         if let Comparison::Differs(text) | Comparison::Runs(text) = comparison {
             changes.lines.push(Line {
                 text,
                 option: option.to_string(),
                 admin: setting.needs_admin(),
+                runs,
             });
         }
         changes.wanted.push(Compared {
@@ -346,6 +360,9 @@ impl Engine<'_> {
         let changes = self.compare(&open.state, previous, wanted, target, force)?;
         if let Some(refusal) = changes.refusal(force) {
             bail!("nothing was changed: {refusal}");
+        }
+        for line in changes.lines() {
+            (self.say)(&line);
         }
         let generation = self.begin(open, wanted, target, &changes)?;
         let mut work = Work {

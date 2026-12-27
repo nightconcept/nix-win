@@ -190,6 +190,21 @@ impl Built {
         })
     }
 
+    /// A plan that was written before, for writing it elsewhere or split as it is now.
+    pub fn read(path: &Path) -> Result<Self> {
+        let plan = Plan::read(path)?;
+        let copies = path.with_file_name(FILES);
+        let mut files = BTreeMap::new();
+        for copy in std::fs::read_dir(&copies)
+            .with_context(|| format!("failed to read {}", copies.display()))?
+        {
+            let hash = copy?.file_name().to_string_lossy().into_owned();
+            let contents = kept_file(&path.with_file_name(""), &hash)?;
+            files.insert(hash, contents);
+        }
+        Ok(Self { plan, files })
+    }
+
     /// Write the plan below `plans` in a folder named after what is in it. A folder that is there
     /// already is used only if it holds what this would write.
     pub fn write(&self, plans: &Path, appliers: &Appliers) -> Result<PathBuf> {

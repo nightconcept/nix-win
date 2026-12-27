@@ -1090,6 +1090,7 @@ dependencies = [
  "anyhow",
  "clap",
  "nix-win-core",
+ "nix-win-system",
  "serde_json",
  "tempfile",
  "winresource",

@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::fetch::{Download, download, move_into_place};
+use crate::plan::pc_file;
+use crate::switch::UserPart;
 
 pub const VERSION: &str = "0.24.0.0";
 const URL: &str =
@@ -82,17 +84,47 @@ impl NovaNix {
         command.output().with_context(|| self.not_started())
     }
 
-    /// What a switch to a `pc-1` plan would change. Changes nothing.
-    pub fn pc_dry_run(&self, plan: &Path) -> Result<Output> {
-        Command::new(&self.program)
-            .args(["pc", "switch", "--dry-run"])
-            .arg(plan)
-            .output()
-            .with_context(|| self.not_started())
+    fn pc(&self, arguments: &[&str], plan: Option<&Path>) -> Result<String> {
+        let mut command = Command::new(&self.program);
+        command.arg("pc").args(arguments);
+        if let Some(plan) = plan {
+            command.arg(pc_file(plan));
+        }
+        let output = command.output().with_context(|| self.not_started())?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let text = format!("{text}{}", String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() {
+            bail!("{}", text.trim());
+        }
+        Ok(text)
     }
 
     fn not_started(&self) -> String {
         format!("failed to start {}", self.program.display())
+    }
+}
+
+impl UserPart for NovaNix {
+    fn changes(&self, plan: &Path, force: bool) -> Result<String> {
+        let mut arguments = vec!["switch", "--dry-run"];
+        arguments.extend(force.then_some("--force"));
+        self.pc(&arguments, Some(plan)).with_context(|| {
+            let part = pc_file(plan);
+            format!(
+                "nova-nix refuses the user's part of the plan ({})",
+                part.display()
+            )
+        })
+    }
+
+    fn switch(&self, plan: &Path, force: bool) -> Result<String> {
+        let mut arguments = vec!["switch"];
+        arguments.extend(force.then_some("--force"));
+        self.pc(&arguments, Some(plan))
+    }
+
+    fn remove(&self) -> Result<String> {
+        self.pc(&["remove"], None)
     }
 }
 

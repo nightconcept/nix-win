@@ -4,43 +4,80 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nix_win_packages::SystemRunner;
-use nix_win_system::{Comparison, Pc};
+use nix_win_system::elevate::{self, Elevated, Operation};
+use nix_win_system::{NoExplorer, Pc};
 use serde_json::Value;
 
-use crate::flake::{self, FlakeRef};
+use crate::flake::{self, FlakeRef, utc_stamp};
 use crate::kinds::Appliers;
 use crate::nova::{NovaNix, OVERRIDE};
 use crate::packages::{self, Goal, Packages, Updated};
-use crate::plan::{Built, Plan, pc_file};
+use crate::plan::{Built, Plan, User};
 use crate::run_lock::{Held, RunLock};
+use crate::state::{Ended, Generation, Open, State, Store};
+use crate::switch::{Administrator, Apps, Changes, Done, Engine, Target};
 use crate::wanted::Wanted;
 
-/// Names another cache folder, for tests and development.
+/// Names another cache folder, for tests and development. What nix-win did to the PC is then
+/// remembered there too, every administrator step counts as declined, and Explorer is left alone.
 pub const CACHE_OVERRIDE: &str = "NIX_WIN_CACHE";
 
+/// The hidden command that carries out the administrator's step.
+pub const ELEVATED_STEP: &str = "elevated-step";
+
 const NOT_APPLIED: &str = "In the config, but not implemented yet:";
+const APPS_LATER: &str = "A switch doesn't install, update or remove apps yet";
 
 /// Where win-rebuild runs, read once at its start.
 pub struct Environment {
     pub cache: PathBuf,
+    /// Where it keeps what it did to this PC.
+    pub state: Store,
     pub nova_nix: Option<PathBuf>,
     pub computer: String,
     pub profile: Option<PathBuf>,
     /// Show every step that led to an evaluation error.
     pub show_trace: bool,
     pub pc: Pc,
+    pub administrator: Box<dyn Administrator>,
+    /// `None` leaves the apps alone.
+    pub apps: Option<Box<dyn Apps>>,
+}
+
+struct ByPrompt;
+
+impl Administrator for ByPrompt {
+    fn run(&self, pc: &Pc, operations: Vec<Operation>) -> Result<Elevated> {
+        elevate::run(pc, operations, &[ELEVATED_STEP])
+    }
+}
+
+struct Nobody;
+
+impl Administrator for Nobody {
+    fn run(&self, pc: &Pc, operations: Vec<Operation>) -> Result<Elevated> {
+        elevate::decline(pc, operations)
+    }
 }
 
 impl Environment {
     pub fn of_this_pc() -> Result<Self> {
         let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-        let cache = match var(CACHE_OVERRIDE) {
-            Some(dir) => std::path::absolute(dir)?,
+        let mut pc = Pc::live()?;
+        let (cache, administrator): (PathBuf, Box<dyn Administrator>) = match var(CACHE_OVERRIDE) {
+            Some(dir) => {
+                let cache = std::path::absolute(dir)?;
+                pc.folders.taskbar = cache.join("taskbar");
+                pc.explorer = Box::new(NoExplorer);
+                (cache, Box::new(Nobody))
+            }
             None => {
-                Path::new(&var("LOCALAPPDATA").context("LOCALAPPDATA isn't set")?).join("nix-win")
+                let local = var("LOCALAPPDATA").context("LOCALAPPDATA isn't set")?;
+                (Path::new(&local).join("nix-win"), Box::new(ByPrompt))
             }
         };
         Ok(Self {
+            state: Store::new(cache.join("state")),
             cache,
             nova_nix: var(OVERRIDE).map(PathBuf::from),
             computer: var("COMPUTERNAME")
@@ -49,17 +86,33 @@ impl Environment {
                 .into_owned(),
             profile: var("USERPROFILE").map(PathBuf::from),
             show_trace: false,
-            pc: Pc::live()?,
+            pc,
+            administrator,
+            apps: None,
+        })
+    }
+
+    // Whether the user of a plan is the one who runs this.
+    fn is_of(&self, user: &User) -> bool {
+        let home = user.home.trim_end_matches('/');
+        self.profile.as_ref().is_none_or(|profile| {
+            let profile = profile.to_string_lossy().replace('\\', "/");
+            profile.eq_ignore_ascii_case(home)
         })
     }
 }
 
+/// The administrator's step, in the process that `ELEVATED_STEP` starts. Gives its exit code.
+pub fn elevated_step(args: &[String]) -> i32 {
+    elevate::serve(args)
+}
+
 pub struct Session<'a> {
-    environment: Environment,
+    pub(crate) environment: Environment,
     appliers: Appliers,
     nova: NovaNix,
     lock: RunLock,
-    say: &'a dyn Fn(&str),
+    pub(crate) say: &'a dyn Fn(&str),
 }
 
 impl<'a> Session<'a> {
@@ -82,12 +135,15 @@ impl<'a> Session<'a> {
     /// Evaluate the config and write its plan. Gives the plan's path.
     pub fn build(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let path = self.write_plan(flake)?;
-        let not_applied = self.wanted(&path)?.not_applied;
-        if !not_applied.is_empty() {
-            let list = indented(&not_applied.join("\n"));
+        self.say_not_applied(&self.wanted(&path)?);
+        Ok(path)
+    }
+
+    fn say_not_applied(&self, wanted: &Wanted) {
+        if !wanted.not_applied.is_empty() {
+            let list = indented(&wanted.not_applied.join("\n"));
             (self.say)(&format!("{NOT_APPLIED}\n{}", list.trim_end()));
         }
-        Ok(path)
     }
 
     fn evaluate(&self, flake: &FlakeRef) -> Result<Value> {
@@ -103,21 +159,6 @@ impl<'a> Session<'a> {
         let path = built.write(&plans, &self.appliers)?;
         for note in &built.plan.notes {
             (self.say)(&format!("note: {note}"));
-        }
-        Ok(path)
-    }
-
-    /// Build, and have nova-nix read its part against this PC.
-    pub fn check(&self, flake: &FlakeRef) -> Result<PathBuf> {
-        let path = self.build(flake)?;
-        self.pc_changes(&path)?;
-        self.own_changes(&path)?;
-        let wanted = packages::Wanted::of_plan(&Plan::read(&path)?)?;
-        if !wanted.counts().is_empty() {
-            let changes = self.with_packages(|packages| packages.compare(&wanted, Goal::Switch))?;
-            for problem in changes.problems() {
-                (self.say)(&problem.to_string());
-            }
         }
         Ok(path)
     }
@@ -140,46 +181,30 @@ impl<'a> Session<'a> {
         Ok(work(&Packages::new(cache, &SystemRunner, &var, &held)))
     }
 
-    /// Every change a switch would make, as text.
-    pub fn dry_activate(&self, flake: &FlakeRef) -> Result<String> {
-        let path = self.write_plan(flake)?;
-        let plan = Plan::read(&path)?;
-        let mut out = String::new();
-        if let (Some(user), Some(profile)) = (&plan.user, &self.environment.profile) {
-            let profile = profile.to_string_lossy().replace('\\', "/");
-            if !profile.eq_ignore_ascii_case(user.home.trim_end_matches('/')) {
-                out.push_str(&format!(
-                    "This config is for {} ({}). The changes below are against your own profile, {profile}.\n\n",
-                    user.name, user.home
-                ));
-            }
-        }
-        out.push_str("Your settings, by nova-nix:\n");
-        out.push_str(&indented(&self.pc_changes(&path)?));
-
-        let changes = self.own_changes(&path)?;
-        let not_applied = self.wanted(&path)?.not_applied;
-        out.push_str("\nEverything else, by win-rebuild:\n");
-        out.push_str(&match changes.as_slice() {
-            [] => "  no changes\n".to_string(),
-            changes => indented(&changes.join("\n")),
-        });
-        if !not_applied.is_empty() {
-            out.push_str(&format!("\n{NOT_APPLIED}\n"));
-            out.push_str(&indented(&not_applied.join("\n")));
-        }
-        out.push_str(&self.package_changes(&packages::Wanted::of_plan(&plan)?)?);
-        Ok(out)
+    /// The apps of a plan, or `None` when it has none. A switch doesn't apply them yet.
+    fn packages_of(plan: &Path) -> Result<Option<packages::Wanted>> {
+        let wanted = packages::Wanted::of_plan(&Plan::read(plan)?)?;
+        Ok((!wanted.counts().is_empty()).then_some(wanted))
     }
 
-    fn package_changes(&self, wanted: &packages::Wanted) -> Result<String> {
-        let counts = wanted.counts();
-        if counts.is_empty() {
-            return Ok(String::new());
+    fn say_package_problems(&self, plan: &Path) -> Result<()> {
+        if let Some(wanted) = Self::packages_of(plan)? {
+            let changes = self.with_packages(|packages| packages.compare(&wanted, Goal::Switch))?;
+            for problem in changes.problems() {
+                (self.say)(&problem.to_string());
+            }
         }
+        Ok(())
+    }
+
+    fn package_changes(&self, plan: &Path) -> Result<String> {
+        let Some(wanted) = Self::packages_of(plan)? else {
+            return Ok(String::new());
+        };
         (self.say)("Looking at the installed apps");
-        let changes = self.with_packages(|packages| packages.compare(wanted, Goal::Switch))?;
-        let counts: Vec<_> = counts
+        let changes = self.with_packages(|packages| packages.compare(&wanted, Goal::Switch))?;
+        let counts: Vec<_> = wanted
+            .counts()
             .iter()
             .map(|(manager, count)| format!("{count} from {manager}"))
             .collect();
@@ -196,52 +221,218 @@ impl<'a> Session<'a> {
             out.push_str("\nWhat a switch couldn't do, so it would end with an error:\n");
             out.push_str(&indented(&problems.join("\n")));
         }
+        out.push_str(&format!("\n{APPS_LATER}\n"));
         Ok(out)
-    }
-
-    fn pc_changes(&self, plan: &Path) -> Result<String> {
-        let output = self.nova.pc_dry_run(&pc_file(plan))?;
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let errors = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() {
-            bail!(
-                "nova-nix refuses the user's part of the plan ({})\n\n{}",
-                pc_file(plan).display(),
-                format!("{text}{errors}").trim()
-            );
-        }
-        Ok(format!("{text}{errors}"))
     }
 
     fn wanted(&self, plan: &Path) -> Result<Wanted> {
         Wanted::read(plan, &self.appliers, &self.environment.pc)
     }
 
-    fn own_changes(&self, plan: &Path) -> Result<Vec<String>> {
-        let pc = &self.environment.pc;
-        let mut changes = Vec::new();
-        for want in self.wanted(plan)?.settings {
-            let setting = &want.setting;
-            let comparison = setting
-                .read(pc)
-                .and_then(|live| setting.compare(&live))
-                .with_context(|| want.option.clone())?;
-            let text = match comparison {
-                Comparison::Differs(text) | Comparison::Runs(text) => text,
-                Comparison::Same | Comparison::NotHere(_) => continue,
-            };
-            let admin = if setting.needs_admin() {
-                ", as administrator"
-            } else {
-                ""
-            };
-            changes.push(format!("{text}{admin} ({})", want.option));
+    /// Build, and compare the plan with this PC.
+    pub fn check(&self, flake: &FlakeRef) -> Result<PathBuf> {
+        let path = self.build(flake)?;
+        self.changes(&self.environment.state.read()?, &self.wanted(&path)?, false)?;
+        self.say_package_problems(&path)?;
+        Ok(path)
+    }
+
+    pub(crate) fn engine(&self) -> Engine<'_> {
+        Engine {
+            pc: &self.environment.pc,
+            user: &self.nova,
+            administrator: &*self.environment.administrator,
+            apps: self.environment.apps.as_deref(),
+            say: self.say,
         }
-        Ok(changes)
+    }
+
+    fn plan_of_current(&self, state: &State) -> Result<Option<PathBuf>> {
+        let current = state.current.map(|number| state.generation(number));
+        let plan = |generation| self.environment.state.plan_of(generation);
+        Ok(current.transpose()?.map(plan))
+    }
+
+    fn changes(&self, state: &State, wanted: &Wanted, force: bool) -> Result<Changes> {
+        let previous = self.plan_of_current(state)?;
+        let engine = self.engine();
+        engine.compare(state, previous.as_deref(), wanted, Target::Config, force)
+    }
+
+    /// The current generation, what it wants, and how the PC stands to that. It writes only to the
+    /// cache.
+    pub(crate) fn current(&self, state: &State) -> Result<Option<(Generation, Changes)>> {
+        let Some(number) = state.current else {
+            return Ok(None);
+        };
+        let generation = state.generation(number)?.clone();
+        // It may have been split between nova-nix and win-rebuild in another way.
+        let plan = Built::read(&self.environment.state.plan_of(&generation))?;
+        let plan = plan.write(&self.environment.cache.join("plans"), &self.appliers)?;
+        let changes = self.changes(state, &self.wanted(&plan)?, true)?;
+        Ok(Some((generation, changes)))
+    }
+
+    /// Every change a switch would make, as text.
+    pub fn dry_activate(&self, flake: &FlakeRef) -> Result<String> {
+        let wanted = self.wanted(&self.write_plan(flake)?)?;
+        let mut out = String::new();
+        if let Some(user) = wanted
+            .user
+            .as_ref()
+            .filter(|user| !self.environment.is_of(user))
+        {
+            out.push_str(&format!(
+                "This config is for {} ({}). The changes below are against your own profile.\n\n",
+                user.name, user.home
+            ));
+        }
+        let changes = self.changes(&self.environment.state.read()?, &wanted, false)?;
+        let mut part = |title: &str, lines: &str| {
+            out.push_str(&format!("{title}\n"));
+            out.push_str(&match lines.trim() {
+                "" => "  no changes\n".to_string(),
+                _ => indented(lines),
+            });
+        };
+        part("Your settings, by nova-nix:", &changes.user);
+        if let Some(apps) = changes.apps() {
+            let lines = [apps.lines(), apps.problems()].concat();
+            part("\nApps:", &lines.join("\n"));
+        }
+        part(
+            "\nEverything else, by win-rebuild:",
+            &changes.lines().join("\n"),
+        );
+        if !wanted.not_applied.is_empty() {
+            part(&format!("\n{NOT_APPLIED}"), &wanted.not_applied.join("\n"));
+        }
+        out.push_str(&self.package_changes(&wanted.path)?);
+        if let Some(refusal) = changes.refusal(false) {
+            out.push_str(&format!("\nA switch wouldn't start: {refusal}\n"));
+        }
+        Ok(out)
+    }
+
+    /// Bring this PC to the config. Tells whether all of it worked.
+    pub fn switch(&self, flake: &FlakeRef, force: bool) -> Result<bool> {
+        let built = Built::read(&self.write_plan(flake)?)?;
+        let mut open = self.environment.state.open(self.say)?;
+        self.switch_to(&mut open, &built, Target::Config, force)
+    }
+
+    /// Bring this PC back to an older generation, or without a number to the one before.
+    pub fn switch_generation(&self, number: Option<u64>, force: bool) -> Result<bool> {
+        let store = &self.environment.state;
+        let mut open = store.open(self.say)?;
+        let number = match number {
+            Some(number) => number,
+            None => open.state.before_current()?,
+        };
+        let built = Built::read(&store.plan_of(open.state.generation(number)?))?;
+        self.switch_to(&mut open, &built, Target::Generation(number), force)
+    }
+
+    fn switch_to(
+        &self,
+        open: &mut Open,
+        built: &Built,
+        target: Target,
+        force: bool,
+    ) -> Result<bool> {
+        let environment = &self.environment;
+        if let Some(user) = built
+            .plan
+            .user
+            .as_ref()
+            .filter(|user| !environment.is_of(user))
+        {
+            bail!(
+                "nothing was changed: this config is for {} ({}), and you run this as another user",
+                user.name,
+                user.home
+            );
+        }
+        let previous = self.plan_of_current(&open.state)?;
+        let plan = built.write(&environment.state.plans(), &self.appliers)?;
+        let wanted = self.wanted(&plan)?;
+        self.say_not_applied(&wanted);
+        if Self::packages_of(&wanted.path)?.is_some() {
+            (self.say)(APPS_LATER);
+        }
+        let engine = self.engine();
+        let done = engine.switch(open, previous.as_deref(), &wanted, target, force)?;
+        if let Some(number) = done.generation {
+            (self.say)(&match done.problems.is_empty() {
+                true => format!("Generation {number} is current"),
+                false => format!("Generation {number} is current, but only in part"),
+            });
+        }
+        Ok(self.tell(&done))
+    }
+
+    /// Say what is left to do. Tells whether nothing failed.
+    pub(crate) fn tell(&self, done: &Done) -> bool {
+        for (title, lines) in [("Waits:", &done.waits), ("Failed:", &done.problems)] {
+            if !lines.is_empty() {
+                let list = indented(&lines.join("\n"));
+                (self.say)(&format!("{title}\n{}", list.trim_end()));
+            }
+        }
+        if !done.problems.is_empty() {
+            (self.say)("Run it again to do the rest");
+        }
+        if done.restart_windows {
+            (self.say)("Restart Windows to finish some of the changes");
+        }
+        done.problems.is_empty()
     }
 }
 
-fn indented(text: &str) -> String {
+/// The generations of this PC, the oldest first.
+pub fn list_generations(store: &Store) -> Result<String> {
+    let state = store.read()?;
+    let line = |generation: &Generation| {
+        let mark = if state.current == Some(generation.number) {
+            "  (current)"
+        } else {
+            ""
+        };
+        format!(
+            "{:>4}  {}  {}{mark}\n",
+            generation.number,
+            made(generation),
+            ended(generation)
+        )
+    };
+    Ok(match state.generations.as_slice() {
+        [] => "There is no generation yet\n".into(),
+        generations => generations.iter().map(line).collect(),
+    })
+}
+
+pub(crate) fn made(generation: &Generation) -> String {
+    let stamp = utc_stamp(generation.made as i64);
+    let part = |from: usize, to: usize| stamp.get(from..to).unwrap_or("??").to_string();
+    format!(
+        "{}-{}-{} {}:{} UTC",
+        part(0, 4),
+        part(4, 6),
+        part(6, 8),
+        part(8, 10),
+        part(10, 12)
+    )
+}
+
+pub(crate) fn ended(generation: &Generation) -> String {
+    match &generation.ended {
+        Ended::Finished => "finished".into(),
+        Ended::Unfinished => "unfinished".into(),
+        Ended::Partial(problems) => format!("in part, {} failed", problems.len()),
+    }
+}
+
+pub(crate) fn indented(text: &str) -> String {
     text.trim_end()
         .lines()
         .map(|line| format!("  {line}\n"))
@@ -257,13 +448,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let nova = temp.path().join("nova-nix.exe");
         std::fs::write(&nova, "").unwrap();
+        let cache = temp.path().join("cache");
         let environment = Environment {
-            cache: temp.path().join("cache"),
+            state: Store::new(cache.join("state")),
+            cache,
             nova_nix: Some(nova),
             computer: "pc".into(),
             profile: None,
             show_trace: false,
             pc: nix_win_system::testing::FakePc::default().pc(),
+            administrator: Box::new(Nobody),
+            apps: None,
         };
         let say = |text: &str| panic!("{text}");
         let session = Session::new(environment, Appliers::standard(), &say).unwrap();

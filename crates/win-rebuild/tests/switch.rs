@@ -1,0 +1,337 @@
+//! Switches, with the real `win-rebuild` and a stand-in for nova-nix. What they change is a folder
+//! and a registry key of their own. With `NIX_WIN_CACHE` set, `win-rebuild` never asks for an
+//! administrator and never restarts Explorer.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use nix_win_system::{Key, LiveRegistry, RawValue, Registry};
+use serde_json::{Value, json};
+
+struct Bench {
+    dir: tempfile::TempDir,
+    key: String,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let registry = LiveRegistry::new();
+        for name in ["A", "B"] {
+            let _ = registry.delete_value(&self.key(), name);
+        }
+        let _ = registry.delete_key_if_empty(&self.key());
+        assert!(!registry.key_exists(&self.key()).unwrap());
+    }
+}
+
+const NOVA_NIX: &str = r#"@echo off
+if "%1"=="pc" goto pc
+if "%~n8"=="declared" type "%~dp0declared.json" & exit /b 0
+type "%~dp0plan.json"
+exit /b 0
+:pc
+if exist "%~dp0nova-nix-fails" echo it failed 1>&2 & exit /b 1
+if "%2"=="remove" del "%~dp0applied.json" & echo removed & exit /b 0
+if "%3"=="--dry-run" goto dry
+echo %2 >> "%~dp0calls.txt"
+for %%f in (%*) do copy /y "%%~dpfpc.json" "%~dp0applied.json" >nul 2>&1
+echo switched
+exit /b 0
+:dry
+for %%f in (%*) do fc /b "%%~dpfpc.json" "%~dp0applied.json" >nul 2>&1 && echo 0 changes; nothing was changed&& exit /b 0
+echo 1 change; nothing was changed
+exit /b 0
+"#;
+
+fn bench() -> Bench {
+    let dir = tempfile::Builder::new()
+        .prefix("nix-win-test-")
+        .tempdir()
+        .unwrap();
+    let name = dir.path().file_name().unwrap().to_string_lossy();
+    let key = format!("HKCU\\Software\\{name}");
+    let bench = Bench { dir, key };
+    let lock = json!({ "version": 7, "root": "root", "nodes": { "root": {} } });
+    let declared = json!({ "inputs": {}, "arguments": [] });
+    for (file, text) in [
+        ("flake.nix", String::new()),
+        ("flake.lock", lock.to_string()),
+        ("declared.json", declared.to_string()),
+        ("nova-nix.cmd", NOVA_NIX.replace('\n', "\r\n")),
+    ] {
+        std::fs::write(bench.at(file), text).unwrap();
+    }
+    // Windows looks for the folders of a user below USERPROFILE.
+    for folder in [
+        "Local",
+        "Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+    ] {
+        std::fs::create_dir_all(bench.at("home/AppData").join(folder)).unwrap();
+    }
+    bench
+}
+
+impl Bench {
+    fn at(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn key(&self) -> Key {
+        assert!(self.key.starts_with("HKCU\\Software\\nix-win-test-"));
+        Key::parse(&self.key).unwrap()
+    }
+
+    fn value(&self, name: &str) -> Option<RawValue> {
+        LiveRegistry::new().get(&self.key(), name).unwrap()
+    }
+
+    fn put(&self, name: &str, text: &str) {
+        let value = RawValue::text(text);
+        LiveRegistry::new().set(&self.key(), name, &value).unwrap();
+    }
+
+    fn config(&self, entries: Value) {
+        let home = self.at("home").display().to_string().replace('\\', "/");
+        self.config_of(&home, entries);
+    }
+
+    fn config_of(&self, home: &str, entries: Value) {
+        let plan = json!({
+            "version": 1, "user": { "name": "u", "home": home },
+            "entries": entries, "notes": [], "errors": [],
+        });
+        std::fs::write(self.at("plan.json"), json!({ "plan": plan }).to_string()).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_win-rebuild"));
+        command.args(args);
+        if ["switch", "dry-activate"].contains(&args[0]) {
+            let flake = format!("{}#pc", self.dir.path().display());
+            command.args(["--flake", &flake]);
+        }
+        command
+            .env("NIX_WIN_CACHE", self.at("cache"))
+            .env("NIX_WIN_NOVA_NIX", self.at("nova-nix.cmd"))
+            .env("USERPROFILE", self.at("home"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn works(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(output.status.success(), "{args:?}: {}", shown(&output));
+        shown(&output)
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            shown(&output)
+        );
+        shown(&output)
+    }
+
+    fn binary(&self, name: &str, hex: &str) -> Value {
+        let value = json!({ "type": "binary", "value": hex });
+        self.registry(name, value)
+    }
+
+    fn registry(&self, name: &str, value: Value) -> Value {
+        let value = json!({ "key": self.key, "name": name, "value": value });
+        entry("registry", &format!("registry {name}"), value)
+    }
+
+    fn file(&self, name: &str, text: &str) -> Value {
+        let path = self.at(name).display().to_string().replace('\\', "/");
+        let value = json!({ "path": path, "contents": { "text": text } });
+        entry("file", &format!("file {name}"), value)
+    }
+}
+
+fn entry(kind: &str, option: &str, value: Value) -> Value {
+    json!({ "kind": kind, "level": "system", "option": option, "needsAdmin": false, "value": value })
+}
+
+fn shown(output: &Output) -> String {
+    let both = [output.stdout.as_slice(), &output.stderr].concat();
+    String::from_utf8(both).unwrap()
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn a_pc_goes_from_generation_to_generation_and_back_to_what_it_was() {
+    let bench = bench();
+    bench.put("A", "theirs");
+    let theirs = bench.value("A");
+    std::fs::write(bench.at("f"), "theirs").unwrap();
+
+    let first = json!([bench.binary("A", "01"), bench.binary("B", "02")]);
+    bench.config(first);
+    let listed = bench.works(&["dry-activate"]);
+    assert_eq!(listed.matches("(registry").count(), 2, "{listed}");
+    assert_eq!(bench.value("A"), theirs);
+    assert!(!bench.at("cache/state").exists());
+
+    bench.works(&["switch"]);
+    let script = format!("'ran' | Set-Content '{}'", bench.at("ran").display());
+    let script = json!({ "name": "s", "text": script, "admin": false });
+    bench.config(json!([
+        bench.binary("A", "03"),
+        bench.file("f", "ours"),
+        bench.registry("C", json!(1)),
+        entry("activationScript", "script", script),
+    ]));
+    let listed = bench.works(&["dry-activate"]);
+    let removed = format!("put back {}\\B", bench.key);
+    assert!(listed.contains(&removed), "{listed}");
+    bench.works(&["switch"]);
+    assert_eq!(bench.value("B"), None);
+    assert_eq!(read(&bench.at("f")), "ours");
+    assert_eq!(read(&bench.at("ran")).trim(), "ran");
+    assert!(read(&bench.at("applied.json")).contains("\"C\""));
+    let clean = bench.works(&["status"]);
+    assert!(clean.starts_with("Generation 2 of 20"), "{clean}");
+
+    let list = bench.works(&["--list-generations"]);
+    assert_eq!(list.lines().count(), 2, "{list}");
+    assert!(list.lines().nth(1).unwrap().ends_with("(current)"));
+
+    // The plan of a generation is kept, whatever becomes of the cache.
+    std::fs::remove_dir_all(bench.at("cache/plans")).unwrap();
+    bench.works(&["--rollback"]);
+    assert_eq!(read(&bench.at("f")), "theirs");
+    assert!(bench.value("B").is_some());
+    bench.works(&["status"]);
+    bench.works(&["switch", "--switch-generation", "2"]);
+    assert_eq!(read(&bench.at("f")), "ours");
+    bench.fails(&["switch", "--switch-generation", "9"]);
+
+    bench.works(&["restore"]);
+    assert_eq!((bench.value("A"), bench.value("B")), (theirs, None));
+    assert_eq!(read(&bench.at("f")), "theirs");
+    assert!(!bench.at("applied.json").exists());
+    assert!(
+        bench
+            .works(&["status"])
+            .contains("No generation is current")
+    );
+    LiveRegistry::new().delete_value(&bench.key(), "A").unwrap();
+}
+
+#[test]
+fn a_hand_edit_is_shown_and_only_replaced_by_force() {
+    let bench = bench();
+    bench.config(json!([bench.file("f", "ours")]));
+    bench.works(&["switch"]);
+    std::fs::write(bench.at("f"), "mine").unwrap();
+    assert!(bench.fails(&["status"]).contains("(file f)"));
+
+    bench.config(json!([bench.file("f", "newer")]));
+    let refusal = bench.fails(&["switch"]);
+    assert!(refusal.contains("no longer as nix-win left"), "{refusal}");
+    assert_eq!(read(&bench.at("f")), "mine");
+    assert_eq!(bench.works(&["--list-generations"]).lines().count(), 1);
+
+    bench.works(&["switch", "--force"]);
+    assert_eq!(read(&bench.at("f")), "newer");
+    let kept = std::fs::read_dir(bench.at("cache/state/replaced")).unwrap();
+    let kept: Vec<String> = kept.map(|file| read(&file.unwrap().path())).collect();
+    assert_eq!(kept, ["mine"]);
+
+    // Dropped, but edited: it stays and is named.
+    std::fs::write(bench.at("f"), "mine again").unwrap();
+    bench.config(json!([]));
+    let said = bench.works(&["switch"]);
+    assert!(said.contains("so it stays as it is"), "{said}");
+    assert_eq!(read(&bench.at("f")), "mine again");
+}
+
+#[test]
+fn what_failed_is_told_and_the_rest_is_done() {
+    let bench = bench();
+    let machine = format!("HKLM\\SOFTWARE\\{}", bench.key.rsplit('\\').next().unwrap());
+    let machine = json!({ "key": machine, "name": "V", "value": 1 });
+    let machine = entry("registry", "machine value", machine);
+    bench.config(json!([machine, bench.binary("A", "01")]));
+    let said = bench.fails(&["switch"]);
+    assert!(said.contains("declined"), "{said}");
+    assert!(bench.value("A").is_some());
+    let status = bench.fails(&["status"]);
+    assert!(status.contains("(machine value)"), "{status}");
+    assert!(!status.contains("(registry A)"), "{status}");
+
+    // nova-nix can fail after its dry run, but this stand-in fails before anything is changed.
+    std::fs::write(bench.at("nova-nix-fails"), "").unwrap();
+    bench.config(json!([
+        bench.registry("C", json!(1)),
+        bench.binary("A", "02")
+    ]));
+    let before = bench.value("A");
+    let said = bench.fails(&["switch"]);
+    assert!(said.contains("it failed"), "{said}");
+    assert_eq!(bench.value("A"), before);
+    std::fs::remove_file(bench.at("nova-nix-fails")).unwrap();
+    bench.works(&["restore"]);
+    assert_eq!(bench.value("A"), None);
+}
+
+#[test]
+fn the_config_of_another_user_changes_nothing() {
+    let bench = bench();
+    bench.config_of("C:/Users/other", json!([bench.binary("A", "01")]));
+    let said = bench.fails(&["switch"]);
+    assert!(said.contains("C:/Users/other"), "{said}");
+    assert_eq!(bench.value("A"), None);
+    assert!(bench.works(&["dry-activate"]).contains("(registry A)"));
+}
+
+#[test]
+fn a_switch_that_is_killed_can_be_taken_back_or_completed() {
+    for command in ["restore", "switch"] {
+        let bench = bench();
+        let begun = bench.at("begun");
+        let hold = bench.at("hold");
+        std::fs::write(&hold, "").unwrap();
+        let text = format!(
+            "'x' > '{}'; while (Test-Path '{}') {{ Start-Sleep -Milliseconds 50 }}",
+            begun.display(),
+            hold.display()
+        );
+        let script = json!({ "name": "s", "text": text, "admin": false });
+        bench.config(json!([
+            bench.binary("A", "01"),
+            bench.file("f", "ours"),
+            entry("activationScript", "script", script),
+        ]));
+        let mut child = bench
+            .command(&["switch"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while !begun.exists() {
+            assert_eq!(child.try_wait().unwrap(), None);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_file(&hold).unwrap();
+        let status = bench.fails(&["status"]);
+        assert!(status.contains("unfinished"), "{status}");
+
+        bench.works(&[command]);
+        assert_eq!(bench.at("f").exists(), command == "switch");
+        bench.works(&["status"]);
+        bench.works(&["restore"]);
+        assert_eq!((bench.value("A"), bench.at("f").exists()), (None, false));
+    }
+}
