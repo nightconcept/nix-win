@@ -1,0 +1,234 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::Pc;
+use crate::registry::{Data, RegistryValue, ValueState};
+use crate::setting::{Comparison, Kind, Outcome};
+
+/// The class of Windows' own handler for Win+E.
+const WIN_E_CLASS: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+
+/// The class through which Arke opens folders.
+const ARKE_CLASS: &str = "{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}";
+
+/// The program that opens folders, in place of File Explorer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileManager {
+    pub program: String,
+}
+
+impl FileManager {
+    fn program(&self) -> String {
+        self.program.replace('/', "\\")
+    }
+
+    /// The registry values that send folders to the program, in the order they are written.
+    ///
+    /// For `arke.exe` they are those that Arke itself writes when it is told to open folders, so
+    /// neither changes what the other wrote. Its folder verbs call Arke's class, which Windows
+    /// starts as `arke.exe -Embedding`. No other program answers to that class, so any other gets
+    /// an empty `DelegateExecute`, which makes Windows run the command.
+    pub fn values(&self) -> Result<Vec<RegistryValue>> {
+        let exe = self.program();
+        let is_arke = Path::new(&exe)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("arke.exe"));
+        let text = |key: String, name: &str, data: String| {
+            RegistryValue::new(&key, name, Data::String(data))
+        };
+        let classes = "HKCU\\Software\\Classes";
+        let mut values = Vec::new();
+        if is_arke {
+            let key = format!("{classes}\\CLSID\\{ARKE_CLASS}\\LocalServer32");
+            values.push(text(key, "", format!("\"{exe}\""))?);
+        }
+        let class = if is_arke { ARKE_CLASS } else { "" };
+        for verb in ["open", "explore"] {
+            let key = format!("{classes}\\Folder\\shell\\{verb}\\command");
+            values.push(text(key.clone(), "DelegateExecute", class.into())?);
+            values.push(text(key, "", format!("\"{exe}\" \"%1\""))?);
+        }
+        let key = format!("{classes}\\CLSID\\{WIN_E_CLASS}\\shell\\opennewwindow\\command");
+        let home = if is_arke { " --home" } else { "" };
+        values.push(text(key.clone(), "", format!("\"{exe}\"{home}"))?);
+        values.push(text(key, "DelegateExecute", String::new())?);
+        Ok(values)
+    }
+}
+
+impl Kind for FileManager {
+    /// The states of [`FileManager::values`], in their order.
+    type State = Vec<ValueState>;
+
+    fn target(&self) -> String {
+        "the program that opens folders".into()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let program = PathBuf::from(self.program());
+        if !program.is_absolute()
+            || self
+                .program
+                .contains(|c: char| c.is_control() || matches!(c, '"' | '%'))
+            || !program
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        {
+            bail!(
+                "the file manager needs the full path of an .exe, not {:?}",
+                self.program
+            );
+        }
+        Ok(())
+    }
+
+    fn needs_admin(&self) -> bool {
+        false
+    }
+
+    fn read(&self, pc: &Pc) -> Result<Vec<ValueState>> {
+        self.values()?.iter().map(|value| value.read(pc)).collect()
+    }
+
+    fn compare(&self, live: &Vec<ValueState>) -> Comparison {
+        let same = self.values().is_ok_and(|values| {
+            values.len() == live.len()
+                && values
+                    .iter()
+                    .zip(live)
+                    .all(|(value, live)| value.compare(live) == Comparison::Same)
+        });
+        if same {
+            return Comparison::Same;
+        }
+        Comparison::Differs(format!("open folders with {}", self.program()))
+    }
+
+    fn write(&self, pc: &Pc, _: &Vec<ValueState>) -> Result<Outcome> {
+        let program = self.program();
+        if !Path::new(&program).is_file() {
+            bail!("{program} isn't there, so folders keep opening as they do now");
+        }
+        for value in self.values()? {
+            value.apply(pc)?;
+        }
+        Ok(Outcome::changed())
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        _: &Vec<ValueState>,
+        original: &Vec<ValueState>,
+    ) -> Result<Outcome> {
+        let values = self.values()?;
+        if values.len() != original.len() {
+            bail!("the recorded state is of another file manager");
+        }
+        for (value, original) in values.iter().zip(original).rev() {
+            value.undo(pc, original)?;
+        }
+        Ok(Outcome::changed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::FakePc;
+
+    fn listed(program: &str) -> Vec<(String, String, String)> {
+        let manager = FileManager {
+            program: program.into(),
+        };
+        manager.validate().unwrap();
+        let values = manager.values().unwrap();
+        values
+            .into_iter()
+            .map(|value| {
+                let Data::String(data) = value.value else {
+                    panic!("not text")
+                };
+                (
+                    value.key.path.replace("Software\\Classes\\", ""),
+                    value.name,
+                    data,
+                )
+            })
+            .collect()
+    }
+
+    fn line(key: &str, name: &str, data: &str) -> (String, String, String) {
+        (key.into(), name.into(), data.into())
+    }
+
+    #[test]
+    fn arke_gets_the_values_it_writes_itself() {
+        let class = "{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}";
+        let win_e = "CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow\\command";
+        assert_eq!(
+            listed("D:/My Apps/Arke.exe"),
+            [
+                line(
+                    "CLSID\\{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}\\LocalServer32",
+                    "",
+                    "\"D:\\My Apps\\Arke.exe\""
+                ),
+                line("Folder\\shell\\open\\command", "DelegateExecute", class),
+                line(
+                    "Folder\\shell\\open\\command",
+                    "",
+                    "\"D:\\My Apps\\Arke.exe\" \"%1\""
+                ),
+                line("Folder\\shell\\explore\\command", "DelegateExecute", class),
+                line(
+                    "Folder\\shell\\explore\\command",
+                    "",
+                    "\"D:\\My Apps\\Arke.exe\" \"%1\""
+                ),
+                line(win_e, "", "\"D:\\My Apps\\Arke.exe\" --home"),
+                line(win_e, "DelegateExecute", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn another_program_is_started_by_its_command() {
+        let values = listed("C:\\fm.exe");
+        assert_eq!(values.len(), 6);
+        assert!(values.iter().all(|v| v.1.is_empty() || v.2.is_empty()));
+        assert!(!values.iter().any(|v| v.2.contains("--home")));
+    }
+
+    #[test]
+    fn folders_go_back_to_explorer() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("arke.exe");
+        let fake = FakePc::default();
+        let pc = fake.pc();
+        let manager = FileManager {
+            program: program.display().to_string(),
+        };
+        let original = manager.read(&pc).unwrap();
+        assert!(manager.apply(&pc).is_err(), "the program isn't there yet");
+        assert!(fake.world().registry.is_empty());
+        std::fs::write(&program, "").unwrap();
+        assert!(manager.apply(&pc).unwrap().changed);
+        assert!(!manager.apply(&pc).unwrap().changed);
+        manager.undo(&pc, &original).unwrap();
+        assert!(fake.world().registry.is_empty());
+    }
+
+    #[test]
+    fn only_the_full_path_of_a_program_is_taken() {
+        for program in ["arke.exe", "C:\\a.txt", "C:\\a\".exe", "%X%\\a.exe", ""] {
+            let manager = FileManager {
+                program: program.into(),
+            };
+            assert!(manager.validate().is_err(), "{program:?}");
+        }
+    }
+}

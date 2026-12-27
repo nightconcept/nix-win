@@ -49,12 +49,7 @@ pub struct MachineVariable {
 
 impl MachineVariable {
     fn wanted(&self) -> Option<RawValue> {
-        let value = self.value.clone();
-        if value.matches('%').count() > 1 {
-            Data::ExpandString(value).to_raw()
-        } else {
-            Data::String(value).to_raw()
-        }
+        Data::text(&self.value).to_raw()
     }
 }
 

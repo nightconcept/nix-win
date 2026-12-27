@@ -9,12 +9,18 @@
 
 mod app;
 mod environment;
+mod explorer;
 mod feature;
+mod file_manager;
 mod hibernate;
 mod registry;
+mod script;
 mod service;
 mod setting;
+mod shortcut;
+mod startup;
 mod task;
+mod taskbar;
 mod tools;
 mod win;
 
@@ -24,16 +30,22 @@ pub mod testing;
 
 pub use app::{Apps, DeprovisionApp, LiveApps, RemoveApp};
 pub use environment::{MachinePathEntry, MachineVariable, PathState, announce_environment_change};
+pub use explorer::{Explorer, LiveExplorer, Restart, Shell, restart_explorer};
 pub use feature::{Features, LiveFeatures, OptionalFeature};
+pub use file_manager::FileManager;
 pub use hibernate::{Hibernate, LivePower, Power};
-pub use pc::Pc;
+pub use pc::{Folders, Pc};
 pub use registry::{
     Data, Hive, Key, Listing, LiveRegistry, RawValue, Registry, RegistryValue, ValueState,
     explorer_reads_at_start, nova_nix_takes,
 };
+pub use script::{ActivationScript, LiveScripts, ScriptRun, Scripts};
 pub use service::{LiveServices, Service, ServiceState, Services, StartType};
 pub use setting::{Comparison, Kind, Outcome, Setting};
+pub use shortcut::{Contents, Link, Shortcut, ShortcutState};
+pub use startup::{Startup, StartupSource, StartupState};
 pub use task::{
     Day, FoundTask, LiveTasks, RunLevel, ScheduledTask, TaskDefinition, TaskFound, TaskState,
     Tasks, Trigger,
 };
+pub use taskbar::{BandValue, Pin, Taskbar, TaskbarState};

@@ -191,6 +191,15 @@ pub enum Data {
 }
 
 impl Data {
+    /// Text that Windows fills the variables into when it names any, like `%SystemRoot%\\x`.
+    pub(crate) fn text(text: &str) -> Self {
+        if text.matches('%').count() > 1 {
+            Data::ExpandString(text.to_string())
+        } else {
+            Data::String(text.to_string())
+        }
+    }
+
     /// `None` for "absent".
     pub fn to_raw(&self) -> Option<RawValue> {
         let (kind, bytes) = match self {

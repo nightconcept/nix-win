@@ -7,9 +7,12 @@ use anyhow::{Context, Result};
 
 use crate::Pc;
 use crate::app::Apps;
+use crate::explorer::{Explorer, Shell};
 use crate::feature::Features;
 use crate::hibernate::Power;
+use crate::pc::Folders;
 use crate::registry::{Key, Listing, RawValue, Registry};
+use crate::script::{ScriptRun, Scripts};
 use crate::service::{Services, StartType};
 use crate::task::{FoundTask, Tasks};
 
@@ -34,11 +37,14 @@ pub struct World {
     pub installed: BTreeSet<String>,
     pub provisioned: BTreeSet<String>,
     pub hibernate: bool,
+    pub shell: Shell,
+    /// The scripts that ran.
+    pub scripts: Vec<String>,
 }
 
 /// A handle to a [`World`]. Its copies share the world.
 #[derive(Debug, Clone, Default)]
-pub struct FakePc(Arc<Mutex<World>>);
+pub struct FakePc(Arc<Mutex<World>>, Arc<Mutex<Vec<&'static str>>>);
 
 impl FakePc {
     pub fn world(&self) -> MutexGuard<'_, World> {
@@ -54,6 +60,9 @@ impl FakePc {
             tasks: Box::new(self.clone()),
             apps: Box::new(self.clone()),
             power: Box::new(self.clone()),
+            explorer: Box::new(self.clone()),
+            scripts: Box::new(self.clone()),
+            folders: Folders::default(),
             user_sid: "S-1-5-21-1-2-3-1001".into(),
         }
     }
@@ -262,6 +271,44 @@ impl Power for FakePc {
     fn set_hibernate(&self, on: bool) -> Result<()> {
         self.world().hibernate = on;
         Ok(())
+    }
+}
+
+impl FakePc {
+    /// `exit` and `start`, in the order they were asked for.
+    pub fn explorer_calls(&self) -> Vec<&'static str> {
+        self.1.lock().unwrap().clone()
+    }
+
+    fn called(&self, call: &'static str) -> Result<()> {
+        self.1.lock().unwrap().push(call);
+        Ok(())
+    }
+}
+
+impl Explorer for FakePc {
+    fn shell(&self) -> Result<Shell> {
+        Ok(self.world().shell)
+    }
+
+    fn exit(&self, _: u32) -> Result<()> {
+        self.called("exit")
+    }
+
+    fn start(&self) -> Result<()> {
+        self.called("start")
+    }
+}
+
+/// `exit 5` exits with that code; any other text is fine.
+impl Scripts for FakePc {
+    fn run(&self, text: &str) -> Result<ScriptRun> {
+        self.world().scripts.push(text.to_string());
+        let code = text.strip_prefix("exit ").map(str::parse);
+        Ok(ScriptRun {
+            exit_code: Some(code.transpose()?.unwrap_or(0)),
+            output: format!("ran: {text}"),
+        })
     }
 }
 

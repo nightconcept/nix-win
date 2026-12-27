@@ -568,6 +568,7 @@ name = "nix-win-system"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "serde",
  "serde_json",
  "tempfile",

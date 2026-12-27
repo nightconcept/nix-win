@@ -1,0 +1,352 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::Pc;
+use crate::feature::on_off;
+use crate::registry::{Data, Key, RawValue, RegistryValue, ValueState, shown};
+use crate::setting::{Comparison, Kind, Outcome};
+
+/// What Task Manager writes for an entry that is turned off: an odd first byte, then the time,
+/// which is left at zero so that the value is the same each time. An even first byte is on.
+const TURNED_OFF: [u8; 12] = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const TURNED_ON: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Where Windows finds a startup entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartupSource {
+    /// The user's `Run` key.
+    #[default]
+    Hkcu,
+    /// The `Run` key of every user.
+    Hklm,
+    /// The same for 32-bit programs.
+    Hklm32,
+    /// The user's Startup folder. The entry's name is that of the file, such as `App.lnk`.
+    Folder,
+    /// The Startup folder of every user.
+    CommonFolder,
+}
+
+impl StartupSource {
+    fn run_key(self) -> Option<&'static str> {
+        match self {
+            Self::Hkcu => Some("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Self::Hklm => Some("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Self::Hklm32 => {
+                Some("HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run")
+            }
+            Self::Folder | Self::CommonFolder => None,
+        }
+    }
+
+    fn approved_key(self) -> Result<Key> {
+        let (hive, name) = match self {
+            Self::Hkcu => ("HKCU", "Run"),
+            Self::Hklm => ("HKLM", "Run"),
+            Self::Hklm32 => ("HKLM", "Run32"),
+            Self::Folder => ("HKCU", "StartupFolder"),
+            Self::CommonFolder => ("HKLM", "StartupFolder"),
+        };
+        Key::parse(&format!(
+            "{hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\{name}"
+        ))
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Folder => "your Startup folder",
+            Self::CommonFolder => "the Startup folder of every user",
+            _ => self.run_key().unwrap_or_default(),
+        }
+    }
+}
+
+/// Something that starts when the user signs in: an entry of our own, with a `command`, or one that
+/// another program made, which is only turned on or off as Task Manager does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Startup {
+    pub name: String,
+    #[serde(default = "enabled_by_default")]
+    pub enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub from: StartupSource,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartupState {
+    /// Whether the entry itself is there.
+    pub exists: bool,
+    /// The `Run` value, for an entry with a `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<ValueState>,
+    /// Task Manager's value for it.
+    pub approved: ValueState,
+}
+
+impl StartupState {
+    fn is_on(&self) -> bool {
+        let first = self.approved.value.as_ref().and_then(|v| v.bytes.first());
+        first.is_none_or(|byte| byte % 2 == 0)
+    }
+}
+
+impl Startup {
+    /// The `Run` value of an entry with a `command`.
+    pub fn run_value(&self) -> Result<Option<RegistryValue>> {
+        let (Some(key), Some(command)) = (self.from.run_key(), &self.command) else {
+            return Ok(None);
+        };
+        RegistryValue::new(key, &self.name, Data::text(command)).map(Some)
+    }
+
+    fn folder(&self, pc: &Pc) -> Option<PathBuf> {
+        match self.from {
+            StartupSource::Folder => Some(pc.folders.startup.clone()),
+            StartupSource::CommonFolder => Some(pc.folders.common_startup.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl Kind for Startup {
+    type State = StartupState;
+
+    fn target(&self) -> String {
+        format!("startup entry {} from {}", self.name, self.from.describe())
+    }
+
+    fn validate(&self) -> Result<()> {
+        let name = &self.name;
+        let file = self.from.run_key().is_none();
+        if name.is_empty()
+            || name.contains(char::is_control)
+            || (file && Path::new(name).file_name() != Some(name.as_ref()))
+        {
+            bail!("not the name of a startup entry: {name:?}");
+        }
+        match &self.command {
+            Some(_) if self.from != StartupSource::Hkcu => {
+                bail!("startup entry {name}: a command goes in your own Run key, from = \"hkcu\"")
+            }
+            Some(command) if command.trim().is_empty() || command.contains(char::is_control) => {
+                bail!("startup entry {name}: not a command line: {command:?}")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn needs_admin(&self) -> bool {
+        !matches!(self.from, StartupSource::Hkcu | StartupSource::Folder)
+    }
+
+    fn read(&self, pc: &Pc) -> Result<StartupState> {
+        let registry = &*pc.registry;
+        let exists = match (self.from.run_key(), self.folder(pc)) {
+            (Some(key), _) => registry.get(&Key::parse(key)?, &self.name)?.is_some(),
+            (None, Some(folder)) => folder.join(&self.name).exists(),
+            (None, None) => false,
+        };
+        let run = match self.run_value()? {
+            Some(wanted) => Some(ValueState::read(registry, &wanted.key, &wanted.name)?),
+            None => None,
+        };
+        let approved = ValueState::read(registry, &self.from.approved_key()?, &self.name)?;
+        Ok(StartupState {
+            exists,
+            run,
+            approved,
+        })
+    }
+
+    fn compare(&self, live: &StartupState) -> Comparison {
+        if let (Some(command), Some(run)) = (&self.command, &live.run) {
+            let wanted = Data::text(command).to_raw();
+            if !run
+                .value
+                .as_ref()
+                .zip(wanted.as_ref())
+                .is_some_and(|(a, b)| a.reads_as(b))
+            {
+                return Comparison::Differs(format!(
+                    "startup entry {}: {} -> {}",
+                    self.name,
+                    shown(run.value.as_ref()),
+                    shown(wanted.as_ref())
+                ));
+            }
+        }
+        if live.is_on() == self.enable {
+            return Comparison::Same;
+        }
+        Comparison::Differs(format!(
+            "startup entry {}: {} -> {}",
+            self.name,
+            on_off(live.is_on()),
+            on_off(self.enable)
+        ))
+    }
+
+    fn remark(&self, live: &StartupState) -> Option<String> {
+        let ours = self.command.is_some();
+        (!live.exists && !ours).then(|| {
+            format!(
+                "{} has no entry {}, so nothing starts it now",
+                self.from.describe(),
+                self.name
+            )
+        })
+    }
+
+    fn write(&self, pc: &Pc, live: &StartupState) -> Result<Outcome> {
+        if let Some(wanted) = self.run_value()?
+            && let Some(command) = wanted.value.to_raw()
+        {
+            pc.registry.set(&wanted.key, &wanted.name, &command)?;
+        }
+        if live.is_on() != self.enable {
+            let data = if self.enable { TURNED_ON } else { TURNED_OFF };
+            let key = self.from.approved_key()?;
+            pc.registry
+                .set(&key, &self.name, &RawValue::binary(&data))?;
+        }
+        Ok(Outcome::changed())
+    }
+
+    fn put_back(&self, pc: &Pc, _: &StartupState, original: &StartupState) -> Result<Outcome> {
+        let registry = &*pc.registry;
+        original
+            .approved
+            .put_back(registry, &self.from.approved_key()?, &self.name)?;
+        if let (Some(wanted), Some(run)) = (self.run_value()?, &original.run) {
+            run.put_back(registry, &wanted.key, &wanted.name)?;
+        }
+        Ok(Outcome::changed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::FakePc;
+
+    fn off(name: &str, from: StartupSource) -> Startup {
+        Startup {
+            name: name.into(),
+            enable: false,
+            command: None,
+            from,
+        }
+    }
+
+    fn put(pc: &Pc, key: &str, name: &str, value: RawValue) {
+        pc.registry
+            .set(&Key::parse(key).unwrap(), name, &value)
+            .unwrap();
+    }
+
+    #[test]
+    fn each_source_is_turned_off_where_task_manager_does_it() {
+        for (from, hive, key) in [
+            (StartupSource::Hkcu, "hkcu", "run"),
+            (StartupSource::Hklm, "hklm", "run"),
+            (StartupSource::Hklm32, "hklm", "run32"),
+            (StartupSource::Folder, "hkcu", "startupfolder"),
+            (StartupSource::CommonFolder, "hklm", "startupfolder"),
+        ] {
+            let fake = FakePc::default();
+            let entry = off("App.lnk", from);
+            let done = entry.apply(&fake.pc()).unwrap();
+            assert!(done.changed);
+            assert_eq!(done.notes.len(), 1, "an entry that isn't there is reported");
+            let key = format!(
+                "{hive}\\software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\{key}"
+            );
+            let world = fake.world();
+            assert_eq!(
+                world.registry[&key]["app.lnk"].1,
+                RawValue::binary(&TURNED_OFF)
+            );
+            assert_eq!(entry.needs_admin(), hive == "hklm");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_task_manager_turned_off_is_off_already() {
+        let pc = FakePc::default().pc();
+        let entry = off("Steam", StartupSource::Hkcu);
+        put(
+            &pc,
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "Steam",
+            RawValue::text("s"),
+        );
+        let key = entry.from.approved_key().unwrap().to_string();
+        put(
+            &pc,
+            &key,
+            "Steam",
+            RawValue::binary(&[3, 0, 0, 0, 9, 8, 7, 6, 5, 4, 3, 2]),
+        );
+        let done = entry.apply(&pc).unwrap();
+        assert_eq!(done, Outcome::default());
+    }
+
+    #[test]
+    fn our_own_entry_is_turned_on_again_and_taken_away() {
+        let fake = FakePc::default();
+        let pc = fake.pc();
+        let entry = Startup {
+            name: "Arke".into(),
+            enable: true,
+            command: Some("\"C:\\a.exe\" --background".into()),
+            from: StartupSource::Hkcu,
+        };
+        let key = entry.from.approved_key().unwrap().to_string();
+        put(&pc, &key, "Arke", RawValue::binary(&TURNED_OFF));
+        let before = fake.world().clone();
+        let original = entry.read(&pc).unwrap();
+        entry.apply(&pc).unwrap();
+        assert!(entry.read(&pc).unwrap().is_on());
+        assert!(!entry.apply(&pc).unwrap().changed);
+        entry.undo(&pc, &original).unwrap();
+        assert_eq!(*fake.world(), before);
+    }
+
+    #[test]
+    fn a_file_in_the_startup_folder_counts_as_an_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("App.lnk"), "").unwrap();
+        let mut pc = FakePc::default().pc();
+        pc.folders.startup = temp.path().to_path_buf();
+        let entry = off("App.lnk", StartupSource::Folder);
+        let live = entry.read(&pc).unwrap();
+        assert!(live.exists && entry.remark(&live).is_none());
+        assert!(
+            off("..\\App.lnk", StartupSource::Folder)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_command_goes_only_in_the_users_run_key() {
+        let mut entry = off("X", StartupSource::Hklm);
+        entry.command = Some("x.exe".into());
+        assert!(entry.validate().is_err());
+        entry.from = StartupSource::Hkcu;
+        entry.validate().unwrap();
+        entry.command = Some(" ".into());
+        assert!(entry.validate().is_err());
+    }
+}

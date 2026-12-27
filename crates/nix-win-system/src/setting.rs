@@ -9,10 +9,15 @@ use crate::Pc;
 use crate::app::{DeprovisionApp, RemoveApp};
 use crate::environment::{MachinePathEntry, MachineVariable};
 use crate::feature::OptionalFeature;
+use crate::file_manager::FileManager;
 use crate::hibernate::Hibernate;
 use crate::registry::RegistryValue;
+use crate::script::ActivationScript;
 use crate::service::Service;
+use crate::shortcut::Shortcut;
+use crate::startup::Startup;
 use crate::task::ScheduledTask;
+use crate::taskbar::Taskbar;
 
 /// How the PC stands to a wanted setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,4 +190,27 @@ settings! {
     Hibernate(Hibernate),
     MachineVariable(MachineVariable),
     MachinePathEntry(MachinePathEntry),
+    Startup(Startup),
+    FileManager(FileManager),
+    Shortcut(Shortcut),
+    Taskbar(Taskbar),
+    ActivationScript(ActivationScript),
 }
+
+impl Setting {
+    /// The setting with the parts that need an administrator split off, in the order to apply them.
+    /// A removed Store app is also taken from new users, and the taskbar needs its policy.
+    pub fn parts(self) -> Result<Vec<Setting>> {
+        let split = match &self {
+            Setting::RemoveApp(app) => vec![Setting::DeprovisionApp(DeprovisionApp {
+                name: app.name.clone(),
+            })],
+            Setting::Taskbar(taskbar) => taskbar.policy()?.map(Setting::Registry).into(),
+            _ => Vec::new(),
+        };
+        Ok(std::iter::once(self).chain(split).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests;
