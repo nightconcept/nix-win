@@ -65,8 +65,9 @@ let
       lib.filter lib.isString (builtins.split "\"[^\"]*\"|'[^']*'|[{][^{}]*[}]" text)
     );
 
-  # A function gets what is piped to it in $input, and has to hand it on. Without that test, a
-  # program with nothing piped to it would get an empty input in place of the console.
+  # A pipeline is stepped through, so that input reaches it as it arrives and a program with nothing
+  # piped to it keeps the console. PowerShell can't step through several, or through `2>$null`.
+  # The `??` leaves the variable empty when the pipeline fails to begin.
   call =
     choice: text:
     let
@@ -76,11 +77,24 @@ let
       begin =
         choice + lib.optionalString (ends != null) "$args = & { , $args } ${lib.last ends} @args\n";
     in
-    ''
-      ${begin}if ($MyInvocation.ExpectingInput) { $input | ${command} @args
-      } else { ${command} @args
-      }
-    '';
+    if builtins.match ".*(;|&&|[|][|]|\n|>[[:space:]]*[$]null).*" (bare command) != null then
+      ''
+        ${begin}if ($MyInvocation.ExpectingInput) { $input | ${command} @args
+        } else { ${command} @args
+        }
+      ''
+    else
+      ''
+        begin {
+        $nixWinPipeline = $null
+        ${begin}$nixWinSteps = { ${command} @args
+        }.GetSteppablePipeline($MyInvocation.CommandOrigin, $args)
+        $nixWinPipeline = ''${nixWinSteps}?.Begin($MyInvocation.ExpectingInput, $ExecutionContext) ?? $nixWinSteps
+        }
+        process { ''${nixWinPipeline}?.Process($_) }
+        end { ''${nixWinPipeline}?.End() }
+        clean { ''${nixWinPipeline}?.Clean() }
+      '';
 
   optionsOf =
     command:
@@ -195,7 +209,7 @@ in
         g = "git";
         gaa = "git add --all";
       };
-      description = "Aliases for interactive sessions, by name. A value has to be a command, with or without arguments, and what is typed after the alias follows it. A statement such as `exit` works too, but takes nothing after it.";
+      description = "Aliases for interactive sessions, by name. A value has to be a command, with or without arguments, and what is typed after the alias follows it. A statement such as `exit` works too, but takes nothing after it. Raw bytes between two programs don't survive an alias with arguments, since PowerShell's functions pass on text and objects.";
     };
     functions = mkOption {
       type = types.attrsOf types.lines;

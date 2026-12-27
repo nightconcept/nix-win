@@ -604,6 +604,32 @@ fn an_alias_with_arguments_passes_on_its_input() {
     );
 }
 
+/// Each producer never ends, so the test ends only when its alias is started before the input does.
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn an_alias_gets_its_input_as_it_arrives() {
+    let settings = r#"
+        home.shellAliases = {
+          match = "Select-String -SimpleMatch first";
+          sls = "sls -SimpleMatch first";
+          stopped = "cmd.exe /c exit 7";
+          reply = "ping -n 2";
+          wrong = "Select-String -Nope";
+          each = "foreach -Process";
+          quiet = "cmd.exe /c more 2>$null";
+        };
+    "#;
+    let code = "function lines { while ($true) { 'first'; Start-Sleep -Milliseconds 20 } }; \
+                foreach ($name in 'match', 'sls') { \"$(lines | & $name | Select-Object -First 1)\" }; \
+                (reply 127.0.0.1 | Select-Object -First 3).Count; \
+                stopped; \"$? $LASTEXITCODE\"; 'x' | stopped; \"$? $LASTEXITCODE\"; \
+                stopped && 'no'; $Error.Clear(); wrong 2>$null; $Error.Count; 'q' | quiet | Select-Object -First 1; 3 | each { $_ }; 'end'";
+    assert_eq!(
+        session(settings, code),
+        "first\nfirst\n3\nFalse 7\nFalse 7\n1\nq\n3\nend\n"
+    );
+}
+
 #[test]
 #[ignore = "needs the network, nixpkgs and PowerShell 7"]
 fn an_alias_can_be_a_statement() {
