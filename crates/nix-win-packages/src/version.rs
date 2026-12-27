@@ -45,17 +45,30 @@ fn compare_part(a: Option<&Part>, b: Option<&Part>) -> Ordering {
     }
 }
 
+/// Whether the version is numbers with a dot between each two, so that more `.0` at its end is the same.
+fn is_plain(parts: &[Part], separators: &str) -> bool {
+    parts.iter().all(|part| matches!(part, Part::Number(_)))
+        && separators.bytes().all(|separator| separator == b'.')
+        && separators.len() + 1 == parts.len()
+}
+
 /// Order two versions by their numbers; `1.0` equals `1.0.0`, and `1.0-beta` comes before `1.0`.
 /// `1.0-1` and `1.0.1` are not equal, though which is newer can't be told.
 pub(crate) fn compare(a: &str, b: &str) -> Ordering {
-    let separators = |version: &str| version.matches(SEPARATORS).collect::<String>();
-    let (first, second) = (separators(a.trim()), separators(b.trim()));
+    let separators = |version: &str| version.trim().matches(SEPARATORS).collect::<String>();
+    let (first, second) = (separators(a), separators(b));
     let (a, b) = (parts(a), parts(b));
-    (0..a.len().max(b.len()))
+    let order = (0..a.len().max(b.len()))
         .map(|i| compare_part(a.get(i), b.get(i)))
         .chain(first.chars().zip(second.chars()).map(|(a, b)| a.cmp(&b)))
-        .find(|order| order.is_ne())
-        .unwrap_or(Ordering::Equal)
+        .find(|order| order.is_ne());
+    if let Some(order) = order {
+        return order;
+    }
+    if is_plain(&a, &first) && is_plain(&b, &second) {
+        return Ordering::Equal;
+    }
+    (a.len(), first.len()).cmp(&(b.len(), second.len()))
 }
 
 #[cfg(test)]
@@ -81,6 +94,19 @@ mod tests {
         assert_eq!(order, compare("1.0.1", "1.0-1").reverse());
         for (a, b) in [("1.0", "1.0.0"), ("v1.2", "1.2"), ("1.2.3", "1.2.3")] {
             assert_eq!(compare(a, b), Ordering::Equal, "{a} {b}");
+        }
+        for (shorter, longer) in [
+            ("1.2-beta", "1.2-beta.0"),
+            ("1.2-beta", "1.2-beta0"),
+            ("1.2-beta.0", "1.2-beta.0.0"),
+            ("1.2.3a", "1.2.3a.0"),
+            ("1.0", "1.0-0"),
+            ("1.0", "1.0."),
+            ("1.0-1", "1.0-1.0"),
+        ] {
+            let order = compare(shorter, longer);
+            assert_eq!(order, Ordering::Less, "{shorter} {longer}");
+            assert_eq!(compare(longer, shorter), Ordering::Greater);
         }
     }
 }
