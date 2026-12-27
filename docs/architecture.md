@@ -144,4 +144,5 @@ and `Packages` compares and applies them. `kinds/package.rs` only lets their ent
 - **winget** gets `--accept-source-agreements` only from `apply`. Its cleanup leaves what Scoop installed, which
   `winget/origin.rs` finds out. An app whose version or origin is unknown stays. Cleanup removes none while the
   version of a declared one is unknown; an app declared absent, or that a rollback removes, goes all the same.
-  Its export leaves some apps out, and `--exact` minds case, so records keep an id as winget has it. Cleanup can't tell that an app is there because another one needs it: declare such an app.
+  Its export leaves some apps out, and `--exact` minds case, so records keep an id as winget has it.
+  Cleanup can't tell that an app is there because another one needs it: declare such an app.
