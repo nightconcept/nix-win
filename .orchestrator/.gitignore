@@ -1,0 +1,6 @@
+state.json
+state.json.*tmp
+artifacts/
+archive/
+ids.json
+ids.json.*tmp
