@@ -36,7 +36,8 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   names a program, and nova-nix takes up to a minute for that or fails.
 - **Where files go.** `modules/home/file-locations.nix` has the programs that read another folder on Windows, and
   `windows.fileLocations` adds to it or changes it: `".config/x" = "AppData/Roaming/x"`, or null for a file that is right
-  where it is. A file below an XDG folder with no location gets a note. VS Code, VSCodium, Cursor and Windsurf use
+  where it is. A file below an XDG folder with no location gets a note. `XDG_CONFIG_HOME` in `home.sessionVariables` has to
+  be the folder of `xdg.configHome`, or programs would look where no file is. VS Code, VSCodium, Cursor and Windsurf use
   Scoop's portable folder, unless their `package` is null and `scoop.apps` doesn't have them.
 - **The PowerShell profile** is a file entry made in `modules/home/powershell.nix`, below `xdg.userDirs.documents`. All
   code in it is quoted, and `shellInit`, `interactiveShellInit` and each hook run apart, so a mistake fails alone. The

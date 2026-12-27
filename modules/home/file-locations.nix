@@ -49,7 +49,19 @@ let
     nushell = roaming "nushell";
     nvim = local "nvim";
   };
-  hasXdg = config.home.sessionVariables ? XDG_CONFIG_HOME;
+  xdgVariable = config.home.sessionVariables.XDG_CONFIG_HOME or null;
+  hasXdg = xdgVariable != null;
+
+  profile = lib.toLower (lib.removeSuffix "/" home);
+  # The value of a variable may name the profile.
+  comparable =
+    path:
+    lib.removeSuffix "/" (
+      lib.replaceStrings
+        [ "\\" "\${home}" "$home" "%userprofile%" ]
+        [ "/" profile profile profile ]
+        (lib.toLower (toString path))
+    );
 
   # Scoop turns on the portable mode of these, which keeps everything in one folder.
   scoopApps = lib.optionals osConfig.scoop.enable (
@@ -144,5 +156,9 @@ in
   config = {
     windows.fileLocations = lib.mapAttrs (_: lib.mkDefault) known;
     nix-win.files = { inherit locate unknownFolder; };
+
+    nix-win.plan.errors =
+      lib.optional (hasXdg && comparable xdgVariable != comparable config.xdg.configHome)
+        "home.sessionVariables.XDG_CONFIG_HOME is ${toString xdgVariable}, where programs would look, but the files go to xdg.configHome, ${config.xdg.configHome}; set xdg.enable and xdg.configHome, and leave the variable to them";
   };
 }

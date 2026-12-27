@@ -719,6 +719,44 @@ fn files_stay_for_programs_that_follow_xdg() {
 
 #[test]
 #[ignore = "needs the network and nixpkgs"]
+fn the_xdg_variable_and_the_files_agree() {
+    let config = |settings: &str| {
+        flake_with(&format!(
+            "{{ lib, ... }}: {{ home.stateVersion = \"26.11\"; {settings} \
+             programs.gh = {{ enable = true; settings.git_protocol = \"ssh\"; }}; }}"
+        ))
+    };
+    for settings in [
+        r#"home.sessionVariables.XDG_CONFIG_HOME = "D:/settings";"#,
+        r#"home.sessionVariables.XDG_CONFIG_HOME = "$HOME/.config"; xdg.configHome = "D:/settings";"#,
+    ] {
+        let (_dir, flake) = config(settings);
+        let text = refused(&flake);
+        for name in ["home.sessionVariables.XDG_CONFIG_HOME is", "xdg.configHome"] {
+            assert!(text.contains(name), "{name} in {text}");
+        }
+    }
+    for (settings, path) in [
+        (
+            r#"home.sessionVariables.XDG_CONFIG_HOME = "$HOME\\.config\\";"#,
+            ".config/gh/config.yml",
+        ),
+        (
+            r#"xdg.enable = true; xdg.configHome = "D:/settings";"#,
+            "D:/settings/gh/config.yml",
+        ),
+        (
+            "xdg.enable = true; home.sessionVariables.XDG_CONFIG_HOME = lib.mkForce null;",
+            "AppData/Roaming/GitHub CLI/config.yml",
+        ),
+    ] {
+        let (_dir, flake) = config(settings);
+        value_of(&plan_of(&flake), "path", path);
+    }
+}
+
+#[test]
+#[ignore = "needs the network and nixpkgs"]
 fn an_error_in_a_program_names_it() {
     for (program, name) in [
         (
