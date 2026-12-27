@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::fetch::Fetcher;
+use crate::fetch::{Fetcher, check_folder};
 use crate::lock::{InputRef, Lock, Source};
 use crate::nova::NovaNix;
 
@@ -134,11 +134,17 @@ fn run(
             for line in errors.lines().filter(|line| !line.trim().is_empty()) {
                 say(line);
             }
+            check_inner_follows(&flake.dir, lock, &trees, nova, work)?;
             return serde_json::from_slice(&output.stdout)
                 .context("nova-nix gave an answer that isn't JSON");
         }
         match wanted_input(&errors, lock).filter(|name| !trees.contains_key(*name)) {
             Some(name) => {
+                if let (Some(dir), _) = folder(lock, &trees, name, 0)? {
+                    check_folder(name, &dir, lock.nar_hash(name)?)?;
+                    trees.insert(name.to_string(), dir);
+                    continue;
+                }
                 say(&format!("Fetching the input {name}"));
                 let fetched = fetcher.fetch(lock, name)?;
                 if !fetched.left_out.is_empty() {
@@ -170,7 +176,15 @@ fn explained(errors: &str, show_trace: bool) -> String {
     if show_trace || last == 0 {
         return lines.join("\n");
     }
-    let message: Vec<&str> = lines[last..].iter().map(|line| line.trim()).collect();
+    // Some messages name nothing, such as "infinite recursion encountered".
+    let option = lines[..last]
+        .iter()
+        .rfind(|line| line.contains("while evaluating the option"));
+    let message: Vec<&str> = lines[last..]
+        .iter()
+        .chain(option)
+        .map(|line| line.trim())
+        .collect();
     format!(
         "{}\n(--show-trace shows what led to it)",
         message.join("\n")
@@ -214,8 +228,26 @@ fn arguments(lock: &Lock, trees: &BTreeMap<String, PathBuf>, host: &str) -> Resu
     Ok(json!({ "root": lock.root, "host": host, "nodes": nodes }))
 }
 
-/// A relative input is inside its parent's tree, so what has to be fetched for it is the parent.
+/// Where the flake of an input is, or the input that has to be fetched or checked first.
 fn locate<'a>(
+    lock: &'a Lock,
+    trees: &BTreeMap<String, PathBuf>,
+    name: &'a str,
+    depth: usize,
+) -> Result<(Option<PathBuf>, &'a str)> {
+    let (tree, fetch) = folder(lock, trees, name, depth)?;
+    let locked = lock.node(name)?.locked.as_ref();
+    let has = |key| locked.and_then(|locked| locked.get(key));
+    if tree.is_some() && !trees.contains_key(name) && has("narHash").is_some() {
+        return Ok((None, name));
+    }
+    let dir = has("dir").and_then(Value::as_str).unwrap_or("");
+    Ok((tree.map(|tree| below(tree, dir)), fetch))
+}
+
+/// Like `locate`, for an input's tree, and without asking for its own `narHash` to be checked.
+/// A relative input is inside its parent's tree, so what has to be fetched for it is the parent.
+fn folder<'a>(
     lock: &'a Lock,
     trees: &BTreeMap<String, PathBuf>,
     name: &'a str,
@@ -224,33 +256,28 @@ fn locate<'a>(
     if depth > lock.nodes.len() {
         bail!("the input '{name}' in flake.lock is inside itself");
     }
-    let (name, node) = lock.nodes.get_key_value(name).context("no such input")?;
-    let (base, fetch, inner) = match lock.source(name) {
-        Ok(Source::Relative { parent, path }) => {
-            let (parent, _) = lock.nodes.get_key_value(&parent).context("no such input")?;
-            let (base, fetch) = locate(lock, trees, parent, depth + 1)?;
-            (base, fetch, path)
-        }
-        _ => (trees.get(name).cloned(), name.as_str(), String::new()),
+    if let Some(tree) = trees.get(name) {
+        return Ok((Some(tree.clone()), name));
+    }
+    let Ok(Source::Relative { parent, path }) = lock.source(name) else {
+        return Ok((None, name));
     };
-    let dir = node
-        .locked
-        .as_ref()
-        .and_then(|l| l.get("dir"))
-        .and_then(Value::as_str);
-    let path = base.map(|mut path| {
-        for part in inner.split('/').chain(dir.unwrap_or("").split('/')) {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    path.pop();
-                }
-                part => path.push(part),
+    let (parent, _) = lock.nodes.get_key_value(&parent).context("no such input")?;
+    let (base, fetch) = locate(lock, trees, parent, depth + 1)?;
+    Ok((base.map(|base| below(base, &path)), fetch))
+}
+
+fn below(mut folder: PathBuf, path: &str) -> PathBuf {
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                folder.pop();
             }
+            part => folder.push(part),
         }
-        path
-    });
-    Ok((path, fetch))
+    }
+    folder
 }
 
 fn with_slashes(path: &Path) -> String {
@@ -315,13 +342,128 @@ struct DeclaredInput {
     inputs: BTreeMap<String, DeclaredInput>,
 }
 
+/// Which input follows which, both as the names that lead to them from the root.
+type Follows = BTreeMap<Vec<String>, Vec<String>>;
+
+/// The `follows` that a flake declares, where the flake itself is the input `at`.
+fn declared_follows(declared: &Declared, at: &[String]) -> Follows {
+    fn add(
+        inputs: &BTreeMap<String, DeclaredInput>,
+        path: &[String],
+        at: &[String],
+        out: &mut Follows,
+    ) {
+        for (name, input) in inputs {
+            let path = [path, std::slice::from_ref(name)].concat();
+            add(&input.inputs, &path, at, out);
+            if let Some(target) = &input.follows {
+                out.insert(path, [at, target].concat());
+            }
+        }
+    }
+    let mut out = Follows::new();
+    add(&declared.inputs, at, at, &mut out);
+    out
+}
+
+/// Every `follows` in the lock, and the node of every input that is one.
+fn locked_follows(lock: &Lock) -> Result<(Follows, BTreeMap<Vec<String>, &str>)> {
+    let mut follows = Follows::new();
+    let mut nodes = BTreeMap::new();
+    let mut open = vec![(Vec::new(), lock.root.as_str())];
+    while let Some((path, name)) = open.pop() {
+        if path.len() > lock.nodes.len() {
+            bail!(
+                "the input '{}' in flake.lock is inside itself",
+                path.join("/")
+            );
+        }
+        for (input, target) in &lock.node(name)?.inputs {
+            let path = [path.as_slice(), std::slice::from_ref(input)].concat();
+            match target {
+                InputRef::Node(node) => open.push((path, node)),
+                InputRef::Follows(target) => {
+                    follows.insert(path, target.clone());
+                }
+            }
+        }
+        nodes.insert(path, name);
+    }
+    Ok((follows, nodes))
+}
+
+/// The inputs whose own flake may be what declares a `follows`: a flake can only name its own inputs.
+fn possible_declarers<'a>(
+    path: &'a [String],
+    target: &'a [String],
+) -> impl Iterator<Item = &'a [String]> {
+    (1..path.len())
+        .map(|length| &path[..length])
+        .filter(|declarer| target.starts_with(declarer))
+}
+
+fn no_longer_follows(path: &[String], target: &[String]) -> String {
+    let (path, target) = (path.join("/"), target.join("/"));
+    format!("flake.nix no longer has the input '{path}' follow '{target}'")
+}
+
+/// Check each `follows` that an input's own flake may declare with that flake, if it is here. An
+/// input that isn't here wasn't used.
+fn check_inner_follows(
+    dir: &Path,
+    lock: &Lock,
+    trees: &BTreeMap<String, PathBuf>,
+    nova: &NovaNix,
+    work: &Path,
+) -> Result<()> {
+    let (follows, nodes) = locked_follows(lock)?;
+    let unsettled: Vec<_> = follows
+        .iter()
+        .filter(|(path, target)| possible_declarers(path, target).next().is_some())
+        .collect();
+    if unsettled.is_empty() {
+        return Ok(());
+    }
+    let read = |flake: &Path, at: &[String]| {
+        let declared = declared_inputs(&flake.join("flake.nix"), nova, work)?;
+        Ok::<_, anyhow::Error>(declared_follows(&declared, at))
+    };
+    let of_root = read(dir, &[])?;
+    let mut of_inputs: BTreeMap<&[String], Option<Follows>> = BTreeMap::new();
+    let mut found = Vec::new();
+    for (path, target) in unsettled {
+        if of_root.contains_key(path) {
+            continue;
+        }
+        let mut is_stale = true;
+        for declarer in possible_declarers(path, target) {
+            if !of_inputs.contains_key(declarer) {
+                let flake = locate(lock, trees, nodes[declarer], 0)?.0;
+                let declared = flake.and_then(|flake| read(&flake, declarer).ok());
+                of_inputs.insert(declarer, declared);
+            }
+            is_stale &= of_inputs[declarer]
+                .as_ref()
+                .is_some_and(|declared| declared.get(path) != Some(target));
+        }
+        if is_stale {
+            found.push(no_longer_follows(path, target));
+        }
+    }
+    refuse_stale(dir, &found)
+}
+
 fn check_lock(dir: &Path, lock: &Lock, nova: &NovaNix, work: &Path) -> Result<()> {
-    let flake_file = dir.join("flake.nix");
+    let declared = declared_inputs(&dir.join("flake.nix"), nova, work)?;
+    refuse_stale(dir, &stale_inputs(&declared, lock)?)
+}
+
+fn declared_inputs(flake_file: &Path, nova: &NovaNix, work: &Path) -> Result<Declared> {
     let entry = work.join("declared.nix");
     std::fs::write(work.join("declared-inputs.nix"), DECLARED_INPUTS)?;
     std::fs::write(
         work.join("flake-file.json"),
-        json!(with_slashes(&flake_file)).to_string(),
+        json!(with_slashes(flake_file)).to_string(),
     )?;
     std::fs::write(
         &entry,
@@ -335,9 +477,10 @@ fn check_lock(dir: &Path, lock: &Lock, nova: &NovaNix, work: &Path) -> Result<()
             explained(&String::from_utf8_lossy(&output.stderr), nova.show_trace)
         );
     }
-    let declared: Declared = serde_json::from_slice(&output.stdout)
-        .context("nova-nix gave an answer nix-win can't read")?;
-    let found = stale_inputs(&declared, lock);
+    serde_json::from_slice(&output.stdout).context("nova-nix gave an answer nix-win can't read")
+}
+
+fn refuse_stale(dir: &Path, found: &[String]) -> Result<()> {
     if !found.is_empty() {
         return Err(anyhow!(
             "{} doesn't match flake.nix:\n  - {}\nnix-win never writes it: run `nix flake lock` on a machine with Nix",
@@ -348,11 +491,9 @@ fn check_lock(dir: &Path, lock: &Lock, nova: &NovaNix, work: &Path) -> Result<()
     Ok(())
 }
 
-fn stale_inputs(declared: &Declared, lock: &Lock) -> Vec<String> {
+fn stale_inputs(declared: &Declared, lock: &Lock) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    let Ok(root) = lock.node(&lock.root) else {
-        return found;
-    };
+    let root = lock.node(&lock.root)?;
     let mut names: BTreeSet<&str> = declared.inputs.keys().map(String::as_str).collect();
     // `outputs` may take an input that `inputs` doesn't have; Nix looks it up in its registry.
     names.extend(declared.arguments.iter().map(String::as_str));
@@ -369,7 +510,31 @@ fn stale_inputs(declared: &Declared, lock: &Lock) -> Vec<String> {
             found.push(format!("flake.nix no longer has the input '{name}'"));
         }
     }
-    found
+    let of_root = declared_follows(declared, &[]);
+    for (path, target) in &locked_follows(lock)?.0 {
+        if names.contains(path[0].as_str())
+            && !of_root.contains_key(path)
+            && possible_declarers(path, target).next().is_none()
+        {
+            found.push(no_longer_follows(path, target));
+        }
+    }
+    Ok(found)
+}
+
+/// Whether two sources in the form `original` has are the same.
+fn is_same_source(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    // Some locks have the slash of a GitLab subgroup as %2F.
+    let plain = |source: &Map<String, Value>| {
+        let mut source = source.clone();
+        if source.get("type").is_some_and(|kind| kind == "gitlab")
+            && let Some(Value::String(owner)) = source.get_mut("owner")
+        {
+            *owner = owner.replace("%2F", "/").replace("%2f", "/");
+        }
+        source
+    };
+    plain(a) == plain(b)
 }
 
 fn compare_input(
@@ -389,15 +554,17 @@ fn compare_input(
         return;
     }
     let InputRef::Node(name) = locked else {
-        if declared.original.is_some() {
-            found.push(format!("the input '{path}' no longer follows another"));
-        }
         return;
     };
     let Some(node) = lock.nodes.get(name) else {
         return;
     };
-    if declared.original.is_some() && declared.original != node.original {
+    if let Some(original) = &declared.original
+        && !node
+            .original
+            .as_ref()
+            .is_some_and(|locked| is_same_source(original, locked))
+    {
         found.push(format!("the input '{path}' has another URL"));
         return;
     }
@@ -446,7 +613,7 @@ mod tests {
         value["inputs"]["hm"]["inputs"]["nixpkgs"] =
             json!({ "follows": ["nixpkgs"], "original": null, "flake": true, "inputs": {} });
         change(&mut value);
-        stale_inputs(&serde_json::from_value(value).unwrap(), &sample_lock())
+        stale_inputs(&serde_json::from_value(value).unwrap(), &sample_lock()).unwrap()
     }
 
     #[test]
@@ -487,6 +654,48 @@ mod tests {
             &|v| v["inputs"]["hm"]["inputs"]["nixpkgs"]["follows"] = json!(["other"]),
             "'hm/nixpkgs' now follows 'other'",
         );
+        one(
+            &|v| v["inputs"]["hm"]["inputs"] = json!({}),
+            "'hm/nixpkgs' follow 'nixpkgs'",
+        );
+    }
+
+    fn names(path: &str) -> Vec<String> {
+        path.split('/').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_follows_of_an_inputs_own_flake_is_left_to_that_flake() {
+        let declarers = |path: &str, target: &str| {
+            let (path, target) = (names(path), names(target));
+            possible_declarers(&path, &target)
+                .map(|declarer| declarer.join("/"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(declarers("a/b/x", "a/b/c"), ["a", "a/b"]);
+        assert_eq!(declarers("a/b/x", "a/c"), ["a"]);
+        assert_eq!(declarers("a/b/x", "c"), Vec::<String>::new());
+
+        let declared = json!({
+            "inputs": { "b": {
+                "follows": null, "original": null, "flake": true,
+                "inputs": { "x": { "follows": ["c"], "original": null, "flake": true, "inputs": {} } }
+            } },
+            "arguments": [],
+        });
+        let declared: Declared = serde_json::from_value(declared).unwrap();
+        let follows = declared_follows(&declared, &names("a"));
+        assert_eq!(follows, Follows::from([(names("a/b/x"), names("a/c"))]));
+    }
+
+    #[test]
+    fn a_gitlab_subgroup_is_the_same_in_both_forms() {
+        let source = |owner: &str| {
+            let value = json!({ "type": "gitlab", "owner": owner, "repo": "r" });
+            serde_json::from_value(value).unwrap()
+        };
+        assert!(is_same_source(&source("a/b"), &source("a%2Fb")));
+        assert!(!is_same_source(&source("a/b"), &source("a%2Fc")));
     }
 
     #[test]
@@ -523,11 +732,36 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_input_with_a_hash_waits_for_its_check() {
+        let text = json!({
+            "version": 7, "root": "root",
+            "nodes": {
+                "root": { "inputs": { "a": "a", "b": "b" } },
+                "a": { "locked": { "type": "path", "path": "./a", "narHash": "h", "dir": "d" }, "parent": [] },
+                "b": { "locked": { "type": "path", "path": "./b" }, "parent": ["a"] },
+            }
+        });
+        let lock = Lock::parse(&text.to_string()).unwrap();
+        let mut trees = BTreeMap::from([("root".to_string(), PathBuf::from("C:/r"))]);
+        assert_eq!(locate(&lock, &trees, "a", 0).unwrap(), (None, "a"));
+        assert_eq!(locate(&lock, &trees, "b", 0).unwrap(), (None, "a"));
+        let (tree, _) = folder(&lock, &trees, "a", 0).unwrap();
+        assert_eq!(tree.as_deref().map(with_slashes).unwrap(), "C:/r/a");
+        trees.insert("a".into(), tree.unwrap());
+        let (path, _) = locate(&lock, &trees, "b", 0).unwrap();
+        assert_eq!(with_slashes(&path.unwrap()), "C:/r/a/d/b");
+    }
+
+    #[test]
     fn errors_are_cut_to_the_message() {
         let errors = "error:\n   … while calling\n\n   error: The option `x' does not exist.\n   Definition: 1\n";
         let short = explained(errors, false);
         assert!(short.starts_with("error: The option `x' does not exist.\nDefinition: 1\n"));
         assert!(explained(errors, true).contains("while calling"));
+        let nameless = "error:\n  … while evaluating the option `a':\n  … while evaluating the option `b':\n  … x\n  error: infinite recursion\n";
+        let short = explained(nameless, false);
+        assert!(short.contains("infinite recursion\n… while evaluating the option `b':"));
+        assert!(!short.contains("`a'"));
         assert_eq!(explained("error: one", false), "error: one");
     }
 

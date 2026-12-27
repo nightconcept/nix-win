@@ -38,14 +38,7 @@ impl Fetcher {
     pub fn cached(&self, lock: &Lock, name: &str) -> Result<Option<PathBuf>> {
         match lock.source(name)? {
             Source::Folder(path) => {
-                let wanted = lock.nar_hash(name)?;
-                let found = nar_hash(&tree::read(&path)?);
-                if found != wanted {
-                    bail!(
-                        "the input '{name}' ({}) has changed since it was locked, so flake.lock is stale",
-                        path.display()
-                    );
-                }
+                check_folder(name, &path, lock.nar_hash(name)?)?;
                 Ok(Some(path))
             }
             Source::Relative { .. } => Ok(None),
@@ -104,6 +97,17 @@ impl Fetcher {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         Ok(self.trees.join(hex).join("source"))
     }
+}
+
+/// Compare a folder that is used where it is with the hash in the lock.
+pub(crate) fn check_folder(name: &str, path: &Path, wanted: &str) -> Result<()> {
+    if nar_hash(&tree::read(path)?) != wanted {
+        bail!(
+            "the input '{name}' ({}) has changed since it was locked, so flake.lock is stale",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn load(source: &Source, temp: &Path) -> Result<Node> {

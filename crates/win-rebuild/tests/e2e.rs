@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use nix_win_core::nar::{Dir, Node, nar_hash};
 use serde_json::{Value, json};
 
 fn repo() -> PathBuf {
@@ -232,4 +233,157 @@ fn what_windows_cannot_have_stops_the_build() {
         assert!(text.contains(part), "{part} in {text}");
     }
     assert!(!text.contains("services.off"), "{text}");
+}
+
+/// A flake without nixpkgs, whose plan has `note` as its one note. `lock` has the nodes.
+fn small_flake(inputs: &str, note: &str, lock: Value) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let flake = format!(
+        r#"{{
+          inputs = {{ {inputs} }};
+          outputs = inputs: {{
+            windowsConfigurations.pc.config.system.build.plan = {{
+              version = 1;
+              user = null;
+              entries = [ ];
+              notes = [ ({note}) ];
+              errors = [ ];
+            }};
+          }};
+        }}"#
+    );
+    std::fs::write(dir.path().join("flake.nix"), flake).unwrap();
+    let lock = json!({ "version": 7, "root": "root", "nodes": lock });
+    std::fs::write(dir.path().join("flake.lock"), lock.to_string()).unwrap();
+    let flake = format!("{}#pc", dir.path().display());
+    (dir, flake)
+}
+
+fn refused(flake: &str) -> String {
+    let output = win_rebuild("build", flake);
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{text}"
+    );
+    text
+}
+
+#[test]
+#[ignore = "needs the network"]
+fn a_relative_input_is_checked_against_its_hash() {
+    let lock = |hash: Option<String>| {
+        let mut locked = json!({ "type": "path", "path": "./raw" });
+        if let Some(hash) = hash {
+            locked["narHash"] = hash.into();
+        }
+        json!({
+            "root": { "inputs": { "raw": "raw" } },
+            "raw": {
+                "flake": false, "parent": [], "locked": locked,
+                "original": { "type": "path", "path": "./raw" },
+            },
+        })
+    };
+    let tree = Node::Dir(Dir::from([(
+        b"value".to_vec(),
+        Node::File {
+            executable: false,
+            contents: b"now".to_vec(),
+        },
+    )]));
+    let build = |hash| {
+        let input = r#"raw = { url = "./raw"; flake = false; };"#;
+        let note = r#"builtins.readFile (inputs.raw + "/value")"#;
+        let (dir, flake) = small_flake(input, note, lock(hash));
+        std::fs::create_dir(dir.path().join("raw")).unwrap();
+        std::fs::write(dir.path().join("raw/value"), "now").unwrap();
+        (dir, flake)
+    };
+    for hash in [None, Some(nar_hash(&tree))] {
+        let (_dir, flake) = build(hash);
+        assert_eq!(plan_of(&flake)["notes"], json!(["now"]));
+    }
+    let (_dir, flake) = build(Some(nar_hash(&Node::Dir(Dir::new()))));
+    let text = refused(&flake);
+    assert!(
+        text.contains("the input 'raw'") && text.contains("stale"),
+        "{text}"
+    );
+}
+
+#[test]
+#[ignore = "needs the network"]
+fn a_follows_that_no_flake_declares_is_stale() {
+    let relative = |path: &str, parent: Value, inputs: Value| {
+        let source = json!({ "type": "path", "path": path });
+        json!({ "locked": source, "original": source, "parent": parent, "inputs": inputs })
+    };
+    let build = |declared: &str, inner: &str, target: Value| {
+        let lock = json!({
+            "root": { "inputs": { "p": "p", "choice": "choice" } },
+            "choice": relative("./choice", json!([]), json!({})),
+            "p": relative("./p", json!([]), json!({ "c": "c", "d": "d" })),
+            "c": relative("./c", json!(["p"]), json!({})),
+            "d": relative("./d", json!(["p"]), json!({ "x": target })),
+        });
+        let inputs =
+            format!(r#"choice.url = "path:./choice"; p = {{ url = "path:./p"; {declared} }};"#);
+        let (dir, flake) = small_flake(&inputs, "inputs.p.value", lock);
+        let write = |path: &str, text: &str| {
+            let folder = dir.path().join(path);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("flake.nix"), text).unwrap();
+        };
+        let value = |value: &str| format!("{{ outputs = _: {{ value = \"{value}\"; }}; }}");
+        write("choice", &value("choice"));
+        write("p/c", &value("c"));
+        write(
+            "p/d",
+            r#"{ inputs.x.url = "path:../c"; outputs = { x, ... }: { inherit (x) value; }; }"#,
+        );
+        write(
+            "p",
+            &format!(
+                r#"{{
+                  inputs = {{ c.url = "path:./c"; d = {{ url = "path:./d"; {inner} }}; }};
+                  outputs = {{ d, ... }}: {{ inherit (d) value; }};
+                }}"#
+            ),
+        );
+        (dir, flake)
+    };
+    let from_root = r#"inputs.d.inputs.x.follows = "choice";"#;
+    let from_p = r#"inputs.x.follows = "c";"#;
+    let (_dir, flake) = build(from_root, "", json!(["choice"]));
+    assert_eq!(plan_of(&flake)["notes"], json!(["choice"]));
+    let (_dir, flake) = build("", from_p, json!(["p", "c"]));
+    assert_eq!(plan_of(&flake)["notes"], json!(["c"]));
+
+    let (_dir, flake) = build("", "", json!(["choice"]));
+    let text = refused(&flake);
+    assert!(text.contains("'p/d/x' follow 'choice'"), "{text}");
+    let (_dir, flake) = build("", "", json!(["p", "c"]));
+    let text = refused(&flake);
+    assert!(text.contains("'p/d/x' follow 'p/c'"), "{text}");
+}
+
+#[test]
+#[ignore = "needs the network"]
+fn both_forms_of_an_input_match_the_lock() {
+    let git = json!({ "type": "git", "url": "file:///C:/no/such" });
+    let sub = json!({ "type": "gitlab", "owner": "a%2Fb", "repo": "r" });
+    let lock = json!({
+        "root": { "inputs": { "set": "set", "url": "url", "sub": "sub" } },
+        "set": { "original": git, "locked": git },
+        "url": { "original": git, "locked": git },
+        "sub": { "original": sub, "locked": sub },
+    });
+    let inputs = r#"
+        set = { type = "git"; url = "file:///C:/no/such"; };
+        url.url = "git+file:///C:/no/such";
+        sub.url = "gitlab:a%2Fb/r";
+    "#;
+    let (_dir, flake) = small_flake(inputs, r#""unused""#, lock);
+    assert_eq!(plan_of(&flake)["notes"], json!(["unused"]));
 }
