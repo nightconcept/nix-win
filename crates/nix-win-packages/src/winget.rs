@@ -53,7 +53,7 @@ pub struct Desired {
     /// Packages to uninstall when present, also when `packages` is empty.
     #[serde(default)]
     pub absent: Vec<String>,
-    /// Undeclared packages to leave and name, by id in lower case, each with the reason.
+    /// Undeclared packages to leave and name, each with the reason.
     #[serde(default)]
     pub left: BTreeMap<String, String>,
     #[serde(default)]
@@ -181,6 +181,12 @@ impl Desired {
         absent.any(|absent| absent.eq_ignore_ascii_case(id))
     }
 
+    fn why_left(&self, id: &str) -> Option<&String> {
+        let mut left = self.left.iter();
+        let (_, why) = left.find(|(left, _)| left.eq_ignore_ascii_case(id))?;
+        Some(why)
+    }
+
     fn may_remove(&self, id: &str) -> bool {
         self.is_absent(id) || self.cleans_up(id)
     }
@@ -259,7 +265,7 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     let mut unplaced = Vec::new();
     for installed in &observed.packages {
         let id = installed.id.as_str();
-        let action = if let Some(why) = desired.left.get(&id.to_lowercase()) {
+        let action = if let Some(why) = desired.why_left(id) {
             Action::Leave { why: why.clone() }
         } else if !desired.may_remove(id) {
             continue;
@@ -1193,7 +1199,7 @@ mod tests {
         );
         assert!(!runner.lines().concat().contains("agreements"));
         let expected = serde_json::to_string(&plan.expected()).unwrap();
-        assert_eq!(expected, r#"{"winget":{"a.new":"maybeAdded"}}"#);
+        assert_eq!(expected, r#"{"winget":{"A.New":"maybeAdded"}}"#);
         let report = winget.apply(&plan, &|_| {});
         assert_eq!(report.problems, []);
         assert_eq!(report.done.len(), 1);
@@ -1227,9 +1233,51 @@ mod tests {
             let plan = compare(&desired, &Observed::default()).unwrap();
             let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
             let record = serde_json::to_string(&report.apps).unwrap();
-            assert!(record.contains("a.new"), "{record}");
-            assert!(record.contains("gyan.ffmpeg"), "{record}");
-            assert!(!record.contains("steam"), "{record}");
+            assert!(record.contains("A.New"), "{record}");
+            assert!(record.contains("Gyan.FFmpeg"), "{record}");
+            assert!(!record.contains("Steam"), "{record}");
+        }
+    }
+
+    #[test]
+    fn a_rollback_finds_an_app_that_only_its_exact_id_finds() {
+        let temp = tempfile::tempdir().unwrap();
+        let has_app = std::rc::Rc::new(std::cell::Cell::new(false));
+        let has = has_app.clone();
+        let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
+            "install" => {
+                has.set(true);
+                ok("")
+            }
+            "list" if cmd.args[1] == "--details" => ok("(1/1) Other [A.Other]\nVersion: 1\n"),
+            "list" if !has.get() || cmd.args[2] != "Mozilla.Firefox" => exit(NOT_FOUND, ""),
+            "list" if cmd.args.contains(&"--details".into()) => {
+                ok("Firefox [Mozilla.Firefox]\nVersion: 2.0\n")
+            }
+            "list" => ok("Name Id Version\n---\nFirefox Mozilla.Firefox 2.0\n"),
+            "-NoProfile" => ok("App\tC:\\App\\uninstall.exe\n"),
+            _ => exporting_nothing(cmd),
+        });
+        let desired = Desired {
+            packages: vec![package("Mozilla.Firefox", Some("2.0"))],
+            ..Desired::default()
+        };
+        let winget = winget(&runner, temp.path());
+        let plan = compare(&desired, &winget.read(&desired).unwrap()).unwrap();
+        let done = winget.apply(&plan, &|_| {}).apps;
+        for (record, line) in [
+            (done, "winget: uninstall Mozilla.Firefox"),
+            (plan.expected(), "winget: leave Mozilla.Firefox: "),
+        ] {
+            let since = AppRecord::since(&[record], WINGET);
+            let older = Desired {
+                absent: since.ours,
+                left: since.left,
+                ..Desired::default()
+            };
+            let lines = lines(&older, &winget.read(&older).unwrap().packages);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with(line), "{lines:?}");
         }
     }
 
@@ -1403,8 +1451,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&report.apps).unwrap(),
             serde_json::json!({ "winget": {
-                "a.broken": "added", "a.came": "added", "a.restart": "added",
-                "a.bad": "removed", "a.lost": "removed",
+                "A.Broken": "added", "A.Came": "added", "A.Restart": "added",
+                "A.Bad": "removed", "A.Lost": "removed",
             } })
         );
     }

@@ -233,6 +233,14 @@ enum Fate {
 #[serde(transparent)]
 pub struct AppRecord(BTreeMap<Manager, BTreeMap<String, Fate>>);
 
+/// The same for every way to write one app.
+fn key(manager: Manager, name: &str) -> String {
+    match manager {
+        Manager::Npm => name.into(),
+        Manager::Scoop | Manager::Winget => name.to_lowercase(),
+    }
+}
+
 /// What a list of records says about the undeclared apps of one manager.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Since {
@@ -243,12 +251,11 @@ pub struct Since {
 }
 
 impl AppRecord {
+    /// Keeps the name as it is written here, because winget only finds an id in its own case.
     fn set(&mut self, manager: Manager, name: &str, fate: Fate) {
-        let name = match manager {
-            Manager::Npm => name.to_string(),
-            Manager::Scoop | Manager::Winget => name.to_lowercase(),
-        };
-        self.0.entry(manager).or_default().insert(name, fate);
+        let apps = self.0.entry(manager).or_default();
+        apps.retain(|other, _| key(manager, other) != key(manager, name));
+        apps.insert(name.into(), fate);
     }
 
     /// What is declared of a manager that can only be read during `apply`.
@@ -295,7 +302,9 @@ impl AppRecord {
 
     pub fn merge(&mut self, other: Self) {
         for (manager, apps) in other.0 {
-            self.0.entry(manager).or_default().extend(apps);
+            for (name, fate) in apps {
+                self.set(manager, &name, fate);
+            }
         }
     }
 
@@ -307,14 +316,15 @@ impl AppRecord {
         const UNSURE: &str = "a run that was to change it was stopped or couldn't read the outcome, so \
                               it is unknown if nix-win installed it";
         const BESIDE: &str = "it was installed beside another app, and others may need it by now";
-        let mut first_and_last: BTreeMap<_, (Fate, Fate)> = BTreeMap::new();
+        let mut first_and_last: BTreeMap<String, (&String, Fate, Fate)> = BTreeMap::new();
         for (name, fate) in records.iter().filter_map(|r| r.0.get(&manager)).flatten() {
-            let seen = first_and_last.entry(name).or_insert((*fate, *fate));
-            seen.1 = *fate;
+            let seen = first_and_last.entry(key(manager, name));
+            let seen = seen.or_insert((name, *fate, *fate));
+            (seen.0, seen.2) = (name, *fate);
         }
         let mut since = Since::default();
-        for (name, fates) in first_and_last {
-            match fates {
+        for (name, first, last) in first_and_last.into_values() {
+            match (first, last) {
                 (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed) => {}
                 (Fate::Unread, _) | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread) => {
                     since.left.insert(name.clone(), UNSURE.into());
