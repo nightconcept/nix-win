@@ -25,7 +25,6 @@ pub trait Files: Send + Sync {
     fn write_link(&self, path: &Path, link: &Link) -> Result<()>;
 }
 
-/// The folders above `path` that aren't there, the topmost first.
 pub(crate) fn missing_folders(files: &dyn Files, path: &Path) -> Result<Vec<PathBuf>> {
     let mut missing = Vec::new();
     for folder in path.ancestors().skip(1) {
@@ -37,7 +36,6 @@ pub(crate) fn missing_folders(files: &dyn Files, path: &Path) -> Result<Vec<Path
     Ok(missing)
 }
 
-/// The folders to delete again can only be those above the file.
 pub(crate) fn check_missing_folders(missing: &[PathBuf], file: &Path) -> Result<()> {
     let id = |path: &Path| path.display().to_string().to_lowercase();
     let above: Vec<String> = file.ancestors().skip(1).map(id).collect();

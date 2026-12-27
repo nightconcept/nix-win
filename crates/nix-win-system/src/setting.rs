@@ -44,7 +44,6 @@ pub enum Undo {
 }
 
 impl Undo {
-    /// For a state that is one whole.
     pub(crate) fn of<T: PartialEq>(live: &T, original: &T, applied: &T) -> Self {
         if live == original {
             Self::Nothing
@@ -55,7 +54,7 @@ impl Undo {
         }
     }
 
-    /// For a setting of several parts, which stays whole when one of them was changed by hand.
+    // A setting stays whole when one of its parts was changed by hand.
     pub(crate) fn of_parts(parts: impl IntoIterator<Item = Undo>) -> Self {
         parts
             .into_iter()
@@ -173,7 +172,6 @@ pub trait Kind: Serialize + DeserializeOwned {
         Ok(outcome)
     }
 
-    /// The outcome of an apply that changes nothing.
     fn nothing_to_apply(&self, live: &Self::State) -> Option<Outcome> {
         let mut outcome = match self.compare(live) {
             Comparison::Same => Outcome::default(),
@@ -195,7 +193,6 @@ pub trait Kind: Serialize + DeserializeOwned {
         }
     }
 
-    /// The outcome of an undo that changes nothing.
     fn nothing_to_undo(&self, undo: &Undo) -> Option<Outcome> {
         match undo {
             Undo::PutBack => None,

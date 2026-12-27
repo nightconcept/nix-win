@@ -8,8 +8,8 @@ use crate::feature::on_off;
 use crate::registry::{Data, Key, RawValue, RegistryValue, ValueState, shown};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
-/// What Task Manager writes for an entry that is turned off: an odd first byte, then the time,
-/// which is left at zero so that the value is the same each time. An even first byte is on.
+// What Task Manager writes for an entry that is turned off: an odd first byte, then the time,
+// which is left at zero so that the value is the same each time. An even first byte is on.
 const TURNED_OFF: [u8; 12] = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const TURNED_ON: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -293,8 +293,8 @@ fn plan_entry(live: &StartupState, original: &StartupState, applied: &StartupSta
     }
 }
 
-/// Windows writes a time into its value and makes one for a new entry, so what counts as a hand
-/// edit is that the entry was turned on or off.
+// Windows writes a time into its value and makes one for a new entry, so what counts as a hand
+// edit is that the entry was turned on or off.
 fn plan_approved(live: &StartupState, original: &StartupState, applied: &StartupState) -> Undo {
     match live
         .approved

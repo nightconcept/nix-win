@@ -158,7 +158,6 @@ mod tests {
         assert_eq!(TaskDefinition::from_xml(&xml), Some(task));
     }
 
-    /// What the Task Scheduler makes of our XML, without registering anything.
     fn through_windows(xml: &str) -> String {
         let _com = Com::start().unwrap();
         let mut text = BSTR::new();

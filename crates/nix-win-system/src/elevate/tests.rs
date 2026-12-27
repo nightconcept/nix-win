@@ -11,13 +11,12 @@ use crate::testing::{FakePc, FakeService, Random};
 
 type Between = Box<dyn Fn(&Path, &Store)>;
 
-/// The administrator process as a call in this one, with a fake PC, and with the real folder checks
-/// for the user of the test instead of for administrators.
+// The administrator process as a call in this one, with a fake PC, and with the real folder checks
+// for the user of the test instead of for administrators.
 struct InProcess {
     fake: FakePc,
     root: PathBuf,
     me: String,
-    /// What another process does between the two halves: it gets the path of the plan.
     between: Option<Between>,
     launches: RefCell<Vec<Vec<String>>>,
     declines: bool,
@@ -225,14 +224,13 @@ fn nothing_to_do_starts_nothing() {
     assert!(bench.process.launches.borrow().is_empty());
 }
 
-/// Hibernation that another program turns off right after the first look at it.
 #[derive(Default)]
-struct TurnedOff {
+struct TurnedOffAfterOneRead {
     reads: AtomicUsize,
     writes: Arc<AtomicUsize>,
 }
 
-impl Power for TurnedOff {
+impl Power for TurnedOffAfterOneRead {
     fn can_hibernate(&self) -> Result<bool> {
         Ok(self.reads.fetch_add(1, Ordering::Relaxed) == 0)
     }
@@ -253,7 +251,7 @@ fn the_normal_process_never_writes_what_needs_an_administrator() {
         applied: json!(false),
     };
     for operation in [on(), undo] {
-        let power = TurnedOff::default();
+        let power = TurnedOffAfterOneRead::default();
         let writes = power.writes.clone();
         let pc = Pc {
             user_sid: own_sid().unwrap(),
@@ -316,13 +314,12 @@ fn one_failure_does_not_stop_or_hide_the_others() {
     assert_eq!(world.services["b"].startup_type, StartType::Disabled);
 }
 
-/// Hibernation that changes and then reports an error.
-struct Halfway {
+struct FailsAfterItsWrite {
     on: AtomicBool,
     readable: bool,
 }
 
-impl Power for Halfway {
+impl Power for FailsAfterItsWrite {
     fn can_hibernate(&self) -> Result<bool> {
         let on = self.on.load(Ordering::Relaxed);
         if on && !self.readable {
@@ -346,7 +343,7 @@ fn a_failure_tells_what_is_there_afterwards() {
             operations: vec![apply("hibernate", json!({ "enable": true }))],
         };
         let pc = Pc {
-            power: Box::new(Halfway {
+            power: Box::new(FailsAfterItsWrite {
                 on: AtomicBool::new(false),
                 readable,
             }),
@@ -445,7 +442,6 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
     assert!(serve_raw(&bench, &json!({ "version": 1, "operations": [good] })).is_ok());
 }
 
-/// Every way to leave out or blank one part of a record.
 fn damaged(record: &Value) -> Vec<Value> {
     let mut all = vec![json!({}), json!(7), json!("lost")];
     if !record.is_null() {

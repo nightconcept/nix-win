@@ -182,7 +182,7 @@ fn create(parent: HKEY, name: &str, access: REG_SAM_FLAGS) -> Result<Open> {
     Ok(Open(made))
 }
 
-/// Windows links `CurrentControlSet` to a numbered set, and shares some keys between the views.
+// Windows links `CurrentControlSet` to a numbered set, and shares some keys between the views.
 fn fold(name: &str) -> String {
     name.to_lowercase()
         .split('\\')
@@ -197,7 +197,7 @@ fn fold(name: &str) -> String {
         .join("\\")
 }
 
-/// A string for the kernel, which points into `text`.
+// The result points into `text`, which has to outlive it.
 fn unicode(text: &mut [u16]) -> Result<UNICODE_STRING> {
     let length = u16::try_from(text.len() * 2).context("the name of a value is too long")?;
     Ok(UNICODE_STRING {
@@ -208,10 +208,10 @@ fn unicode(text: &mut [u16]) -> Result<UNICODE_STRING> {
 }
 
 fn full_name(opened: &Open) -> Result<String> {
-    // KEY_NAME_INFORMATION: the length in bytes, then the name.
     let mut buffer = vec![0u32; 1 + 32 * 1024 / 2];
     let mut size = 0;
-    // SAFETY: the length given is that of `buffer`, which is aligned for the leading u32.
+    // SAFETY: the length given is that of `buffer`, which is aligned for a KEY_NAME_INFORMATION: a
+    // u32 with the length of the name in bytes, then the name.
     let status = unsafe {
         NtQueryKey(
             HANDLE(opened.0.0),
@@ -236,11 +236,12 @@ impl Registry for LiveRegistry {
             return Ok(None);
         };
         let mut wide: Vec<u16> = name.encode_utf16().collect();
-        // KEY_VALUE_PARTIAL_INFORMATION: an index, the type, the length, then the data.
         let mut buffer = vec![0u32; 64];
         loop {
             let mut needed = 0;
-            // SAFETY: the length given is that of `buffer`, which is aligned for the three u32.
+            // SAFETY: the length given is that of `buffer`, which is aligned for a
+            // KEY_VALUE_PARTIAL_INFORMATION: an index, the type and the length as u32, then the
+            // data.
             let status = unsafe {
                 NtQueryValueKey(
                     HANDLE(opened.0.0),

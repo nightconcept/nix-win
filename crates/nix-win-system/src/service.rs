@@ -115,7 +115,6 @@ fn describe(startup_type: StartType, running: Running) -> String {
 }
 
 impl Service {
-    /// The state to have, with the running state as it is when the setting doesn't name one.
     fn wanted(&self, live: &ServiceState) -> ServiceState {
         ServiceState {
             startup_type: self.startup_type,
@@ -240,7 +239,7 @@ impl Kind for Service {
     }
 }
 
-/// Services start and stop by themselves, so one that did since is no hand edit and stays as it is.
+// Services start and stop by themselves, so one that did since is no hand edit and stays as it is.
 fn running_after_undo(
     live: &ServiceState,
     original: &ServiceState,

@@ -102,10 +102,8 @@ impl Pc {
 }
 
 impl Pc {
-    /// This PC, for the administrator process. It starts programs by their full path with an
-    /// environment of its own, keeps its files in `folder`, which only administrators can write,
-    /// and follows no registry links. Settings are for the user with the SID `user`, who may be
-    /// another than the administrator.
+    // The user can change this process's environment, the temporary folder and links below HKCU, so
+    // nothing here relies on them. `user` may be another than the administrator who agreed.
     pub(crate) fn administrator(user: &str, folder: &Path) -> Result<Self> {
         let environment = administrator_environment(folder)?;
         let tools = || Tools {

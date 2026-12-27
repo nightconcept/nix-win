@@ -52,7 +52,6 @@ pub fn restart_explorer(pc: &Pc) -> Result<Restart> {
     restart_around(pc, || Ok(()))
 }
 
-/// Restart Explorer with `work` done while it is down. It is started again when `work` fails too.
 pub(crate) fn restart_around(pc: &Pc, work: impl FnOnce() -> Result<()>) -> Result<Restart> {
     let explorer = &*pc.explorer;
     let shell = explorer.shell()?;
@@ -100,10 +99,10 @@ impl Explorer for LiveExplorer {
     }
 }
 
-/// `Exit-Shell` posts the message of the taskbar's "Exit Explorer", so Explorer saves its state.
-/// `Start-Shell` gives Windows the time to bring a taskbar back by itself, so that there are never
-/// two. `Start-Process` hands the new Explorer none of our handles: one that kept our output open
-/// would keep a pipe such as `win-rebuild switch | ...` from ending.
+// `Exit-Shell` posts the message of the taskbar's "Exit Explorer", so Explorer saves its state.
+// `Start-Shell` gives Windows the time to bring a taskbar back by itself, so that there are never
+// two. `Start-Process` hands the new Explorer none of our handles: one that kept our output open
+// would keep a pipe such as `win-rebuild switch | ...` from ending.
 const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'

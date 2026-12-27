@@ -21,7 +21,7 @@ fn directory(ask: unsafe fn(Option<&mut [u16]>) -> u32) -> Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf16(&buffer[..length])?))
 }
 
-/// `C:\Windows\System32`, from Windows itself: the user can change environment variables.
+// From Windows itself: the user can change environment variables.
 pub fn system32() -> Result<PathBuf> {
     directory(GetSystemDirectoryW)
 }
@@ -30,10 +30,8 @@ fn windows_dir() -> Result<PathBuf> {
     directory(GetSystemWindowsDirectoryW)
 }
 
-/// Starts Windows' own programs by their full path.
 #[derive(Debug, Clone, Default)]
 pub struct Tools {
-    /// The whole environment of what is started. `None` passes on this program's own.
     pub environment: Option<Vec<(String, String)>>,
 }
 
@@ -55,7 +53,6 @@ impl Tools {
         command
     }
 
-    /// Run a program of `System32` and give what it printed, whatever its exit code.
     pub fn run(&self, program: &str, args: &[&str]) -> Result<Output> {
         self.command(system32()?.join(program))
             .args(args)
@@ -83,8 +80,8 @@ pub fn succeeded(output: &Output, what: &str) -> Result<()> {
     )
 }
 
-/// The environment for what the administrator process starts, made without this process's own: the
-/// user can set variables that load code into a program, such as `COR_PROFILER`.
+// Made without this process's own: the user can set variables that load code into a program, such
+// as `COR_PROFILER`.
 pub fn administrator_environment(folder: &Path) -> Result<Vec<(String, String)>> {
     let registry = LiveRegistry::new();
     let windows = windows_dir()?.display().to_string();

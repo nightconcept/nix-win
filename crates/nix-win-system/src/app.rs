@@ -177,7 +177,7 @@ impl LiveApps {
     }
 }
 
-/// `Microsoft.Copilot_1.2.3.0_x64__8wekyb3d8bbwe` is a package of `Microsoft.Copilot`.
+// `Microsoft.Copilot_1.2.3.0_x64__8wekyb3d8bbwe` is a package of `Microsoft.Copilot`.
 fn app_name(full_name: &str) -> &str {
     full_name.split('_').next().unwrap_or(full_name)
 }

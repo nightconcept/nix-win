@@ -15,7 +15,6 @@ const POLICY: &str = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer";
 const TASKBAND: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
 const LAYOUT: &str = "LayoutModification.xml";
 const LINKS: &str = "links";
-/// The folders below `User Pinned` with the shortcuts of the taskbar's pins.
 const PINNED: [&str; 2] = ["TaskBar", "ImplicitAppShortcuts"];
 
 /// Something pinned to the taskbar: a full path to an `.exe` or a `.lnk`, a Store app such as
@@ -102,7 +101,6 @@ fn is_path(target: &str, extension: &str) -> bool {
     target.to_lowercase().ends_with(extension)
 }
 
-/// The shortcut made for a pinned program, below the taskbar's folder.
 fn link_for(target: &str) -> Option<PathBuf> {
     let name = Path::new(target).file_stem()?.to_str()?;
     is_path(target, ".exe").then(|| Path::new(LINKS).join(format!("{name}.lnk")))
@@ -116,7 +114,6 @@ fn escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Fill in `%NAME%` from the environment.
 fn expand(text: &str) -> Result<String> {
     let mut out = String::new();
     for (index, part) in text.split('%').enumerate() {
@@ -129,7 +126,6 @@ fn expand(text: &str) -> Result<String> {
     Ok(out)
 }
 
-/// The files in some folders below `root`, by their path below it.
 fn files_in(
     files: &dyn Files,
     root: &Path,
@@ -144,8 +140,7 @@ fn files_in(
     Ok(found)
 }
 
-/// Make the files below `root` those of `wanted` where `live` still has those of `applied`. A
-/// program may have made its shortcut anew since.
+// A program may have made its shortcut anew since, which then stays.
 fn put_files(
     files: &dyn Files,
     root: &Path,
@@ -212,8 +207,8 @@ fn put_taskband(pc: &Pc, live: &[BandValue], wanted: &[BandValue]) -> Result<()>
     Ok(())
 }
 
-/// Explorer pins what the layout names some time after it starts. An applied state read before
-/// that would make the new pins look like a hand edit.
+// Explorer pins what the layout names some time after it starts. An applied state read before
+// that would make the new pins look like a hand edit.
 fn wait_for_pins(pc: &Pc) -> Result<()> {
     const QUIET: usize = 3;
     const LONGEST: usize = 20;
@@ -231,8 +226,8 @@ fn wait_for_pins(pc: &Pc) -> Result<()> {
 }
 
 impl TaskbarState {
-    /// What says which pins there are. Explorer also keeps counters and caches in its key, and
-    /// makes shortcuts of its own beside those of the pins.
+    // What says which pins there are. Explorer also keeps counters and caches in its key, and
+    // makes shortcuts of its own beside those of the pins.
     fn pins(&self) -> (Option<&RawValue>, Vec<&PathBuf>) {
         let list = |value: &&BandValue| value.key.is_empty() && value.name == "Favorites";
         let pinned = self
@@ -662,7 +657,6 @@ mod tests {
         assert_eq!(Taskbar::restart(&pc).unwrap(), None);
         assert_eq!(fake.calls(), ["exit", "start"]);
 
-        // What Explorer does with the layout.
         band(&pc, "", "Favorites", &[3, 4]);
         band(&pc, "", "EnterprisePinData", &[5]);
         write(&pinned.join("TaskBar\\new\\tool.lnk"), b"t");
@@ -687,7 +681,7 @@ mod tests {
         assert!(pc.files.is_file(&folder.join(LAYOUT)).unwrap());
 
         fake.world().shell.folder_windows = 0;
-        // The counters of Explorer go on, and one program renews its shortcut.
+        // Explorer counts on without a change of the pins.
         band(&pc, "", "FavoritesChanges", &[9]);
         let done = fewer.undo(&pc, &original, &applied).unwrap();
         assert!(done.changed && done.pending.is_none());
@@ -722,6 +716,25 @@ mod tests {
             assert_eq!(*fake.world(), before);
             assert!(fake.calls().is_empty());
         }
+    }
+
+    #[test]
+    fn a_shortcut_that_its_program_made_anew_stays_that_way() {
+        let fake = FakePc::default();
+        let pc = fake.pc();
+        fake.world().shell.taskbar_process = 42;
+        let link = pc.folders.pinned.join("TaskBar\\Firefox.lnk");
+        pc.files.write(&link, b"version 1").unwrap();
+        band(&pc, "", "Favorites", &[1]);
+        let wanted = taskbar(&["MSEdge"]);
+        let original = wanted.read(&pc).unwrap();
+        wanted.apply(&pc).unwrap();
+        band(&pc, "", "Favorites", &[2]);
+        let applied = wanted.read(&pc).unwrap();
+        pc.files.write(&link, b"version 2").unwrap();
+        assert!(wanted.undo(&pc, &original, &applied).unwrap().changed);
+        assert_eq!(pc.files.read(&link).unwrap().unwrap(), b"version 2");
+        assert_eq!(wanted.read(&pc).unwrap().taskband, original.taskband);
     }
 
     struct PinsOnExit(FakePc);

@@ -8,7 +8,7 @@ fn setting(kind: &str, value: Value) -> Setting {
     serde_json::from_value(json!({ "kind": kind, "value": value })).unwrap()
 }
 
-/// A setting of any kind that can be undone, but for the taskbar, which also needs Explorer.
+// The taskbar also needs Explorer, so it has its own tests.
 fn random_setting(random: &mut Random) -> Setting {
     let on = random.chance();
     let one_of = |random: &mut Random, items: &[&str]| random.pick(items).to_string();
@@ -135,7 +135,6 @@ fn random_pc(random: &mut Random) -> FakePc {
     fake
 }
 
-/// Another setting for the same target, or the same one.
 fn another_form(random: &mut Random, of: &Setting) -> Setting {
     let mut tries = (0..20).map(|_| random_setting(random));
     let found = tries.find(|other| other.target() == of.target());

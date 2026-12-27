@@ -31,15 +31,11 @@ const PLAN: &str = "plan.json";
 const RESULTS: &str = "results.jsonl";
 const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The folder where the administrator process keeps its copy of a plan and its results, one folder
-/// for each run.
 pub struct Store {
     root: PathBuf,
-    /// The account that owns everything in it, as SDDL writes it.
     owner: String,
 }
 
-/// The folder of one run.
 pub struct Run {
     folder: PathBuf,
     security: String,
@@ -93,7 +89,6 @@ impl Security {
         Ok(Self(found))
     }
 
-    /// Two that mean the same give the same text.
     fn text(&self) -> Result<String> {
         let mut text = PWSTR::null();
         // SAFETY: the descriptor is valid while `self` lives, and `text` outlives the call.
@@ -119,7 +114,6 @@ impl Security {
     }
 }
 
-/// Open something that is there, or with `security` make a new file. A link isn't followed.
 fn open(path: &Path, access: u32, security: Option<&str>) -> Result<File> {
     let security = security.map(Security::parse).transpose()?;
     let attributes = security.as_ref().map(Security::attributes);
@@ -143,8 +137,7 @@ fn open(path: &Path, access: u32, security: Option<&str>) -> Result<File> {
     }
 }
 
-/// Check that an open file or folder is no link and has exactly these owner and rights. A normal
-/// process can't give anything an administrator as its owner.
+// A normal process can't give anything an administrator as its owner.
 fn check(file: &File, path: &Path, folder: bool, security: &str) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     let handle = HANDLE(file.as_raw_handle());
@@ -172,7 +165,6 @@ fn create_folder(path: &Path, security: &str) -> windows::core::Result<()> {
     unsafe { CreateDirectoryW(&HSTRING::from(path), Some(&raw const attributes)) }
 }
 
-/// A name that no other process can guess.
 pub fn new_run_name() -> Result<String> {
     let id = windows::core::GUID::new().context("make a name for this run")?;
     Ok(format!("{:032x}", id.to_u128()))
@@ -214,7 +206,7 @@ impl Store {
         check(&root, &self.root, true, &security)?;
         self.remove_old_runs()?;
         let folder = self.root.join(name);
-        // Fails when it is there already.
+
         create_folder(&folder, &security).with_context(|| format!("make {}", folder.display()))?;
         Ok(Run {
             folder,
@@ -222,7 +214,7 @@ impl Store {
         })
     }
 
-    /// The user who started a run can't delete its folder, so a later one does.
+    // The user who started a run can't delete its folder, so a later one does.
     fn remove_old_runs(&self) -> Result<()> {
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -235,7 +227,6 @@ impl Store {
         Ok(())
     }
 
-    /// The results of a run, from a file that its administrator process made for `reader`.
     pub fn read_results(&self, name: &str, reader: &str) -> Result<String> {
         let path = self.root.join(name).join(RESULTS);
         let mut file = open(&path, FILE_GENERIC_READ.0, None)?;
@@ -251,7 +242,6 @@ impl Run {
         &self.folder
     }
 
-    /// Copy the plan in and give the bytes of the copy.
     pub fn keep_plan(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let path = self.folder.join(PLAN);
         let mut copy = File::create_new(&path).context("copy the plan")?;

@@ -17,7 +17,6 @@ impl Drop for Handle {
     }
 }
 
-/// Copies a string that Windows allocated with `LocalAlloc`, and frees it.
 pub fn take_local(text: PWSTR) -> Result<String> {
     // SAFETY: the caller got `text` from a call that ends it with a NUL and gives it away.
     unsafe {
@@ -35,7 +34,6 @@ pub fn own_token() -> Result<Handle> {
     Ok(Handle(token))
 }
 
-/// The SID of the account this process runs as, `S-1-5-21-...`.
 pub fn own_sid() -> Result<String> {
     let token = own_token()?;
     let mut size = 0;
@@ -60,7 +58,6 @@ pub fn own_sid() -> Result<String> {
     take_local(text)
 }
 
-/// COM on this thread, for as long as the value lives.
 pub struct Com(bool);
 
 impl Com {

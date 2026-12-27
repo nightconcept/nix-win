@@ -158,7 +158,7 @@ pub struct PathState {
     pub ends_open: bool,
 }
 
-/// How Windows sees an entry: case, the kind of slash and one at the end don't matter.
+// How Windows sees an entry: case, the kind of slash and one at the end don't matter.
 fn folded(entry: &str) -> String {
     entry
         .trim()
@@ -167,7 +167,7 @@ fn folded(entry: &str) -> String {
         .to_lowercase()
 }
 
-/// Entries are UTF-16 as found, so that text which isn't valid Unicode survives.
+// Entries are UTF-16 as found, so that text which isn't valid Unicode survives.
 fn split(path: &[u16]) -> Vec<Vec<u16>> {
     path.split(|unit| *unit == SEPARATOR)
         .map(<[u16]>::to_vec)
@@ -359,8 +359,6 @@ mod tests {
         some.join(";")
     }
 
-    /// Property (c): what was on the Path is still there, in its order and to the letter, while
-    /// entries are added and after they are taken off in any order.
     #[test]
     fn entries_that_were_there_are_never_lost_or_moved() {
         for seed in 0..3000 {

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 const SOURCE: &str = "nix-win";
 
-/// The day every schedule counts from. Any past day does; a fixed one keeps the task the same.
+// The day every schedule counts from. Any past day does; a fixed one keeps the task the same.
 const FIRST_DAY: &str = "2026-01-01";
 
 /// A program that Windows starts for the user who runs nix-win.
@@ -162,7 +162,7 @@ impl Trigger {
     }
 }
 
-/// The minutes of an XML duration such as `P1DT2H30M`. Windows writes `PT90M` as `PT1H30M`.
+// Windows writes the `PT90M` of a task back as `PT1H30M`.
 fn minutes(duration: &str) -> Option<u32> {
     let (mut total, mut number) = (0, 0);
     for c in duration.strip_prefix('P')?.chars() {
@@ -178,7 +178,7 @@ fn minutes(duration: &str) -> Option<u32> {
     Some(total)
 }
 
-/// The inside of the first element of a name, for the tasks that [`TaskDefinition::to_xml`] wrote.
+// No XML parser: it reads only the tasks that `TaskDefinition::to_xml` wrote.
 fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let start = xml.find(&format!("<{name}>"))? + name.len() + 2;
     let length = xml[start..].find(&format!("</{name}>"))?;

@@ -97,13 +97,11 @@ impl Kind for ActivationScript {
 /// Runs scripts with PowerShell 7, or with Windows PowerShell where it isn't installed.
 pub struct LiveScripts {
     tools: Tools,
-    /// Where the script files go while they run.
     folder: PathBuf,
-    /// Take programs and modules only from folders that belong to administrators.
     admin: bool,
 }
 
-/// `C:\Program Files`, as Windows recorded it and not as a variable names it.
+// The user can change the variable that names this folder, so the registry has to.
 pub(crate) fn program_files(registry: &dyn Registry) -> Result<PathBuf> {
     let key = Key::parse("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion")?;
     let found = registry.get(&key, "ProgramFilesDir")?;
@@ -171,8 +169,8 @@ impl LiveScripts {
         })
     }
 
-    /// PowerShell also loads modules from the user's Documents, where any program can put one that
-    /// takes the name of a cmdlet. An administrator's script doesn't look there.
+    // PowerShell also loads modules from the user's Documents, where any program can put one that
+    // takes the name of a cmdlet. An administrator's script doesn't look there.
     fn starter(&self, script: &Path) -> Result<String> {
         let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
         let modules = if self.admin {

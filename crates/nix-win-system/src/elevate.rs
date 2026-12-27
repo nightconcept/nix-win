@@ -121,23 +121,22 @@ pub enum Elevated {
     Declined,
 }
 
-/// A line of the result file.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "line", rename_all = "camelCase", deny_unknown_fields)]
 enum Line {
-    /// The plan was refused, and nothing changed.
-    Refused { reason: String },
-    /// The plan with this SHA-256 was accepted.
-    Accepted { sha256: String },
+    Refused {
+        reason: String,
+    },
+    Accepted {
+        sha256: String,
+    },
     Operation {
         index: usize,
         result: OperationResult,
     },
 }
 
-/// Starts the administrator process and waits for it.
 trait Launcher {
-    /// The exit code, or `None` when the user declined.
     fn launch(&self, args: &[String]) -> Result<Option<u32>>;
 }
 
@@ -154,8 +153,8 @@ pub fn run(pc: &Pc, operations: Vec<Operation>, arguments: &[&str]) -> Result<El
     run_with(pc, operations, &launcher, &Store::of_administrators()?)
 }
 
-/// The result of an operation for which nothing has to change. It is worked out from one read:
-/// applying or undoing here would write without administrator rights if the PC changed since.
+// This works from one read. Applying or undoing here would read again, and would write without
+// administrator rights if the PC changed in between.
 fn settled(pc: &Pc, operation: &Operation) -> Option<OperationResult> {
     let live = operation.setting().read(pc).ok()?;
     let outcome = match operation {
@@ -250,14 +249,11 @@ fn sha256(bytes: &[u8]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// What the administrator process is told on its command line.
 #[derive(Debug, Clone, PartialEq)]
 struct Job {
     plan: PathBuf,
     sha256: String,
-    /// The name of the folder for this run.
     run: String,
-    /// The SID of the user who started it.
     user: String,
 }
 
@@ -301,7 +297,8 @@ impl Job {
 
 /// The administrator process: carries out the plan its arguments name and gives its exit code.
 pub fn serve(args: &[String]) -> i32 {
-    // SAFETY: it only makes later loads look in System32 and not beside this program.
+    // SAFETY: the call takes no pointer. It changes where this process looks for the DLLs it loads
+    // from now on, and all of those are Windows' own. What loaded before isn't covered.
     let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
     let served = (|| {
         let job = Job::parse(args)?;
@@ -323,7 +320,6 @@ pub fn serve(args: &[String]) -> i32 {
     }
 }
 
-/// Gives whether every operation worked.
 fn serve_with(
     job: &Job,
     store: &Store,
@@ -385,7 +381,7 @@ fn serve_with(
     Ok(all_worked)
 }
 
-/// Whether an operation writes the registry of the user the process runs as. A script may.
+// A script can write anything, so it counts as well.
 fn writes_own_user(operation: &Operation) -> bool {
     match operation.setting() {
         Setting::Registry(value) => value.key.hive == Hive::CurrentUser,

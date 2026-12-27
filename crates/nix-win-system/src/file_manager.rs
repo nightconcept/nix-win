@@ -7,10 +7,8 @@ use crate::Pc;
 use crate::registry::{Data, RegistryValue, ValueState};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
-/// The class of Windows' own handler for Win+E.
 const WIN_E_CLASS: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 
-/// The class through which Arke opens folders.
 const ARKE_CLASS: &str = "{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}";
 
 /// The program that opens folders, in place of File Explorer.
@@ -58,7 +56,7 @@ impl FileManager {
         Ok(values)
     }
 
-    /// Every value that some file manager sets. Those for Arke include those for any other.
+    // The values for Arke include those for any other program.
     fn places() -> Result<Vec<RegistryValue>> {
         let arke = Self {
             program: "C:\\arke.exe".into(),

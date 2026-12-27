@@ -186,7 +186,6 @@ impl ValueState {
         }
     }
 
-    /// The keys to delete again can only be those of the value itself.
     pub(crate) fn check(&self, key: &Key) -> Result<()> {
         let chain = key.chain();
         match self.missing_keys.iter().find(|key| !chain.contains(key)) {

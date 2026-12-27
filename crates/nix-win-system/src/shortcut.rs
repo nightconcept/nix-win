@@ -90,7 +90,6 @@ pub struct ShortcutState {
     pub missing_folders: Vec<PathBuf>,
 }
 
-/// Call a getter that fills a buffer with text.
 fn text(get: impl FnOnce(&mut [u16]) -> windows::core::Result<()>) -> Result<String> {
     let mut buffer = vec![0u16; 32 * 1024];
     get(&mut buffer)?;
@@ -165,8 +164,8 @@ impl Shortcut {
     }
 }
 
-/// The form in which Windows saves the target of a shortcut: with `\`, without `.` and `..`, and
-/// without a `\` at the end. A text that is no full path stays as it is.
+// The form in which Windows saves the target of a shortcut: with `\`, without `.` and `..`, and
+// without a `\` at the end. A text that is no full path stays as it is.
 pub(crate) fn saved_form(path: &str) -> String {
     let given = Path::new(path);
     if !given.is_absolute() {

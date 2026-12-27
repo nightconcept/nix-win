@@ -119,7 +119,6 @@ impl RawValue {
         matches!(self.kind, REG_SZ | REG_EXPAND_SZ)
     }
 
-    /// The UTF-16 units, without the NULs at the end.
     pub(crate) fn units(&self) -> Vec<u16> {
         let mut units: Vec<u16> = self
             .bytes
@@ -146,8 +145,7 @@ impl RawValue {
         (self.kind == REG_DWORD).then(|| u32::from_le_bytes(bytes))
     }
 
-    /// Whether a program reads the same from both. Some programs leave out the NUL at the end of a
-    /// string.
+    // Some programs leave out the NUL at the end of a string.
     pub(crate) fn reads_as(&self, other: &RawValue) -> bool {
         self.kind == other.kind
             && (self.bytes == other.bytes || (self.is_text() && self.units() == other.units()))
@@ -191,7 +189,7 @@ pub enum Data {
 }
 
 impl Data {
-    /// Text that Windows fills the variables into when it names any, like `%SystemRoot%\\x`.
+    // Windows fills in variables like `%SystemRoot%` only in an `expandString`.
     pub(crate) fn text(text: &str) -> Self {
         if text.matches('%').count() > 1 {
             Data::ExpandString(text.to_string())

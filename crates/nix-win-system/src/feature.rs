@@ -28,7 +28,6 @@ pub(crate) fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// A name that goes on a command line or in a script.
 pub(crate) fn check_plain_name(name: &str, what: &str) -> Result<()> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._-+~".contains(c);
     if name.is_empty() || name.len() > 256 || name.starts_with('-') || !name.chars().all(plain) {
@@ -128,8 +127,8 @@ impl LiveFeatures {
     }
 }
 
-/// Lines of an `InstallState`, 1 for on and 2 for off, and a name. Any other state is a feature
-/// that isn't on this PC.
+// Lines of an `InstallState`, 1 for on and 2 for off, and a name. Any other state is a feature
+// that isn't on this PC.
 fn parse_features(lines: &str) -> BTreeMap<String, bool> {
     lines
         .lines()

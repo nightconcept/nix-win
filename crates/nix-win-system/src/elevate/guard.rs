@@ -4,9 +4,9 @@ use super::Operation;
 use crate::registry::{Hive, Key, RegistryValue, is_policy};
 use crate::setting::Setting;
 
-/// The known keys that start code, often in an administrator's or a system process, or that decide
-/// what runs at boot and sign-in. They and the keys below them are never touched. A key is compared
-/// in lower case, without `WOW6432Node`, and with `ControlSet001` as `CurrentControlSet`.
+// The known keys that start code, often in an administrator's or a system process, or that decide
+// what runs at boot and sign-in. They and the keys below them are never touched. A key is compared
+// in lower case, without `WOW6432Node`, and with `ControlSet001` as `CurrentControlSet`.
 const PROTECTED_KEYS: &[&str] = &[
     "software\\classes",
     "software\\microsoft\\active setup\\installed components",
@@ -58,7 +58,6 @@ const PROTECTED_KEYS: &[&str] = &[
     "system\\setup",
 ];
 
-/// Single values of the same kind.
 const PROTECTED_VALUES: &[(&str, &[&str])] = &[
     ("software\\microsoft\\command processor", &["autorun"]),
     (

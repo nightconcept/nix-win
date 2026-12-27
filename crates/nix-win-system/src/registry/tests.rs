@@ -3,8 +3,6 @@ use serde_json::{Value, json};
 use super::*;
 use crate::testing::{FakePc, Random};
 
-/// A registry below `HKCU\Software\nix-win-test\<random>`, deleted at the end of the test, also of
-/// one that fails.
 struct TestKey(String);
 
 impl TestKey {
@@ -124,7 +122,6 @@ fn random_wanted(random: &mut Random) -> RegistryValue {
     value(key, name, data)
 }
 
-/// Property (a) and (b): on random values that were there, or keys that weren't.
 fn apply_and_undo(pc: &Pc, seed: u64) {
     let random = &mut Random::new(seed);
     let wanted = random_wanted(random);
