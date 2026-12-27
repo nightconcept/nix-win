@@ -203,7 +203,7 @@ fn what_windows_cannot_have_stops_the_build() {
           programs.powershell = {
             enable = true;
             functions = { g = "1"; G = "2"; "" = "3"; };
-            shellAliases."" = "git";
+            shellAliases = { "" = "git"; e = "$EDITOR"; none = ""; ls = "ls -a --color"; };
           };
           home.file.".mine" = lib.mkIf true { text = "x"; onChange = lib.mkForce "echo x"; };
           xdg.configFile."mine" = { text = "x"; onChange = "echo x"; };
@@ -236,6 +236,9 @@ fn what_windows_cannot_have_stops_the_build() {
         "programs.powershell.functions has G and g, which are one name",
         "programs.powershell.functions has an empty name",
         "programs.powershell.shellAliases has an empty name",
+        "programs.powershell.shellAliases.e is '$EDITOR', which isn't a command",
+        "programs.powershell.shellAliases.none is '', which isn't a command",
+        "programs.powershell.shellAliases.ls is 'ls -a --color', but ls is PowerShell's Get-ChildItem",
         "home.file.\".mine\".onChange is Bash",
         "xdg.configFile.mine.onChange is Bash",
         "home.sessionVariablesExtra is Bash",
@@ -491,6 +494,36 @@ fn hooks_load_whatever_the_users_code_does() {
     std::fs::write(&profile, text).unwrap();
     let typed = format!(". '{}'; $order[0]; exit", profile.display());
     assert_eq!(pwsh(&fakes, &["-NoExit", "-Command", &typed]), "went on\n");
+}
+
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn an_alias_can_have_the_name_of_what_it_runs() {
+    let settings = r#"
+        home.shellAliases = {
+          ls = "ls -Force";
+          cp = "cp -Recurse";
+          mkdir = "mkdir -p";
+          rm = "rm";
+        };
+    "#;
+    let code = "[void](mkdir a/b); (Get-Item a/b).Attributes = 'Directory, Hidden'; \
+                cp a c; (ls a).Name; Test-Path c/b; rm -Recurse -Force c; Test-Path c";
+    assert_eq!(session(settings, code), "b\nTrue\nFalse\n");
+}
+
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn an_alias_can_be_a_statement() {
+    let settings = r#"
+        programs.powershell.shellAliases = {
+          q = "exit";
+          seven = "if ($true) { 7 }";
+          exiftool = "exit-tool";
+        };
+    "#;
+    let code = "seven; (Get-Alias exiftool).Definition; q; 'still here'";
+    assert_eq!(session(settings, code), "7\nexit-tool\n");
 }
 
 #[test]

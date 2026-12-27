@@ -37,20 +37,36 @@ let
     removeAlias name
     + "Set-Item -LiteralPath ${quote "Function:global:${name}"} -Value ${block body} -Force\n";
 
+  words = text: lib.filter lib.isString (builtins.split "[[:space:]]+" (lib.trim text));
+  programOf = command: lib.head (words command);
+  isOwnProgram = name: command: lib.toLower (programOf command) == lib.toLower name;
+  ownNames = import ./powershell-names.nix;
+
+  isStatement =
+    command:
+    builtins.match "(break|continue|do|exit|for|foreach|if|return|switch|throw|try|while)([^a-z0-9_.-].*)?" (
+      lib.toLower command
+    ) != null;
+
   alias =
     name: command:
     let
       text = lib.trim command;
-      program = lib.head (builtins.split "[[:space:]]" text);
+      program = programOf text;
       rest = lib.removePrefix program text;
-      # In `ls = "ls --color"` the second `ls` is the program and not the alias, as in Bash.
+      # In `ls = "ls -Force"` the second `ls` is what it was without the alias, as in Bash.
       called =
-        if lib.toLower program == lib.toLower name then
-          "& (Get-Command -Name ${quote program} -CommandType Application, Cmdlet, ExternalScript -TotalCount 1)"
+        if isOwnProgram name text then
+          ownNames.${lib.toLower name}
+            or "& (Get-Command -Name ${quote program} -CommandType Application, Cmdlet, ExternalScript -TotalCount 1)"
         else
           program;
     in
-    if builtins.match "[A-Za-z0-9_.:/\\~-]+" text != null && lib.toLower text != lib.toLower name then
+    if lib.toLower text == lib.toLower name then
+      ""
+    else if isStatement text then
+      function name text
+    else if builtins.match "[A-Za-z0-9_.:/\\~-]+" text != null then
       removeAlias name + "Set-Alias -Name ${quote name} -Value ${quote text}\n"
     else
       function name "${called}${rest} @args";
@@ -63,6 +79,26 @@ let
 
   emptyName =
     option: names: lib.optional (lib.elem "" names) "${option} has an empty name";
+
+  # Bash's programs of these names take options that PowerShell's commands don't.
+  bashNames = [ "cat" "cp" "diff" "kill" "ls" "man" "mkdir" "mv" "ps" "pwd" "rm" "rmdir" "sleep" "sort" "tee" ];
+
+  aliasErrors =
+    name: command:
+    let
+      option = lib.showOption [ "programs" "powershell" "shellAliases" name ];
+      program = lib.toLower (programOf command);
+    in
+    lib.optional (builtins.match "([]\"'($[{@,].*)?" (lib.trim command) != null)
+      "${option} is '${command}', which isn't a command; to run what a variable or a text names, write `& ` before it"
+    ++
+      lib.optional
+        (
+          isOwnProgram name command
+          && lib.elem program bashNames
+          && lib.any (lib.hasPrefix "--") (words command)
+        )
+        "${option} is '${command}', but ${program} is PowerShell's ${ownNames.${program}}, which has no options with two dashes; for a program of that name write ${program}.exe";
 
   interactive =
     lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases)
@@ -108,7 +144,7 @@ in
         g = "git";
         gaa = "git add --all";
       };
-      description = "Aliases for interactive sessions, by name. A value is PowerShell code; what is typed after the alias follows it.";
+      description = "Aliases for interactive sessions, by name. A value has to be a command, with or without arguments, and what is typed after the alias follows it. A statement such as `exit` works too, but takes nothing after it.";
     };
     functions = mkOption {
       type = types.attrsOf types.lines;
@@ -138,7 +174,8 @@ in
         sameNames "programs.powershell.functions" (lib.attrNames cfg.functions)
         ++ sameNames "programs.powershell.shellAliases" (lib.attrNames cfg.shellAliases)
         ++ emptyName "programs.powershell.functions" (lib.attrNames cfg.functions)
-        ++ emptyName "programs.powershell.shellAliases" (lib.attrNames cfg.shellAliases);
+        ++ emptyName "programs.powershell.shellAliases" (lib.attrNames cfg.shellAliases)
+        ++ lib.concatLists (lib.mapAttrsToList aliasErrors cfg.shellAliases);
 
       nix-win.plan.notes = lib.optional (cfg.shellAliases ? ".")
         "programs.powershell.shellAliases.\".\" runs only as `& '.'`, since PowerShell reads a `.` that is typed as its own operator";
