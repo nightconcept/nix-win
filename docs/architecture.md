@@ -74,8 +74,8 @@ administrator step counts as declined and Explorer is left alone, so a test of t
 ## A switch, and what is saved when
 
 What nix-win remembers about a PC is in one folder, `%LOCALAPPDATA%\nix-win\state`: `state.json`, `plans/` with the plan
-and files of each generation, `replaced/` with a copy of everything that `--force` replaced, and `lock`. `state.json` is one file, so that
-no two parts of it can disagree. It is written beside itself, put on the disk and moved into place.
+and files of each generation, `replaced/` with a copy of everything that `--force` replaced, and `lock` and
+`turn`. `state.json` is one file, so that no two parts of it can disagree. It is written beside itself, put on the disk and moved into place.
 
 | In `state.json` | Is |
 |---|---|
@@ -90,7 +90,8 @@ first set it, however many generations and rollbacks came since.
 
 The steps, with every save (**S**). A save that fails ends the switch at once, so nothing changes that couldn't be written down.
 
-1. Take the lock and keep it to the end. Read the state.
+1. Take `lock` and keep it to the end, and put a new name in `turn`. Wait until no administrator's step of an earlier run is
+   at work. Only then read the state.
 2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, the administrator's step
    wouldn't be allowed, two options set one thing, or something is no longer as nix-win left it (unless `--force`,
    which first puts a copy of it in `replaced/`).
@@ -111,6 +112,14 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **After a kill or a failure** the next `switch`, `--rollback` or `restore` starts from `settings`, whatever step the last
   one reached: a setting that isn't wanted is undone, the others are applied. A record that may be behind the PC says so
   itself: a part of the setting that then is as the setting wants it is the work of the run that was killed.
+- **An administrator's step can outlive its win-rebuild:** Ctrl+C and Task Manager don't reach it. It holds a lock of its
+  own, `nix-win-elevated\<SID>.lock` below Program Files, from its start to its end. Before each operation it checks that
+  `lock` is held and that `turn` still has the name from its command line, and otherwise stops. So a prompt that is
+  accepted too late does nothing, and one that was accepted ends after the change, DISM call or script that it is at.
+  A new run says that it waits for that, and goes on by itself; there is no time limit, since a write that is still
+  to come can't be taken back. Windows gives both locks back when a process ends, so a crash leaves none, and nothing
+  goes by process numbers, which Windows uses again. `status`, `check` and `dry-activate` don't wait: they say that
+  what they show may change. The locks are for one user; two users of a PC don't wait for each other.
 - **An edit by someone else** is told from the records and the PC alone, however the last run ended: the value is not
   what nix-win last wrote, not the original, not what the last config asked for and not what is wanted now. A switch
   then refuses before it changes anything, and an undo leaves it and names it. What someone else writes after step 2,

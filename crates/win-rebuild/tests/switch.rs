@@ -258,6 +258,22 @@ fn a_hand_edit_is_shown_and_only_replaced_by_force() {
 }
 
 #[test]
+fn a_command_that_only_looks_says_when_another_run_is_at_work() {
+    let bench = bench();
+    let says = |bench: &Bench| bench.works(&["status"]).contains("Another win-rebuild");
+    assert!(!says(&bench));
+    assert!(!bench.at("cache/state").exists());
+    bench.config(json!([bench.file("f", "ours")]));
+    bench.works(&["switch"]);
+    let lock = std::fs::File::open(bench.at("cache/state/lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(says(&bench));
+    drop(lock);
+    assert!(!says(&bench));
+    bench.works(&["restore"]);
+}
+
+#[test]
 fn an_edit_after_a_switch_that_failed_is_not_lost() {
     for way in ["nova-nix fails", "the file is open"] {
         let bench = bench();

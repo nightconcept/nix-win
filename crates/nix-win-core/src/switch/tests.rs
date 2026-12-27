@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use nix_win_system::elevate::outlived::{Outlived, wait_in};
 use nix_win_system::elevate::{Pretend, pretend};
 use nix_win_system::testing::{FakePc, FakeService, Random};
 use nix_win_system::{Contents, Key, RawValue, StartType, nova_nix_takes};
@@ -14,6 +15,8 @@ use crate::wanted::Want;
 
 /// A PC, everything a switch works with on it, and the state that was saved last.
 struct Bench {
+    /// With the lock of the state, and in place of the folder below Program Files.
+    temp: tempfile::TempDir,
     fake: FakePc,
     user: FakeNova,
     administrator: FakeAdministrator,
@@ -30,6 +33,10 @@ struct MemoryDisk {
 }
 
 impl Disk for MemoryDisk {
+    fn load(&self) -> Result<State> {
+        State::parse(&self.saved.borrow())
+    }
+
     fn save(&self, state: &str) -> Result<()> {
         self.fake.wrote()?;
         *self.saved.borrow_mut() = state.to_string();
@@ -43,14 +50,48 @@ impl Disk for MemoryDisk {
 }
 
 struct FakeAdministrator {
+    fake: FakePc,
+    root: PathBuf,
     how: Cell<Pretend>,
+    /// The next step stands still after this many writes, and the run that asked for it is killed.
+    outlives: Cell<Option<usize>>,
+    /// That step.
+    late: RefCell<Option<Outlived>>,
+    waited: Cell<usize>,
     prompts: Cell<usize>,
 }
 
+impl FakeAdministrator {
+    fn finish_late(&self) -> bool {
+        let late = self.late.take();
+        let any = late.is_some();
+        late.into_iter().for_each(Outlived::finish);
+        any
+    }
+}
+
 impl Administrator for FakeAdministrator {
-    fn run(&self, pc: &Pc, operations: Vec<Operation>) -> Result<Elevated> {
+    fn run(&self, pc: &Pc, operations: Vec<Operation>, turn: &Turn) -> Result<Elevated> {
         self.prompts.set(self.prompts.get() + 1);
+        if let Some(writes) = self.outlives.take() {
+            let late = Outlived::start(&self.fake, operations, turn, &self.root, writes)?;
+            self.fake.refuse_after(0, true);
+            self.late.replace(late);
+            bail!("this run was killed");
+        }
         pretend(pc, operations, self.how.get())
+    }
+
+    fn wait_for_earlier(&self, _: &dyn Fn(&str)) -> Result<()> {
+        wait_in(&self.root, &self.fake.pc().user_sid, &|_| {
+            self.waited.set(self.waited.get() + 1);
+            let late = self.late.borrow();
+            late.as_ref().expect("a step to wait for").go_on();
+        })
+    }
+
+    fn is_at_work(&self) -> Result<bool> {
+        Ok(self.late.borrow().is_some())
     }
 }
 
@@ -250,6 +291,7 @@ impl AppChanges for FakeChanges {
 }
 
 fn bench() -> Bench {
+    let temp = tempfile::tempdir().unwrap();
     let fake = FakePc::default();
     let saved = Rc::new(RefCell::new(
         serde_json::to_string(&State::default()).unwrap(),
@@ -264,9 +306,15 @@ fn bench() -> Bench {
             fails: Cell::default(),
         },
         administrator: FakeAdministrator {
+            fake: fake.clone(),
+            root: temp.path().join("elevated"),
             how: Cell::new(Pretend::Agree),
-            prompts: Cell::new(0),
+            outlives: Cell::default(),
+            late: RefCell::default(),
+            waited: Cell::default(),
+            prompts: Cell::default(),
         },
+        temp,
         apps: FakeApps {
             fake: fake.clone(),
             plans: Rc::default(),
@@ -336,10 +384,14 @@ impl Bench {
             saved: self.saved.clone(),
             replaced: self.replaced.clone(),
         };
-        work(
-            &engine,
-            &mut Open::new(self.state(), Box::new(disk)).unwrap(),
-        )
+        let folder = self.temp.path().join("state");
+        let open = Open::new(&folder, Box::new(disk), &self.administrator, &say);
+        let mut open = open.unwrap();
+        let earlier = self.administrator.late.take();
+        let done = work(&engine, &mut open);
+        // If the run didn't wait for it, it does its harm now.
+        earlier.into_iter().for_each(Outlived::finish);
+        done
     }
 
     fn try_switch(&self, wanted: &Wanted, target: Target, force: bool) -> Result<Done> {
@@ -589,6 +641,8 @@ struct Story<'a> {
 
 impl Story<'_> {
     fn others_edit(&mut self, random: &mut Random) {
+        // An edit at the very moment of a write is lost with any program.
+        self.bench.administrator.finish_late();
         for _ in 0..random.below(3) {
             if self.places.is_empty() {
                 return;
@@ -720,6 +774,8 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
                 Pretend::LoseResults,
             ];
             bench.administrator.how.set(*random.pick(&how));
+            let outlives = (random.below(6) == 0).then(|| random.below(4));
+            bench.administrator.outlives.set(outlives);
             let (writes, for_good) = (random.below(60), random.chance());
             bench.fake.refuse_after(writes, for_good);
             let numbers = bench.state().generations;
@@ -743,9 +799,10 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
                 (format!("switch to{}\n ", wants.concat()), done)
             };
             let refused = bench.fake.refuse_none();
+            let outlived = outlives.filter(|_| bench.administrator.outlives.take().is_none());
             let how = bench.administrator.how.get();
             let what = format!(
-                "{what} (force {force}, {how:?}, {writes} writes, for good {for_good}, refused {refused})"
+                "{what} (force {force}, {how:?}, {writes} writes, for good {for_good}, refused {refused}, the step outlived it after {outlived:?} writes)"
             );
             story.ran(&what, &done);
             generations.push(wanted);
@@ -898,6 +955,37 @@ fn an_edit_after_a_switch_that_did_not_finish_is_refused_or_kept() {
         for want in &two.settings {
             let undone = seen_of(&bench.fake.pc(), &want.setting);
             assert!(!undone.to_string().contains("REG") && !undone.to_string().contains("target"));
+        }
+    }
+}
+
+#[test]
+fn a_run_waits_for_the_step_that_the_run_before_it_left_behind() {
+    let machine = |name: &str| registry("HKLM\\SOFTWARE\\M", name, json!(1));
+    type Next = fn(&Bench) -> Done;
+    let ways: [(&str, Next); 3] = [
+        ("restore", Bench::restore),
+        ("switch", |bench| bench.switch(&bench.plan("3", vec![]))),
+        ("rollback", |bench| {
+            bench.rollback(&bench.plan("1", vec![]), 1)
+        }),
+    ];
+    for (way, next) in ways {
+        for writes in 0..3 {
+            let bench = bench();
+            put(&bench.fake.pc(), "HKLM\\SOFTWARE\\M", "V", "theirs");
+            let before = bench.fake.world().clone();
+            bench.switch(&bench.plan("1", vec![]));
+            bench.administrator.outlives.set(Some(writes));
+            let wanted = bench.plan("2", ["V", "W", "X"].map(machine).to_vec());
+            assert!(bench.try_switch(&wanted, Target::Config, false).is_err());
+            bench.fake.refuse_none();
+
+            let done = next(&bench);
+            assert_eq!((done.problems.len(), done.left.len()), (0, 0), "{way}");
+            assert_eq!(bench.administrator.waited.get(), 1, "{way}");
+            assert_eq!(*bench.fake.world(), before, "{way} after {writes}");
+            assert_eq!(bench.state().settings, [], "{way}");
         }
     }
 }

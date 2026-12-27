@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
+use super::outlived::Outlived;
 use super::*;
 use crate::hibernate::Power;
 use crate::service::StartType;
@@ -44,9 +45,12 @@ impl Launcher for InProcess {
 }
 
 struct Bench {
-    _temp: tempfile::TempDir,
     process: InProcess,
+    turn: Turn,
+    temp: tempfile::TempDir,
 }
+
+const SILENT: &dyn Fn(&str) = &|text| panic!("{text}");
 
 fn bench() -> Bench {
     let temp = tempfile::tempdir().unwrap();
@@ -74,7 +78,8 @@ fn bench() -> Bench {
             launches: RefCell::default(),
             declines: false,
         },
-        _temp: temp,
+        turn: Turn::take(&temp.path().join("state"), SILENT).unwrap(),
+        temp,
     }
 }
 
@@ -89,7 +94,13 @@ impl Bench {
             user_sid: own_sid()?,
             ..self.process.fake.pc()
         };
-        run_with(&pc, operations, &self.process, &self.process.store())
+        run_with(
+            &pc,
+            operations,
+            &self.turn,
+            &self.process,
+            &self.process.store(),
+        )
     }
 
     fn results(&self, settings: Vec<Setting>) -> Vec<OperationResult> {
@@ -304,7 +315,13 @@ fn the_normal_process_never_writes_what_needs_an_administrator() {
             power: Box::new(power),
             ..bench.process.fake.pc()
         };
-        let ran = run_with(&pc, vec![operation], &bench.process, &bench.process.store());
+        let ran = run_with(
+            &pc,
+            vec![operation],
+            &bench.turn,
+            &bench.process,
+            &bench.process.store(),
+        );
         for result in results(ran) {
             let OperationResult::Done { outcome, .. } = result else {
                 panic!("{result:?}")
@@ -526,13 +543,15 @@ fn serve_raw_with(bench: &Bench, plan: &Value, pc: Pc) -> Answer {
 
 fn try_serve_raw(bench: &Bench, plan: &Value, pc: Pc) -> Result<Answer> {
     let bytes = serde_json::to_vec(plan)?;
-    let file = bench._temp.path().join("plan.json");
+    let file = bench.temp.path().join("plan.json");
     std::fs::write(&file, &bytes)?;
     let job = Job {
         plan: file,
         sha256: sha256(&bytes),
         run: store::new_run_name()?,
         user: own_sid()?,
+        state: bench.turn.folder.clone(),
+        turn: bench.turn.name.clone(),
     };
     let store = bench.process.store();
     serve_with(&job, &store, &bench.process.me, |_| Ok(pc))?;
@@ -953,6 +972,135 @@ fn a_process_that_ends_early_leaves_the_rest_unknown() {
     assert!(parse_results("", "ab", 3).is_err());
 }
 
+fn machine_values(names: &[&str]) -> Vec<Setting> {
+    let value = |name: &&str| dword("HKLM\\SOFTWARE\\X", name);
+    names.iter().map(value).collect()
+}
+
+#[test]
+fn a_step_that_outlives_its_win_rebuild_ends_after_the_operation_that_it_is_at() {
+    let bench = bench();
+    let fake = &bench.process.fake;
+    let pc = fake.pc();
+    let script = json!({ "name": "s", "text": "x", "admin": true });
+    let wanted = [
+        machine_values(&["A"]),
+        vec![apply("activationScript", script)],
+        machine_values(&["B"]),
+    ];
+    let wanted = wanted.concat();
+    let is_set = |at: usize| {
+        let live = wanted[at].read(&pc).unwrap();
+        wanted[at].compare(&live).unwrap() == crate::Comparison::Same
+    };
+    let operations = wanted.iter().map(|s| applying(&pc, s.clone())).collect();
+    let root = bench.temp.path().join("other store");
+    // It stands still before the script.
+    let late = Outlived::start(fake, operations, &bench.turn, &root, 1)
+        .unwrap()
+        .unwrap();
+    assert!(is_set(0));
+    let folder = bench.turn.folder.clone();
+    assert!(is_taken(&folder).unwrap());
+    drop(bench.turn);
+    assert!(!is_taken(&folder).unwrap());
+
+    let _next = Turn::take(&folder, SILENT).unwrap();
+    let said = RefCell::new(Vec::new());
+    let say = |text: &str| {
+        assert!(fake.world().scripts.is_empty());
+        said.borrow_mut().push(text.to_string());
+        late.go_on();
+    };
+    outlived::wait_in(&root, &pc.user_sid, &say).unwrap();
+    assert_eq!(*said.borrow(), [WAITING]);
+    assert_eq!(fake.world().scripts, ["x"]);
+    assert!(!is_set(2));
+    late.finish();
+    assert!(!is_set(2));
+    outlived::wait_in(&root, &pc.user_sid, SILENT).unwrap();
+}
+
+struct KeepsPlan(PathBuf, RefCell<Vec<String>>);
+
+impl Launcher for KeepsPlan {
+    fn launch(&self, args: &[String]) -> Result<Option<u32>> {
+        std::fs::copy(Job::parse(args)?.plan, &self.0)?;
+        *self.1.borrow_mut() = args.to_vec();
+        bail!("killed while the prompt was open")
+    }
+}
+
+#[test]
+fn a_prompt_that_is_accepted_after_its_win_rebuild_ended_does_nothing() {
+    let bench = bench();
+    let pc = bench.process.fake.pc();
+    let store = bench.process.store();
+    let before = bench.process.fake.world().clone();
+    let launcher = KeepsPlan(bench.temp.path().join("plan.json"), RefCell::default());
+    let operations = vec![applying(&pc, service("a"))];
+    run_with(&pc, operations, &bench.turn, &launcher, &store).unwrap_err();
+    let mut job = Job::parse(&launcher.1.take()).unwrap();
+    job.plan = launcher.0;
+    let folder = bench.turn.folder.clone();
+    drop(bench.turn);
+    let accept = |job: &Job| {
+        assert!(!serve_with(job, &store, &job.user, |_| Ok(pc)).unwrap());
+        let text = store.read_results(&job.run, &job.user).unwrap();
+        let reason = refused_raw(parse_results(&text, &job.sha256, 1).unwrap());
+        assert!(reason.contains("has ended"), "{reason}");
+    };
+    // Another win-rebuild holds the same lock now, but under a name of its own.
+    let _next = Turn::take(&folder, SILENT).unwrap();
+    accept(&job);
+    assert_eq!(*bench.process.fake.world(), before);
+}
+
+const STAND_IN: &str = "NIX_WIN_TEST_HOLDS_LOCKS_IN";
+
+#[test]
+fn stand_in_that_holds_both_locks() {
+    let Some(folder) = std::env::var_os(STAND_IN).map(PathBuf::from) else {
+        return;
+    };
+    let _turn = Turn::take(&folder.join("state"), SILENT).unwrap();
+    let store = Store::of_user(folder.join("store"), &own_sid().unwrap());
+    let _writer = store.lock_writer(&own_sid().unwrap()).unwrap();
+    std::fs::write(folder.join("ready"), "").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(120));
+}
+
+#[test]
+fn the_locks_of_a_process_that_was_killed_hold_nobody_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let (state, root) = (temp.path().join("state"), temp.path().join("store"));
+    let me = own_sid().unwrap();
+    let process = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "elevate::tests::stand_in_that_holds_both_locks"])
+        .env(STAND_IN, temp.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let process = RefCell::new(process);
+    while !temp.path().join("ready").exists() {
+        assert!(process.borrow_mut().try_wait().unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(is_taken(&state).unwrap());
+    let store = Store::of_user(root.clone(), &me);
+    assert!(store.writer_is_at_work(&me, None).unwrap());
+    let waits = std::cell::Cell::new(0);
+    let kill = |_: &str| {
+        waits.set(waits.get() + 1);
+        process.borrow_mut().kill().unwrap();
+        process.borrow_mut().wait().unwrap();
+    };
+    outlived::wait_in(&root, &me, &kill).unwrap();
+    let _turn = Turn::take(&state, SILENT).unwrap();
+    assert_eq!(waits.get(), 1);
+    outlived::wait_in(&root, &me, SILENT).unwrap();
+}
+
 #[test]
 fn protected_places_are_refused() {
     let pc = FakePc::default().pc();
@@ -1095,6 +1243,8 @@ fn arguments_reach_the_other_process_as_they_are() {
         sha256: "ab".repeat(32),
         run: "0f".repeat(16),
         user: "S-1-5-21-1-2-3-1001".into(),
+        state: "C:\\Users\\a b\\state".into(),
+        turn: "0e".repeat(16),
     };
     assert_eq!(Job::parse(&job.to_args()).unwrap(), job);
     let line = command_line(job.to_args().into_iter()).unwrap();
@@ -1104,6 +1254,7 @@ fn arguments_reach_the_other_process_as_they_are() {
         (3, "ab"),
         (5, "..\\x"),
         (7, "S-1-5)(A;;FA;;;WD"),
+        (11, "..\\x"),
         (0, "--other"),
     ] {
         let mut args = job.to_args();
@@ -1121,6 +1272,8 @@ fn a_process_without_administrator_rights_does_nothing() {
             sha256: "ab".repeat(32),
             run: "0f".repeat(16),
             user: own_sid().unwrap(),
+            state: "C:\\none".into(),
+            turn: "0e".repeat(16),
         };
         assert_eq!(serve(&args.to_args()), 2);
     }

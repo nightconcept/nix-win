@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use nix_win_system::elevate::{self, Elevated, Operation, OperationResult};
+use nix_win_system::elevate::{self, Elevated, Operation, OperationResult, Turn};
 use nix_win_system::{
     Comparison, Outcome, Pc, Record, RegistryValue, Restart, Setting, Undo,
     explorer_reads_at_start, restart_explorer,
@@ -27,7 +27,12 @@ pub trait UserPart {
 
 pub trait Administrator {
     /// Do the operations as administrator, with at most one prompt.
-    fn run(&self, pc: &Pc, operations: Vec<Operation>) -> Result<Elevated>;
+    fn run(&self, pc: &Pc, operations: Vec<Operation>, turn: &Turn) -> Result<Elevated>;
+    /// Wait until no administrator's step that an earlier run left behind can write any more, and
+    /// say so.
+    fn wait_for_earlier(&self, say: &dyn Fn(&str)) -> Result<()>;
+    /// Whether one may be writing now.
+    fn is_at_work(&self) -> Result<bool>;
 }
 
 /// The package managers, all of them together.
@@ -786,7 +791,8 @@ impl Work<'_, '_> {
                 "{count} {changes} as administrator; Windows may ask for your permission"
             ));
         }
-        let elevated = self.engine.administrator.run(self.engine.pc, operations);
+        let administrator = self.engine.administrator;
+        let elevated = administrator.run(self.engine.pc, operations, &self.open.turn);
         let results = match elevated {
             Ok(Elevated::Ran(results)) => results.into_iter().map(Some).collect(),
             Ok(Elevated::Declined(records)) => {

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -73,9 +74,32 @@ struct Refusal {
     after: Option<usize>,
     for_good: bool,
     refused: bool,
+    /// At the write that `after` names, tell the one and wait for the other instead of refusing it.
+    pause: Option<(Sender<()>, Receiver<()>)>,
 }
 
 impl FakePc {
+    /// The same PC for another process: this one's refused writes don't stop it. It stands still
+    /// before the write after `writes` more: it tells `reached`, and waits for `go_on`.
+    pub fn of_another_process(
+        &self,
+        writes: usize,
+        reached: Sender<()>,
+        go_on: Receiver<()>,
+    ) -> Self {
+        let pause = Refusal {
+            after: Some(writes),
+            pause: Some((reached, go_on)),
+            ..Refusal::default()
+        };
+        Self(
+            self.0.clone(),
+            self.1.clone(),
+            Arc::new(Mutex::new(pause)),
+            self.3.clone(),
+        )
+    }
+
     pub fn world(&self) -> MutexGuard<'_, World> {
         self.0.lock().unwrap()
     }
@@ -86,7 +110,7 @@ impl FakePc {
         *self.2.lock().unwrap() = Refusal {
             after: Some(writes),
             for_good,
-            refused: false,
+            ..Refusal::default()
         };
     }
 
@@ -106,6 +130,12 @@ impl FakePc {
                 refusal.after = Some(left - 1);
                 return Ok(());
             }
+        }
+        if let Some((reached, go_on)) = refusal.pause.take() {
+            refusal.after = None;
+            let _ = reached.send(());
+            let _ = go_on.recv();
+            return Ok(());
         }
         refusal.refused = true;
         if !refusal.for_good {
@@ -502,6 +532,7 @@ impl Announcer for FakePc {
 /// `exit 5` exits with that code; any other text is fine.
 impl Scripts for FakePc {
     fn run(&self, text: &str) -> Result<ScriptRun> {
+        self.wrote()?;
         self.world().scripts.push(text.to_string());
         let code = text.strip_prefix("exit ").map(str::parse);
         Ok(ScriptRun {

@@ -11,9 +11,17 @@
 //! 3. It refuses a plan that writes the user's own registry when it runs as someone else.
 //! 4. It runs each operation, goes on after one that fails, and writes each result at once to a
 //!    file in that folder. The program that started it takes only a file that an administrator made.
+//!
+//! It holds a lock from before step 1 to its end, and stops before the next operation once the
+//! [`Turn`] of the program that started it is over. A program that takes the turn after that calls
+//! [`wait_for_earlier`] before it reads what it knows about the PC. The order of the two on each side
+//! makes this safe: here the lock and then the turn, there the turn and then the lock.
 
 mod guard;
+#[cfg(any(test, feature = "testing"))]
+pub mod outlived;
 mod store;
+mod turn;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,9 +50,14 @@ use crate::win::{Com, Handle, is_elevated, own_sid};
 use store::Store;
 
 pub use guard::check;
+pub use turn::{Turn, is_taken};
 
 const VERSION: u32 = 1;
 const LARGEST_PLAN: u64 = 64 << 20;
+
+const WAITING: &str = "The administrator's step of a win-rebuild that was ended is still at work. \
+    Waiting until it is done with the change or script that it is at; it begins no other. If that \
+    never ends, end win-rebuild.exe on the Details page of Task Manager";
 
 /// Something for the administrator process to do, with the record of the setting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,12 +179,35 @@ trait Launcher {
 /// `win-rebuild elevated-step ...` for `["elevated-step"]`.
 ///
 /// After an error it isn't known what was done. Keep the records that the operations had.
-pub fn run(pc: &Pc, operations: Vec<Operation>, arguments: &[&str]) -> Result<Elevated> {
+pub fn run(
+    pc: &Pc,
+    operations: Vec<Operation>,
+    turn: &Turn,
+    arguments: &[&str],
+) -> Result<Elevated> {
     let launcher = SelfAsAdministrator {
         program: std::env::current_exe().context("find this program")?,
         arguments: arguments.iter().map(|a| a.to_string()).collect(),
     };
-    run_with(pc, operations, &launcher, &Store::of_administrators()?)
+    run_with(
+        pc,
+        operations,
+        turn,
+        &launcher,
+        &Store::of_administrators()?,
+    )
+}
+
+/// Wait until no administrator process that an earlier [`run`] of the user left behind can write any
+/// more, and say so. Call it with the turn and before reading what the last run saved.
+pub fn wait_for_earlier(user_sid: &str, say: &dyn Fn(&str)) -> Result<()> {
+    Store::of_administrators()?.writer_is_at_work(user_sid, Some(say))?;
+    Ok(())
+}
+
+/// Whether an administrator process may be writing for the user now.
+pub fn is_at_work(user_sid: &str) -> Result<bool> {
+    Store::of_administrators()?.writer_is_at_work(user_sid, None)
 }
 
 struct Nobody;
@@ -183,8 +219,8 @@ impl Launcher for Nobody {
 }
 
 /// What [`run`] does when the user says no, without asking.
-pub fn decline(pc: &Pc, operations: Vec<Operation>) -> Result<Elevated> {
-    run_with(pc, operations, &Nobody, &Store::of_administrators()?)
+pub fn decline(pc: &Pc, operations: Vec<Operation>, turn: &Turn) -> Result<Elevated> {
+    run_with(pc, operations, turn, &Nobody, &Store::of_administrators()?)
 }
 
 /// How the administrator's step of [`pretend`] goes.
@@ -266,6 +302,7 @@ fn nothing_written(operation: &Operation) -> Record {
 fn run_with(
     pc: &Pc,
     operations: Vec<Operation>,
+    turn: &Turn,
     launcher: &dyn Launcher,
     store: &Store,
 ) -> Result<Elevated> {
@@ -299,6 +336,8 @@ fn run_with(
             sha256: sha256(&bytes),
             run: store::new_run_name()?,
             user: pc.user_sid.clone(),
+            state: std::path::absolute(&turn.folder)?,
+            turn: turn.name.clone(),
         };
         let Some(code) = launcher.launch(&job.to_args())? else {
             return Ok(Elevated::Declined(untouched));
@@ -360,6 +399,9 @@ struct Job {
     sha256: String,
     run: String,
     user: String,
+    /// The folder and the name of the [`Turn`].
+    state: PathBuf,
+    turn: String,
 }
 
 impl Job {
@@ -369,6 +411,8 @@ impl Job {
             ("--sha256", self.sha256.clone()),
             ("--run", self.run.clone()),
             ("--user", self.user.clone()),
+            ("--state", self.state.display().to_string()),
+            ("--turn", self.turn.clone()),
         ]
         .into_iter()
         .flat_map(|(name, value)| [name.to_string(), value])
@@ -376,10 +420,11 @@ impl Job {
     }
 
     fn parse(args: &[String]) -> Result<Self> {
-        let [n1, plan, n2, sha256, n3, run, n4, user] = args else {
+        let [n1, plan, n2, sha256, n3, run, n4, user, n5, state, n6, turn] = args else {
             bail!("wrong arguments for the elevated step");
         };
-        if [n1, n2, n3, n4] != ["--plan", "--sha256", "--run", "--user"] {
+        let names = ["--plan", "--sha256", "--run", "--user", "--state", "--turn"];
+        if [n1, n2, n3, n4, n5, n6] != names {
             bail!("wrong arguments for the elevated step");
         }
         let hex = |text: &str, length| {
@@ -388,7 +433,7 @@ impl Job {
         let sid = user
             .strip_prefix("S-1-")
             .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
-        if !hex(sha256, 64) || !hex(run, 32) || !sid {
+        if !hex(sha256, 64) || !hex(run, 32) || !hex(turn, 32) || !sid {
             bail!("wrong arguments for the elevated step");
         }
         Ok(Self {
@@ -396,6 +441,8 @@ impl Job {
             sha256: sha256.to_lowercase(),
             run: run.clone(),
             user: user.clone(),
+            state: state.into(),
+            turn: turn.clone(),
         })
     }
 }
@@ -431,6 +478,8 @@ fn serve_with(
     me: &str,
     pc: impl FnOnce(&Path) -> Result<Pc>,
 ) -> Result<bool> {
+    let _writer = store.lock_writer(&job.user)?;
+    let is_waited_for = || turn::check(&job.state, &job.turn);
     let run = store.create_run(&job.run)?;
     let mut results = run.create_results(&job.user)?;
     let mut report = |line: Line| -> Result<()> {
@@ -438,6 +487,7 @@ fn serve_with(
         Ok(results.sync_data()?)
     };
     let accepted = (|| {
+        is_waited_for()?;
         let plan = accept(job, &run, me)?;
         let pc = pc(run.folder())?;
         for operation in &plan.operations {
@@ -460,6 +510,10 @@ fn serve_with(
     })?;
     let (mut all_worked, mut environment_changed) = (true, false);
     for (index, operation) in plan.operations.iter().enumerate() {
+        if is_waited_for().is_err() {
+            all_worked = false;
+            break;
+        }
         let result = operation.carry_out(&pc);
         match &result {
             OperationResult::Done { outcome, .. } => {

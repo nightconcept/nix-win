@@ -19,7 +19,7 @@ fn changes_nothing(nova_nix: &str) -> bool {
 
 impl Session<'_> {
     pub fn status(&self) -> Result<Status> {
-        let state = self.environment.state.read()?;
+        let state = self.look()?;
         let mut text = String::new();
         let mut is_clean = true;
         let mut differs = |title: &str, lines: &str| {
@@ -86,7 +86,7 @@ impl Session<'_> {
 
     /// Put back what was there before nix-win. Tells whether all of it worked.
     pub fn restore(&self) -> Result<bool> {
-        let mut open = self.environment.state.open(self.say)?;
+        let mut open = self.open()?;
         let done = self.engine().restore(&mut open)?;
         let worked = self.tell(&done);
         let state = &open.state;

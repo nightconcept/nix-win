@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,8 @@ use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_READ, GetFileInformationByHandle, OPEN_EXISTING,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_ALWAYS, OPEN_EXISTING,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -114,7 +115,23 @@ impl Security {
     }
 }
 
-fn open(path: &Path, access: u32, security: Option<&str>) -> Result<File> {
+enum How<'a> {
+    Existing,
+    /// Fails when it is there already.
+    New(&'a str),
+    /// For a lock: others may open it at the same time.
+    Shared(&'a str),
+}
+
+const SHARE_ALL: FILE_SHARE_MODE =
+    FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+
+fn open(path: &Path, access: u32, how: How) -> Result<File> {
+    let (security, share, disposition) = match how {
+        How::Existing => (None, FILE_SHARE_READ, OPEN_EXISTING),
+        How::New(security) => (Some(security), FILE_SHARE_READ, CREATE_NEW),
+        How::Shared(security) => (Some(security), SHARE_ALL, OPEN_ALWAYS),
+    };
     let security = security.map(Security::parse).transpose()?;
     let attributes = security.as_ref().map(Security::attributes);
     // SAFETY: everything passed outlives the call, and the `File` alone owns the handle.
@@ -122,13 +139,9 @@ fn open(path: &Path, access: u32, security: Option<&str>) -> Result<File> {
         let handle = CreateFileW(
             &HSTRING::from(path),
             access,
-            FILE_SHARE_READ,
+            share,
             attributes.as_ref().map(|a| &raw const *a),
-            if security.is_some() {
-                CREATE_NEW
-            } else {
-                OPEN_EXISTING
-            },
+            disposition,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
@@ -178,7 +191,7 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn of_user(root: PathBuf, sid: &str) -> Self {
         Self {
             root,
@@ -196,17 +209,63 @@ impl Store {
         format!("O:{owner}D:P(A;;FA;;;{owner})(A;;FA;;;SY)(A;;FR;;;{reader})")
     }
 
-    pub fn create_run(&self, name: &str) -> Result<Run> {
+    fn make_root(&self) -> Result<()> {
         let security = self.folder_security();
         if !self.root.exists() {
             create_folder(&self.root, &security)
                 .with_context(|| format!("make {}", self.root.display()))?;
         }
-        let root = open(&self.root, FILE_GENERIC_READ.0, None)?;
-        check(&root, &self.root, true, &security)?;
-        self.remove_old_runs()?;
-        let folder = self.root.join(name);
+        let root = open(&self.root, FILE_GENERIC_READ.0, How::Existing)?;
+        check(&root, &self.root, true, &security)
+    }
 
+    fn writer_lock(&self, user: &str) -> PathBuf {
+        self.root.join(format!("{user}.lock"))
+    }
+
+    /// Hold this while anything may be written for the user. Windows gives it back however the
+    /// process ends.
+    pub fn lock_writer(&self, user: &str) -> Result<File> {
+        self.make_root()?;
+        let path = self.writer_lock(user);
+        let security = self.result_security(user);
+        let access = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0;
+        let file = open(&path, access, How::Shared(&security))?;
+        check(&file, &path, false, &security)?;
+        file.lock()
+            .with_context(|| format!("lock {}", path.display()))?;
+        Ok(file)
+    }
+
+    /// Whether an administrator process may still write for the user. With `say`, wait until none
+    /// does.
+    pub fn writer_is_at_work(&self, user: &str, say: Option<&dyn Fn(&str)>) -> Result<bool> {
+        let path = self.writer_lock(user);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(false),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("lock {}", path.display()));
+            }
+        }
+        if let Some(say) = say {
+            say(super::WAITING);
+            file.lock_shared()
+                .with_context(|| format!("lock {}", path.display()))?;
+        }
+        Ok(true)
+    }
+
+    pub fn create_run(&self, name: &str) -> Result<Run> {
+        self.make_root()?;
+        self.remove_old_runs()?;
+        let security = self.folder_security();
+        let folder = self.root.join(name);
         create_folder(&folder, &security).with_context(|| format!("make {}", folder.display()))?;
         Ok(Run {
             folder,
@@ -218,6 +277,10 @@ impl Store {
     fn remove_old_runs(&self) -> Result<()> {
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
+            // The locks stay: another process may be waiting at one.
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
             let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
             if age > OLD {
                 std::fs::remove_dir_all(entry.path())
@@ -229,7 +292,7 @@ impl Store {
 
     pub fn read_results(&self, name: &str, reader: &str) -> Result<String> {
         let path = self.root.join(name).join(RESULTS);
-        let mut file = open(&path, FILE_GENERIC_READ.0, None)?;
+        let mut file = open(&path, FILE_GENERIC_READ.0, How::Existing)?;
         check(&file, &path, false, &self.result_security(reader))?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
@@ -254,7 +317,7 @@ impl Run {
         open(
             &self.folder.join(RESULTS),
             FILE_GENERIC_WRITE.0,
-            Some(&self.security.replace("{reader}", reader)),
+            How::New(&self.security.replace("{reader}", reader)),
         )
     }
 }

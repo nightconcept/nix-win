@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nix_win_packages::SystemRunner;
-use nix_win_system::elevate::{self, Elevated, Operation};
+use nix_win_system::elevate::{self, Elevated, Operation, Turn};
 use nix_win_system::{NoExplorer, Pc};
 use serde_json::Value;
 
@@ -44,19 +44,37 @@ pub struct Environment {
     pub apps: Option<Box<dyn Apps>>,
 }
 
-struct ByPrompt;
+struct ByPrompt {
+    user_sid: String,
+}
 
 impl Administrator for ByPrompt {
-    fn run(&self, pc: &Pc, operations: Vec<Operation>) -> Result<Elevated> {
-        elevate::run(pc, operations, &[ELEVATED_STEP])
+    fn run(&self, pc: &Pc, operations: Vec<Operation>, turn: &Turn) -> Result<Elevated> {
+        elevate::run(pc, operations, turn, &[ELEVATED_STEP])
+    }
+
+    fn wait_for_earlier(&self, say: &dyn Fn(&str)) -> Result<()> {
+        elevate::wait_for_earlier(&self.user_sid, say)
+    }
+
+    fn is_at_work(&self) -> Result<bool> {
+        elevate::is_at_work(&self.user_sid)
     }
 }
 
-struct Nobody;
+pub(crate) struct Nobody;
 
 impl Administrator for Nobody {
-    fn run(&self, pc: &Pc, operations: Vec<Operation>) -> Result<Elevated> {
-        elevate::decline(pc, operations)
+    fn run(&self, pc: &Pc, operations: Vec<Operation>, turn: &Turn) -> Result<Elevated> {
+        elevate::decline(pc, operations, turn)
+    }
+
+    fn wait_for_earlier(&self, _: &dyn Fn(&str)) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_at_work(&self) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -73,7 +91,9 @@ impl Environment {
             }
             None => {
                 let local = var("LOCALAPPDATA").context("LOCALAPPDATA isn't set")?;
-                (Path::new(&local).join("nix-win"), Box::new(ByPrompt))
+                let user_sid = pc.user_sid.clone();
+                let by_prompt = ByPrompt { user_sid };
+                (Path::new(&local).join("nix-win"), Box::new(by_prompt))
             }
         };
         Ok(Self {
@@ -232,7 +252,7 @@ impl<'a> Session<'a> {
     /// Build, and compare the plan with this PC.
     pub fn check(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let path = self.build(flake)?;
-        self.changes(&self.environment.state.read()?, &self.wanted(&path)?, false)?;
+        self.changes(&self.look()?, &self.wanted(&path)?, false)?;
         self.say_package_problems(&path)?;
         Ok(path)
     }
@@ -245,6 +265,26 @@ impl<'a> Session<'a> {
             apps: self.environment.apps.as_deref(),
             say: self.say,
         }
+    }
+
+    /// The state, for a command that changes nothing. It waits for nobody, and says when what it
+    /// shows may change.
+    pub(crate) fn look(&self) -> Result<State> {
+        let environment = &self.environment;
+        if environment.state.is_busy()? || environment.administrator.is_at_work()? {
+            (self.say)(
+                "Another win-rebuild is changing this PC, so what follows may be out of date",
+            );
+        }
+        environment.state.read()
+    }
+
+    /// The state to change, once nobody else can change the PC.
+    pub(crate) fn open(&self) -> Result<Open> {
+        let environment = &self.environment;
+        environment
+            .state
+            .open(self.say, &*environment.administrator)
     }
 
     fn plan_of_current(&self, state: &State) -> Result<Option<PathBuf>> {
@@ -287,7 +327,7 @@ impl<'a> Session<'a> {
                 user.name, user.home
             ));
         }
-        let changes = self.changes(&self.environment.state.read()?, &wanted, false)?;
+        let changes = self.changes(&self.look()?, &wanted, false)?;
         let mut part = |title: &str, lines: &str| {
             out.push_str(&format!("{title}\n"));
             out.push_str(&match lines.trim() {
@@ -317,14 +357,14 @@ impl<'a> Session<'a> {
     /// Bring this PC to the config. Tells whether all of it worked.
     pub fn switch(&self, flake: &FlakeRef, force: bool) -> Result<bool> {
         let built = Built::read(&self.write_plan(flake)?)?;
-        let mut open = self.environment.state.open(self.say)?;
+        let mut open = self.open()?;
         self.switch_to(&mut open, &built, Target::Config, force)
     }
 
     /// Bring this PC back to an older generation, or without a number to the one before.
     pub fn switch_generation(&self, number: Option<u64>, force: bool) -> Result<bool> {
         let store = &self.environment.state;
-        let mut open = store.open(self.say)?;
+        let mut open = self.open()?;
         let number = match number {
             Some(number) => number,
             None => open.state.before_current()?,

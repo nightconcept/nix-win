@@ -1,14 +1,17 @@
 //! What nix-win remembers about this PC between two runs.
 
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use nix_win_system::elevate::{Turn, is_taken};
 use nix_win_system::{Record, Setting};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::switch::Administrator;
 
 const VERSION: u64 = 1;
 
@@ -139,8 +142,9 @@ pub fn now() -> u64 {
     since.map_or(0, |since| since.as_secs())
 }
 
-/// Where a state is written. Tests keep it in memory.
+/// Where a state is kept. Tests have it in memory.
 pub trait Disk {
+    fn load(&self) -> Result<State>;
     fn save(&self, state: &str) -> Result<()>;
     /// Keep a copy of something that is about to be replaced. Gives the path of the copy.
     fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf>;
@@ -157,12 +161,7 @@ pub struct Open {
     pub state: State,
     saved: String,
     disk: Box<dyn Disk>,
-}
-
-struct Locked {
-    folder: PathBuf,
-    // Windows gives it back when the process ends, however that happens.
-    _lock: File,
+    pub(crate) turn: Turn,
 }
 
 impl Store {
@@ -190,35 +189,21 @@ impl Store {
     }
 
     /// The state to change. Waits for another run of this user, and says so.
-    pub fn open(&self, say: &dyn Fn(&str)) -> Result<Open> {
-        let path = self.folder.join("lock");
-        let lock = || -> std::io::Result<File> {
-            std::fs::create_dir_all(&self.folder)?;
-            let file = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)?;
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => {
-                    say("Waiting for another win-rebuild to finish");
-                    file.lock()?;
-                }
-                Err(TryLockError::Error(e)) => return Err(e),
-            }
-            Ok(file)
-        };
-        let lock = lock().with_context(|| format!("failed to lock {}", path.display()))?;
-        let disk = Locked {
-            folder: self.folder.clone(),
-            _lock: lock,
-        };
-        Open::new(self.read()?, Box::new(disk))
+    pub fn open(&self, say: &dyn Fn(&str), administrator: &dyn Administrator) -> Result<Open> {
+        Open::new(&self.folder, Box::new(self.clone()), administrator, say)
+    }
+
+    /// Whether another run may be changing the PC and the state now.
+    pub fn is_busy(&self) -> Result<bool> {
+        is_taken(&self.folder)
     }
 }
 
-impl Disk for Locked {
+impl Disk for Store {
+    fn load(&self) -> Result<State> {
+        self.read()
+    }
+
     fn save(&self, state: &str) -> Result<()> {
         let path = self.folder.join("state.json");
         let write = || -> Result<()> {
@@ -276,11 +261,22 @@ impl Disk for Locked {
 }
 
 impl Open {
-    pub fn new(state: State, disk: Box<dyn Disk>) -> Result<Self> {
+    /// Take the turn of this user, with its lock in `folder`. Read the state only once nobody else
+    /// can change it or the PC.
+    pub fn new(
+        folder: &Path,
+        disk: Box<dyn Disk>,
+        administrator: &dyn Administrator,
+        say: &dyn Fn(&str),
+    ) -> Result<Self> {
+        let turn = Turn::take(folder, say)?;
+        administrator.wait_for_earlier(say)?;
+        let state = disk.load()?;
         Ok(Self {
             saved: serde_json::to_string(&state)?,
             state,
             disk,
+            turn,
         })
     }
 
@@ -306,6 +302,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::commands::Nobody;
 
     fn state(runs: &[(u64, bool)]) -> State {
         let runs = runs.iter().enumerate().map(|(at, (generation, done))| Run {
@@ -348,7 +345,7 @@ mod tests {
         let store = Store::new(temp.path().join("state"));
         assert_eq!(store.read().unwrap(), State::default());
         let say = |text: &str| panic!("{text}");
-        let mut open = store.open(&say).unwrap();
+        let mut open = store.open(&say, &Nobody).unwrap();
         open.save().unwrap();
         let path = temp.path().join("state/state.json");
         assert!(!path.exists(), "nothing changed");
@@ -371,7 +368,7 @@ mod tests {
             String::new(),
         ] {
             std::fs::write(&path, &damaged).unwrap();
-            assert!(store.open(&say).is_err());
+            assert!(store.open(&say, &Nobody).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
         }
     }
@@ -380,13 +377,15 @@ mod tests {
     fn a_second_run_waits_and_then_sees_what_the_first_one_saved() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().to_path_buf());
-        let mut first = store.open(&|_| panic!("nothing to wait for")).unwrap();
+        let mut first = store
+            .open(&|_| panic!("nothing to wait for"), &Nobody)
+            .unwrap();
         let (send, events) = mpsc::channel();
         std::thread::scope(|scope| {
             let store = store.clone();
             scope.spawn(move || {
                 let said = |_: &str| send.send(None).unwrap();
-                let second = store.open(&said).unwrap();
+                let second = store.open(&said, &Nobody).unwrap();
                 send.send(second.state.current).unwrap();
             });
             assert_eq!(events.recv().unwrap(), None);
