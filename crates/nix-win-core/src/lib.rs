@@ -9,6 +9,7 @@ pub mod packages;
 pub mod plan;
 pub mod render;
 pub mod run_lock;
+pub mod wanted;
 
 pub mod redact {
     pub use nix_win_packages::redact;

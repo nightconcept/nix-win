@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use nix_win_system::{Contents as Bytes, OwnFile, Setting};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Applier, Comparison, Prepare};
-use crate::plan::Entry;
+use super::{Applier, Own, Prepare};
+use crate::plan::{self, Entry};
 use crate::render::{Format, render};
 
 pub struct FileApplier;
@@ -150,30 +150,6 @@ fn planned_entry(entry: &Entry, path: String, contents: PlannedContents) -> Resu
     })
 }
 
-fn wanted(entry: &Entry, plan_dir: &Path) -> Result<(PathBuf, Vec<u8>)> {
-    let Planned { path, contents } = planned(entry)?;
-    let bytes = match contents {
-        PlannedContents::Text(text) => text.into_bytes(),
-        PlannedContents::Sha256(hash) => {
-            let copy = plan_dir.join("files").join(hash);
-            std::fs::read(&copy).with_context(|| format!("failed to read {}", copy.display()))?
-        }
-    };
-    Ok((PathBuf::from(path), bytes))
-}
-
-fn write_whole(path: &Path, contents: &[u8]) -> Result<()> {
-    let folder = path.parent().context("the file has no folder")?;
-    std::fs::create_dir_all(folder)
-        .with_context(|| format!("failed to make {}", folder.display()))?;
-    let mut file = tempfile::NamedTempFile::new_in(folder)
-        .with_context(|| format!("failed to write to {}", folder.display()))?;
-    std::io::Write::write_all(&mut file, contents)?;
-    file.persist(path)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
-}
-
 impl Applier for FileApplier {
     fn kind(&self) -> &'static str {
         "file"
@@ -223,36 +199,21 @@ impl Applier for FileApplier {
         }))
     }
 
-    fn read(&self, entry: &Entry) -> Result<Value> {
-        let path = planned(entry)?.path;
-        match std::fs::read(&path) {
-            Ok(contents) => Ok(json!({ "base64": STANDARD.encode(contents) })),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-            Err(e) => Err(e).with_context(|| format!("failed to read {path}")),
+    fn own(&self, entry: &Entry, plan_dir: &Path) -> Result<Own> {
+        let Planned { path, contents } = planned(entry)?;
+        if needs_admin(&path) {
+            return Ok(Own::NotApplied(format!(
+                "write {path}, which needs an administrator"
+            )));
         }
-    }
-
-    fn compare(&self, entry: &Entry, live: &Value, plan_dir: &Path) -> Result<Comparison> {
-        let (path, contents) = wanted(entry, plan_dir)?;
-        Ok(match live["base64"].as_str() {
-            Some(text) if text == STANDARD.encode(contents) => Comparison::Same,
-            Some(_) => Comparison::Differs(format!("replace the file {}", path.display())),
-            None => Comparison::Differs(format!("make the file {}", path.display())),
-        })
-    }
-
-    fn apply(&self, entry: &Entry, plan_dir: &Path) -> Result<()> {
-        let (path, contents) = wanted(entry, plan_dir)?;
-        write_whole(&path, &contents)
-    }
-
-    fn undo(&self, entry: &Entry, original: &Value) -> Result<()> {
-        let path = PathBuf::from(planned(entry)?.path);
-        match original["base64"].as_str() {
-            Some(text) => write_whole(&path, &STANDARD.decode(text)?),
-            None => std::fs::remove_file(&path)
-                .with_context(|| format!("failed to remove {}", path.display())),
-        }
+        let contents = match contents {
+            PlannedContents::Text(text) => text.into_bytes(),
+            PlannedContents::Sha256(hash) => plan::kept_file(plan_dir, &hash)?,
+        };
+        Ok(Own::Setting(Setting::File(OwnFile {
+            path: path.into(),
+            contents: Bytes(contents),
+        })))
     }
 }
 
@@ -367,32 +328,38 @@ mod tests {
     }
 
     #[test]
-    fn a_file_outside_the_profile_is_applied_and_undone() {
+    fn a_file_outside_the_profile_is_ours() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub").join("f");
-        let target = path.to_str().unwrap().replace('\\', "/");
-        let (entries, _) =
-            prepared(json!({ "path": target, "contents": { "text": "new" } })).unwrap();
-        let entry = &entries[0];
-        let applier = FileApplier;
-        assert_eq!(applier.pc_change(entry, dir.path()).unwrap(), None);
-        let compare = || {
-            let live = applier.read(entry).unwrap();
-            applier.compare(entry, &live, dir.path()).unwrap()
+        let own = |path: &str, contents: Value| {
+            let (entries, prepare) =
+                prepared(json!({ "path": path, "contents": contents })).unwrap();
+            std::fs::create_dir_all(dir.path().join("files")).unwrap();
+            for (hash, bytes) in &prepare.files {
+                std::fs::write(dir.path().join("files").join(hash), bytes).unwrap();
+            }
+            assert_eq!(
+                FileApplier.pc_change(&entries[0], dir.path()).unwrap(),
+                None
+            );
+            FileApplier.own(&entries[0], dir.path())
         };
-
-        let nothing = applier.read(entry).unwrap();
-        assert!(matches!(compare(), Comparison::Differs(text) if text.starts_with("make")));
-        applier.apply(entry, dir.path()).unwrap();
-        assert_eq!(compare(), Comparison::Same);
-        applier.undo(entry, &nothing).unwrap();
-        assert!(!path.exists());
-
-        std::fs::write(&path, [0, 159]).unwrap();
-        let old = applier.read(entry).unwrap();
-        assert!(matches!(compare(), Comparison::Differs(text) if text.starts_with("replace")));
-        applier.apply(entry, dir.path()).unwrap();
-        applier.undo(entry, &old).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), [0, 159]);
+        let file = |bytes: &[u8]| {
+            Own::Setting(Setting::File(OwnFile {
+                path: "D:/x/f".into(),
+                contents: Bytes(bytes.to_vec()),
+            }))
+        };
+        assert_eq!(
+            own("D:/x/f", json!({ "text": "new" })).unwrap(),
+            file(b"new")
+        );
+        let source = dir.path().join("source");
+        std::fs::write(&source, [0, 159]).unwrap();
+        let source = json!({ "source": source });
+        assert_eq!(own("D:/x/f", source.clone()).unwrap(), file(&[0, 159]));
+        assert!(matches!(
+            own("C:/Windows/f", source).unwrap(),
+            Own::NotApplied(text) if text.contains("C:/Windows/f")
+        ));
     }
 }

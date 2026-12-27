@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nix_win_packages::SystemRunner;
+use nix_win_system::{Comparison, Pc};
 use serde_json::Value;
 
 use crate::flake::{self, FlakeRef};
-use crate::kinds::{Appliers, Comparison};
+use crate::kinds::Appliers;
 use crate::nova::{NovaNix, OVERRIDE};
-use crate::packages::{self, Goal, Packages, Updated, Wanted};
-use crate::plan::{Built, Entry, Plan, pc_file};
+use crate::packages::{self, Goal, Packages, Updated};
+use crate::plan::{Built, Plan, pc_file};
 use crate::run_lock::{Held, RunLock};
+use crate::wanted::Wanted;
 
 /// Names another cache folder, for tests and development.
 pub const CACHE_OVERRIDE: &str = "NIX_WIN_CACHE";
@@ -26,6 +28,7 @@ pub struct Environment {
     pub profile: Option<PathBuf>,
     /// Show every step that led to an evaluation error.
     pub show_trace: bool,
+    pub pc: Pc,
 }
 
 impl Environment {
@@ -46,6 +49,7 @@ impl Environment {
                 .into_owned(),
             profile: var("USERPROFILE").map(PathBuf::from),
             show_trace: false,
+            pc: Pc::live()?,
         })
     }
 }
@@ -78,7 +82,7 @@ impl<'a> Session<'a> {
     /// Evaluate the config and write its plan. Gives the plan's path.
     pub fn build(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let path = self.write_plan(flake)?;
-        let not_applied = self.not_applied(&path)?;
+        let not_applied = self.wanted(&path)?.not_applied;
         if !not_applied.is_empty() {
             let list = indented(&not_applied.join("\n"));
             (self.say)(&format!("{NOT_APPLIED}\n{}", list.trim_end()));
@@ -108,7 +112,7 @@ impl<'a> Session<'a> {
         let path = self.build(flake)?;
         self.pc_changes(&path)?;
         self.own_changes(&path)?;
-        let wanted = Wanted::of_plan(&Plan::read(&path)?)?;
+        let wanted = packages::Wanted::of_plan(&Plan::read(&path)?)?;
         if !wanted.counts().is_empty() {
             let changes = self.with_packages(|packages| packages.compare(&wanted, Goal::Switch))?;
             for problem in changes.problems() {
@@ -154,7 +158,7 @@ impl<'a> Session<'a> {
         out.push_str(&indented(&self.pc_changes(&path)?));
 
         let changes = self.own_changes(&path)?;
-        let not_applied = self.not_applied(&path)?;
+        let not_applied = self.wanted(&path)?.not_applied;
         out.push_str("\nEverything else, by win-rebuild:\n");
         out.push_str(&match changes.as_slice() {
             [] => "  no changes\n".to_string(),
@@ -164,11 +168,11 @@ impl<'a> Session<'a> {
             out.push_str(&format!("\n{NOT_APPLIED}\n"));
             out.push_str(&indented(&not_applied.join("\n")));
         }
-        out.push_str(&self.package_changes(&Wanted::of_plan(&plan)?)?);
+        out.push_str(&self.package_changes(&packages::Wanted::of_plan(&plan)?)?);
         Ok(out)
     }
 
-    fn package_changes(&self, wanted: &Wanted) -> Result<String> {
+    fn package_changes(&self, wanted: &packages::Wanted) -> Result<String> {
         let counts = wanted.counts();
         if counts.is_empty() {
             return Ok(String::new());
@@ -209,45 +213,29 @@ impl<'a> Session<'a> {
         Ok(format!("{text}{errors}"))
     }
 
-    /// The entries win-rebuild applies one by one.
-    fn single_entries<'p>(&self, plan: &'p Plan, dir: &Path) -> Result<Vec<&'p Entry>> {
-        let mut entries = plan.own_part(&self.appliers, dir)?;
-        entries.retain(|entry| !packages::KINDS.contains(&entry.kind.as_str()));
-        Ok(entries)
+    fn wanted(&self, plan: &Path) -> Result<Wanted> {
+        Wanted::read(plan, &self.appliers, &self.environment.pc)
     }
 
-    /// What the plan has that no applier can apply yet. Doesn't look at the PC.
-    fn not_applied(&self, path: &Path) -> Result<Vec<String>> {
-        let plan = Plan::read(path)?;
-        let dir = path.parent().context("the plan has no folder")?;
-        let mut found = Vec::new();
-        for entry in self.single_entries(&plan, dir)? {
-            let applier = self.appliers.get(&entry.kind)?;
-            if let Ok(Comparison::NotApplied(text)) = applier.compare(entry, &Value::Null, dir) {
-                found.push(format!("{text} ({})", entry.option));
-            }
-        }
-        Ok(found)
-    }
-
-    fn own_changes(&self, path: &Path) -> Result<Vec<String>> {
-        let plan = Plan::read(path)?;
-        let dir = path.parent().context("the plan has no folder")?;
+    fn own_changes(&self, plan: &Path) -> Result<Vec<String>> {
+        let pc = &self.environment.pc;
         let mut changes = Vec::new();
-        for entry in self.single_entries(&plan, dir)? {
-            let applier = self.appliers.get(&entry.kind)?;
-            let comparison = applier
-                .read(entry)
-                .and_then(|live| applier.compare(entry, &live, dir))
-                .with_context(|| entry.option.clone())?;
-            let admin = if entry.needs_admin {
+        for want in self.wanted(plan)?.settings {
+            let setting = &want.setting;
+            let comparison = setting
+                .read(pc)
+                .and_then(|live| setting.compare(&live))
+                .with_context(|| want.option.clone())?;
+            let text = match comparison {
+                Comparison::Differs(text) | Comparison::Runs(text) => text,
+                Comparison::Same | Comparison::NotHere(_) => continue,
+            };
+            let admin = if setting.needs_admin() {
                 ", as administrator"
             } else {
                 ""
             };
-            if let Comparison::Differs(text) = comparison {
-                changes.push(format!("{text}{admin} ({})", entry.option));
-            }
+            changes.push(format!("{text}{admin} ({})", want.option));
         }
         Ok(changes)
     }
@@ -275,6 +263,7 @@ mod tests {
             computer: "pc".into(),
             profile: None,
             show_trace: false,
+            pc: nix_win_system::testing::FakePc::default().pc(),
         };
         let say = |text: &str| panic!("{text}");
         let session = Session::new(environment, Appliers::standard(), &say).unwrap();

@@ -1,16 +1,13 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Deserialize;
-use serde_json::Value;
 
-use super::{Applier, Comparison, Prepare};
+use super::{Applier, Own, Prepare};
 use crate::plan::Entry;
 
 /// Extensions of VS Code and the editors made from it.
 pub struct EditorExtensionApplier;
-
-const REFUSAL: &str = "installing editor extensions is not implemented yet in this win-rebuild";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,27 +43,15 @@ impl Applier for EditorExtensionApplier {
         Ok(format!("{id} in the profile {profile} of {editor}"))
     }
 
-    fn read(&self, _: &Entry) -> Result<Value> {
-        Ok(Value::Null)
-    }
-
-    fn compare(&self, entry: &Entry, _: &Value, _: &Path) -> Result<Comparison> {
+    fn own(&self, entry: &Entry, _: &Path) -> Result<Own> {
         let Extension {
             editor,
             id,
             version,
             ..
         } = extension(entry)?;
-        Ok(Comparison::NotApplied(format!(
+        Ok(Own::NotApplied(format!(
             "install the {editor} extension {id} {version}"
         )))
-    }
-
-    fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
-        bail!(REFUSAL)
-    }
-
-    fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
-        bail!(REFUSAL)
     }
 }

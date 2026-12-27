@@ -1,25 +1,11 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use serde_json::Value;
 
-use super::{Applier, Comparison, Prepare};
+use super::{Applier, Own, Prepare};
 use crate::plan::Entry;
 
-pub const KINDS: &[&str] = &[
-    "activationScript",
-    "fileManager",
-    "hibernate",
-    "machinePathEntry",
-    "machineVariable",
-    "optionalFeature",
-    "registry",
-    "removeApp",
-    "scheduledTask",
-    "service",
-    "startup",
-    "taskbar",
-];
+pub const KINDS: &[&str] = &["fileManager", "startup", "taskbar"];
 
 pub struct NotYet(pub &'static str);
 
@@ -42,19 +28,7 @@ impl Applier for NotYet {
         self.refuse()
     }
 
-    fn read(&self, _: &Entry) -> Result<Value> {
-        self.refuse()
-    }
-
-    fn compare(&self, _: &Entry, _: &Value, _: &Path) -> Result<Comparison> {
-        self.refuse()
-    }
-
-    fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
-        self.refuse()
-    }
-
-    fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
+    fn own(&self, _: &Entry, _: &Path) -> Result<Own> {
         self.refuse()
     }
 }

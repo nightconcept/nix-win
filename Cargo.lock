@@ -552,6 +552,7 @@ dependencies = [
  "flate2",
  "lzma-rs",
  "nix-win-packages",
+ "nix-win-system",
  "ruzstd",
  "serde",
  "serde_json",

@@ -26,6 +26,7 @@ in
       value = {
         inherit name;
         inherit (script) text;
+        admin = true;
       };
     }
   ) (lib.filterAttrs (_: script: script.text != "") config.system.activationScripts);

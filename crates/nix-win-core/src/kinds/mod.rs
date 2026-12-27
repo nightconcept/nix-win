@@ -5,19 +5,18 @@ mod file;
 mod not_yet;
 mod package;
 mod session;
+mod setting;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use nix_win_system::Setting;
 use serde_json::Value;
 
 use crate::plan::Entry;
 
-/// How one kind of entry is read, compared, applied and undone.
-///
-/// `prepare`, `target` and `pc_change` make the plan and don't look at the PC. The rest does, and
-/// is only called for entries that `pc_change` leaves to win-rebuild.
+/// How the entries of one kind become a plan and what a switch applies. None of it looks at the PC.
 pub trait Applier: Send + Sync {
     /// The `kind` of the entries, as `lib.nixWin.entry` has it.
     fn kind(&self) -> &'static str;
@@ -34,25 +33,21 @@ pub trait Applier: Send + Sync {
         Ok(None)
     }
 
-    /// What the PC has now, in a form that a generation can record and `undo` can put back.
-    fn read(&self, entry: &Entry) -> Result<Value>;
-
-    /// Doesn't look at the PC. `build` gives null for `live`, to find what is `NotApplied`.
-    fn compare(&self, entry: &Entry, live: &Value, plan_dir: &Path) -> Result<Comparison>;
-
-    fn apply(&self, entry: &Entry, plan_dir: &Path) -> Result<()>;
-
-    /// Put back what `read` gave before nix-win first applied the entry.
-    fn undo(&self, entry: &Entry, original: &Value) -> Result<()>;
+    /// The entry as what win-rebuild applies itself. Only for entries that `pc_change` leaves to it.
+    fn own(&self, entry: &Entry, plan_dir: &Path) -> Result<Own>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Comparison {
-    Same,
-    /// What applying the entry would do, in a few words.
-    Differs(String),
-    /// The plan carries the entry, and this version can't apply it.
+/// What becomes of an entry that nova-nix doesn't apply.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Own {
+    /// The switch reads, compares, applies and undoes every kind through this one type. Its record
+    /// is what a kill, a rollback and `restore` are recovered from.
+    Setting(Setting),
+    /// This version can't apply it. What applying it would do, in a few words.
     NotApplied(String),
+    /// An app. What happens to one depends on all of them, so `packages` compares and applies them
+    /// together.
+    App,
 }
 
 /// What `prepare` may use and add to.
@@ -90,6 +85,9 @@ impl Appliers {
         for kind in not_yet::KINDS {
             appliers.register(Box::new(not_yet::NotYet(kind)));
         }
+        for kind in setting::KINDS {
+            appliers.register(Box::new(setting::SettingApplier(kind)));
+        }
         appliers.register(Box::new(file::FileApplier));
         appliers.register(Box::new(session::VariableApplier));
         appliers.register(Box::new(session::PathEntryApplier));
@@ -121,23 +119,23 @@ mod tests {
     fn a_registered_applier_replaces_the_one_before_it() {
         let mut appliers = Appliers::standard();
         let entry = Entry {
-            kind: "service".into(),
+            kind: "startup".into(),
             level: crate::plan::Level::System,
-            option: "services.x".into(),
-            needs_admin: true,
+            option: "startup.x".into(),
+            needs_admin: false,
             value: Value::Null,
         };
-        let refused = appliers.get("service").unwrap();
+        let refused = appliers.get("startup").unwrap();
         assert!(
             refused
                 .prepare(entry.clone(), &mut Prepare::default())
                 .is_err()
         );
 
-        struct Service;
-        impl Applier for Service {
+        struct Startup;
+        impl Applier for Startup {
             fn kind(&self) -> &'static str {
-                "service"
+                "startup"
             }
             fn prepare(&self, entry: Entry, _: &mut Prepare) -> Result<Vec<Entry>> {
                 Ok(vec![entry])
@@ -145,21 +143,12 @@ mod tests {
             fn target(&self, _: &Entry) -> Result<String> {
                 Ok("x".into())
             }
-            fn read(&self, _: &Entry) -> Result<Value> {
-                Ok(Value::Null)
-            }
-            fn compare(&self, _: &Entry, _: &Value, _: &Path) -> Result<Comparison> {
-                Ok(Comparison::Same)
-            }
-            fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
-                Ok(())
-            }
-            fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
-                Ok(())
+            fn own(&self, _: &Entry, _: &Path) -> Result<Own> {
+                Ok(Own::NotApplied("x".into()))
             }
         }
-        appliers.register(Box::new(Service));
-        let taken = appliers.get("service").unwrap();
+        appliers.register(Box::new(Startup));
+        let taken = appliers.get("startup").unwrap();
         assert!(taken.prepare(entry, &mut Prepare::default()).is_ok());
     }
 }

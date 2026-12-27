@@ -14,7 +14,7 @@ in
     lib.nixWin.entry {
       kind = "activationScript";
       option = [ "windows" "activation" name ];
-      value = { inherit name text; };
+      value = { inherit name text; admin = false; };
     }
   ) config.windows.activation;
 }

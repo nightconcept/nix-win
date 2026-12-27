@@ -1,19 +1,12 @@
 use std::path::Path;
 
-use anyhow::{Result, bail};
-use serde_json::Value;
+use anyhow::Result;
 
-use super::{Applier, Comparison, Prepare};
+use super::{Applier, Own, Prepare};
 use crate::plan::Entry;
 
 /// The kinds of [`crate::packages`], which reads and applies them. This only lets them into a plan.
 pub struct PackageApplier(pub &'static str);
-
-impl PackageApplier {
-    fn refuse<T>(&self) -> Result<T> {
-        bail!("{} entries are applied together, by `packages`", self.0)
-    }
-}
 
 impl Applier for PackageApplier {
     fn kind(&self) -> &'static str {
@@ -29,19 +22,7 @@ impl Applier for PackageApplier {
         Ok(entry.value.to_string())
     }
 
-    fn read(&self, _: &Entry) -> Result<Value> {
-        self.refuse()
-    }
-
-    fn compare(&self, _: &Entry, _: &Value, _: &Path) -> Result<Comparison> {
-        self.refuse()
-    }
-
-    fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
-        self.refuse()
-    }
-
-    fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
-        self.refuse()
+    fn own(&self, _: &Entry, _: &Path) -> Result<Own> {
+        Ok(Own::App)
     }
 }

@@ -235,6 +235,20 @@ impl Built {
     }
 }
 
+/// One of the files a plan keeps a copy of. Refused when it isn't the one that the plan names.
+pub fn kept_file(plan_dir: &Path, sha256: &str) -> Result<Vec<u8>> {
+    let path = plan_dir.join(FILES).join(sha256);
+    let contents =
+        std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    if format!("{:x}", Sha256::digest(&contents)) != sha256 {
+        bail!(
+            "{} isn't the file that the plan was made with",
+            path.display()
+        );
+    }
+    Ok(contents)
+}
+
 impl Plan {
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -420,17 +434,8 @@ mod tests {
         fn pc_change(&self, _: &Entry, _: &Path) -> Result<Option<Value>> {
             Ok(self.by_nova_nix.then(|| json!({ "kind": "service" })))
         }
-        fn read(&self, _: &Entry) -> Result<Value> {
-            Ok(Value::Null)
-        }
-        fn compare(&self, _: &Entry, _: &Value, _: &Path) -> Result<crate::kinds::Comparison> {
-            Ok(crate::kinds::Comparison::Same)
-        }
-        fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
-            Ok(())
-        }
-        fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
-            Ok(())
+        fn own(&self, _: &Entry, _: &Path) -> Result<crate::kinds::Own> {
+            Ok(crate::kinds::Own::NotApplied("x".into()))
         }
     }
 
@@ -497,7 +502,7 @@ mod tests {
     #[test]
     fn every_problem_is_reported_at_once() {
         let mut value = evaluated(json!([
-            entry("service", "services.x", json!({})),
+            entry("startup", "startup.x", json!({})),
             entry("nonsense", "odd", json!({})),
             entry(
                 "variable",
@@ -509,7 +514,7 @@ mod tests {
         let text = error(value);
         for part in [
             "from nix",
-            "services.x: not implemented yet",
+            "startup.x: not implemented yet",
             "odd: ",
             "sessionVariables.PATH: ",
         ] {

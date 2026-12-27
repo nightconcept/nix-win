@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Applier, Comparison, Prepare};
+use super::{Applier, Own, Prepare};
 use crate::plan::Entry;
 
 pub struct VariableApplier;
@@ -108,19 +108,7 @@ impl Applier for VariableApplier {
         })))
     }
 
-    fn read(&self, _: &Entry) -> Result<Value> {
-        by_nova_nix()
-    }
-
-    fn compare(&self, _: &Entry, _: &Value, _: &Path) -> Result<Comparison> {
-        by_nova_nix()
-    }
-
-    fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
-        by_nova_nix()
-    }
-
-    fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
+    fn own(&self, _: &Entry, _: &Path) -> Result<Own> {
         by_nova_nix()
     }
 }
@@ -152,19 +140,7 @@ impl Applier for PathEntryApplier {
         ))
     }
 
-    fn read(&self, _: &Entry) -> Result<Value> {
-        by_nova_nix()
-    }
-
-    fn compare(&self, _: &Entry, _: &Value, _: &Path) -> Result<Comparison> {
-        by_nova_nix()
-    }
-
-    fn apply(&self, _: &Entry, _: &Path) -> Result<()> {
-        by_nova_nix()
-    }
-
-    fn undo(&self, _: &Entry, _: &Value) -> Result<()> {
+    fn own(&self, _: &Entry, _: &Path) -> Result<Own> {
         by_nova_nix()
     }
 }
