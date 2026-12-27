@@ -134,10 +134,19 @@ and `Packages` compares and applies them. `kinds/package.rs` only lets their ent
 - **Planned, seen or unknown.** What a run plans, and what can't be read, never counts as what is on the PC. npm is
   unknown until Scoop has installed Node, so a dry run lists no removals for it.
 - **Rollback.** `apply` gives an `AppRecord` of the apps that came and went, to keep with the generation. A rollback
-  gets the records since the older generation, and removes only what nix-win was seen to install in that time: an
-  app that was missing right before its own install ran, by a read that would have shown it, and there right
-  after. `AppRecord::note_installed` has that rule. A rollback leaves and names an app of which that isn't known,
-  such as after a killed run or a failed read, and one that winget installed beside another.
+  gets the records since the older generation, and removes only what nix-win was seen to install in that time.
+  For Scoop and npm that is an app that was missing right before its own install ran, by a read that would have
+  shown it, and there right after (`AppRecord::note_installed`). A rollback leaves and names an app of which
+  that isn't known, such as after a killed run or a failed read, and one that winget installed beside another.
+- **Whose a winget app is.** winget can miss an app that is installed until it runs that app's installer over it.
+  So `winget/windows.rs` reads Windows' own lists right before and after each install: the Uninstall keys and
+  the Store apps. An app is nix-win's only when its entry is new, no other entry went, and none from before has
+  the same folder or a name that may be the same. winget only says which entry an id has. Any doubt leaves the
+  app: a list that can't be read, a restart, a killed run, or a record without this proof.
+  - Too careful: a dependency that replaces its older entry during an install makes that app count as in doubt.
+  - Not seen: a copy in no list, such as an unpacked one; an app that comes by hand while an install runs; and
+    one that was removed and installed again by hand while no switch looked. A font has no entry, so it always
+    stays. An app that came beside another is named only if winget has an id for it by the end of the run.
 - **Scoop's downloads.** A cached file saves a download only if it has the hash of the locked manifest. An app
   without a download for this PC is a problem in the plan. A need named with its bucket moves the app there.
 - **The lock.** A `Session` has one `RunLock`. A command takes it with `hold_lock`, and can then call others.
