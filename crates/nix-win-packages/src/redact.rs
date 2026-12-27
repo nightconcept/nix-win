@@ -12,11 +12,9 @@ pub fn redact(text: &str) -> String {
             .unwrap_or(after.len());
         let (url, tail) = after.split_at(end);
         let host_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-        // A password may hold a slash that was not escaped, so look for the last @ too.
-        let user_end = url[..host_end].rfind('@').or_else(|| {
-            let at = url.rfind('@')?;
-            url[..at].contains(':').then_some(at)
-        });
+        // A password may hold an @ or a slash that was not escaped, so the last @ counts first.
+        let last = url.rfind('@').filter(|&at| url[..at].contains(':'));
+        let user_end = last.or_else(|| url[..host_end].rfind('@'));
         let shown = user_end.map_or(url, |at| &url[at + 1..]);
         match shown.split_once('?') {
             Some((path, _)) => {
@@ -43,6 +41,8 @@ mod tests {
         );
         assert_eq!(redact("https://token@h/x"), "https://h/x");
         assert_eq!(redact("https://me:a/b@h/x"), "https://h/x");
+        assert_eq!(redact("https://me:p@ss/word@h/x"), "https://h/x");
+        assert_eq!(redact("https://token@h/x@y"), "https://h/x@y");
         assert_eq!(redact("https://h/x?access_token=abc y"), "https://h/x?… y");
     }
 
