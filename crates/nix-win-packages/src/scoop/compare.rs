@@ -297,12 +297,12 @@ impl<'a> Walk<'a> {
     }
 
     fn why_no_download(&self, key: &str, action: &Action, manifest: &Manifest) -> Option<String> {
-        let urls = match self.observed.downloads(key, action, manifest) {
-            Ok((_, urls)) => urls,
+        let files = match self.observed.downloads(key, action, manifest) {
+            Ok((_, files)) => files,
             Err(error) => return Some(error.to_string()),
         };
         let mut hosts = self.observed.without_token.iter();
-        let host = hosts.find(|host| host.serves_any(urls))?;
+        let host = hosts.find(|host| host.serves_any(files))?;
         let file = host.token_file.display();
         Some(format!(
             "its download needs the token in {file}, which doesn't exist"
@@ -772,8 +772,8 @@ mod tests {
         Manifest {
             version: version.into(),
             depends: depends.iter().map(ToString::to_string).collect(),
-            urls: Architecture::ALL
-                .map(|architecture| (architecture, vec!["https://h/x".to_string()]))
+            downloads: Architecture::ALL
+                .map(|architecture| (architecture, vec!["https://h/x".into()]))
                 .into(),
             ..Manifest::default()
         }
@@ -1328,9 +1328,9 @@ mod tests {
     #[test]
     fn a_missing_token_stops_only_what_it_is_needed_for() {
         let private = |version: &str, host: &str| Manifest {
-            urls: BTreeMap::from([(
+            downloads: BTreeMap::from([(
                 Architecture::X64,
-                vec![format!("https://{host}/{version}.zip")],
+                vec![format!("https://{host}/{version}.zip").as_str().into()],
             )]),
             ..manifest(version, &[])
         };
@@ -1403,7 +1403,7 @@ mod tests {
     #[test]
     fn a_version_without_a_download_for_this_pc_is_a_problem_and_no_change() {
         let arm_only = |version: &str| Manifest {
-            urls: BTreeMap::from([(Architecture::Arm64, vec!["https://h/x".to_string()])]),
+            downloads: BTreeMap::from([(Architecture::Arm64, vec!["https://h/x".into()])]),
             ..manifest(version, &[])
         };
         for (version, from) in [

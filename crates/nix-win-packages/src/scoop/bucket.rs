@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::{Architecture, Bucket, Checkout, Manifest, Scoop};
+use super::{Architecture, Bucket, Checkout, Download, Manifest, Scoop};
 use crate::run::{run, run_ok};
 use crate::{Cmd, Output};
 
@@ -281,7 +281,7 @@ impl Manifest {
     pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
         let text = String::from_utf8_lossy(bytes);
         let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-        let generic = strings(&value["url"])?;
+        let version = value["version"].as_str()?;
         let mut scripts = install_scripts(&value)?;
         for (_, architecture) in value["architecture"].as_object().into_iter().flatten() {
             scripts += &install_scripts(architecture)?;
@@ -296,11 +296,31 @@ impl Manifest {
                 Architecture::Arm64 if !knows_arm => Architecture::X64,
                 own => own,
             };
-            let own = strings(&value["architecture"][from.name()]["url"])?;
-            let urls = if own.is_empty() { &generic } else { &own };
-            by_architecture.insert(architecture, urls.clone());
+            // Each has the general one behind it on its own, as in Scoop.
+            let specific = &value["architecture"][from.name()];
+            let field = |name: &str| match &specific[name] {
+                Value::Null => &value[name],
+                own if *own == "" || own.as_array().is_some_and(Vec::is_empty) => &value[name],
+                own => own,
+            };
+            let hashes = if version == "nightly" {
+                Vec::new()
+            } else {
+                hashes(field("hash"))
+            };
+            let urls = strings(field("url"))?;
+            let hash_of = |url: &String| {
+                let at = urls.iter().position(|other| other == url)?;
+                hashes.get(at).filter(|hash| !hash.is_empty()).cloned()
+            };
+            let files = urls.iter().map(|url| Download {
+                url: url.clone(),
+                hash: hash_of(url),
+            });
+            by_architecture.insert(architecture, files.collect::<Vec<_>>());
         }
-        let urls: Vec<_> = by_architecture.values().flatten().collect();
+        let urls = by_architecture.values().flatten().map(|file| &file.url);
+        let urls: Vec<_> = urls.collect();
         let uses = |function: &str| scripts.contains(&format!("{function} "));
         let innosetup = !matches!(value["innosetup"], Value::Null | Value::Bool(false));
         let helpers = [
@@ -316,14 +336,14 @@ impl Manifest {
             ("dark", uses("expand-darkarchive")),
         ];
         Some(Self {
-            version: value["version"].as_str()?.to_string(),
+            version: version.to_string(),
             depends: strings(&value["depends"])?,
             helpers: helpers
                 .iter()
                 .filter(|(_, needed)| *needed)
                 .map(|(helper, _)| helper.to_string())
                 .collect(),
-            urls: by_architecture,
+            downloads: by_architecture,
         })
     }
 }
@@ -334,6 +354,20 @@ fn strings(value: &Value) -> Option<Vec<String>> {
         Value::String(one) => Some(vec![one.clone()]),
         Value::Array(many) => many.iter().map(|v| Some(v.as_str()?.into())).collect(),
         _ => None,
+    }
+}
+
+/// What isn't a text can't be checked, and stays so.
+fn hashes(value: &Value) -> Vec<String> {
+    let text = |hash: &Value| hash.as_str().map_or_else(|| hash.to_string(), Into::into);
+    match value {
+        Value::Null => Vec::new(),
+        Value::Array(many) => many
+            .iter()
+            .filter(|hash| !hash.is_null())
+            .map(text)
+            .collect(),
+        one => vec![text(one)],
     }
 }
 
@@ -382,7 +416,11 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.version, "1.0");
         assert_eq!(manifest.depends, ["main/dep"]);
-        let urls = |manifest: &Manifest| manifest.urls.values().cloned().collect::<Vec<_>>();
+        let urls = |manifest: &Manifest| {
+            let urls = |files: &Vec<Download>| files.iter().map(|f| f.url.clone()).collect();
+            let all = manifest.downloads.values().map(urls);
+            all.collect::<Vec<Vec<_>>>()
+        };
         let two = ["https://b", "https://c"];
         assert_eq!(urls(&manifest), [&["https://a"][..], &two, &two]);
         let arm = Manifest::parse(
@@ -398,6 +436,41 @@ mod tests {
         assert_eq!(Manifest::parse(b"nonsense"), None);
         let odd = br#"{"version":"1.0","depends":{"main":"dep"}}"#;
         assert_eq!(Manifest::parse(odd), None);
+    }
+
+    #[test]
+    fn each_address_has_the_hash_scoop_checks_it_by() {
+        for (version, hash, own, wanted) in [
+            (
+                "1",
+                r#"["a","b"]"#,
+                "null",
+                [Some("a"), Some("b"), Some("a")],
+            ),
+            (
+                "1",
+                r#"["a","b"]"#,
+                r#"["c"]"#,
+                [Some("c"), None, Some("c")],
+            ),
+            (
+                "1",
+                r#"[null,"a",5]"#,
+                "null",
+                [Some("a"), Some("5"), Some("a")],
+            ),
+            ("1", "null", r#""""#, [None; 3]),
+            ("nightly", r#"["a","b"]"#, "null", [None; 3]),
+        ] {
+            let text = format!(
+                r#"{{"version":"{version}","url":["u","v","u"],"hash":{hash},
+                     "architecture":{{"64bit":{{"hash":{own}}}}}}}"#
+            );
+            let manifest = Manifest::parse(text.as_bytes()).unwrap();
+            let files = &manifest.downloads[&Architecture::X64];
+            let hashes: Vec<_> = files.iter().map(|file| file.hash.as_deref()).collect();
+            assert_eq!(hashes, wanted, "{text}");
+        }
     }
 
     #[test]

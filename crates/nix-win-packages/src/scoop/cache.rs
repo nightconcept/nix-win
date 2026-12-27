@@ -1,9 +1,16 @@
 //! What Scoop downloads for an app on this PC, and the names it gives the files in its cache.
 
-use std::path::Path;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
+use anyhow::{Result, bail};
+use md5::Md5;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
+
+use super::Download;
 
 /// The architectures Scoop knows, by the names in its manifests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,12 +75,41 @@ pub(super) fn file_names(app: &str, version: &str, url: &str) -> [String; 2] {
         .map(|address| format!("{app}#{version}#{address}"))
 }
 
-/// Whether the whole file for `url` is there. aria2 writes under the final name, and keeps a file beside it
-/// until it is done.
-pub(super) fn holds(cache: &Path, app: &str, version: &str, url: &str) -> bool {
-    file_names(app, version, url)
-        .iter()
-        .any(|name| cache.join(name).is_file() && !cache.join(format!("{name}.aria2")).exists())
+/// Whether the file that Scoop will take for a download is the locked one, and whole.
+///
+/// Two addresses can have the same readable name, so without a hash to check, only the other name counts.
+/// aria2 writes under the final name, and keeps a file beside it until it is done.
+pub(super) fn holds(cache: &Path, app: &str, version: &str, file: &Download) -> bool {
+    let [readable, hashed] = file_names(app, version, &file.url).map(|name| cache.join(name));
+    let is_readable = readable.exists();
+    let taken = if is_readable { readable } else { hashed };
+    let mut partial = taken.clone().into_os_string();
+    partial.push(".aria2");
+    if !taken.is_file() || PathBuf::from(partial).exists() {
+        return false;
+    }
+    match &file.hash {
+        Some(hash) => has_hash(&taken, hash).unwrap_or(false),
+        None => !is_readable,
+    }
+}
+
+fn has_hash(file: &Path, hash: &str) -> Result<bool> {
+    fn digest<D: Digest + Write>(file: &Path) -> std::io::Result<String> {
+        let mut digest = D::new();
+        std::io::copy(&mut File::open(file)?, &mut digest)?;
+        let bytes = digest.finalize();
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+    let (algorithm, wanted) = hash.split_once(':').unwrap_or(("sha256", hash));
+    let found = match algorithm.to_ascii_lowercase().as_str() {
+        "md5" => digest::<Md5>(file),
+        "sha1" => digest::<Sha1>(file),
+        "sha256" => digest::<Sha256>(file),
+        "sha512" => digest::<Sha512>(file),
+        other => bail!("Scoop knows no hash {other}"),
+    };
+    Ok(found?.eq_ignore_ascii_case(wanted))
 }
 
 /// Scoop adds the date to the version of a nightly, and says so when the download is done.
@@ -121,7 +157,12 @@ mod tests {
     fn only_a_whole_file_of_the_same_address_counts() {
         let temp = tempfile::tempdir().unwrap();
         let url = "https://h/a.exe#/b.7z";
-        let is_there = || holds(temp.path(), "app", "1.0", url);
+        let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let file = Download {
+            url: url.into(),
+            hash: Some(hash.into()),
+        };
+        let is_there = || holds(temp.path(), "app", "1.0", &file);
         let write = |name: &str| std::fs::write(temp.path().join(name), "").unwrap();
         let [readable, hashed] = file_names("app", "1.0", url);
         for other in [
@@ -142,6 +183,24 @@ mod tests {
             write(&format!("{name}.aria2"));
             assert!(!is_there());
             std::fs::remove_file(temp.path().join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_is_checked_by_any_hash_that_scoop_knows() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "abc").unwrap();
+        for hash in [
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "sha1:a9993e364706816aba3e25717850c26c9cd0d89d",
+            "md5:900150983cd24fb0d6963f7d28e17f72",
+            "sha512:ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        ] {
+            assert!(has_hash(&file, hash).unwrap(), "{hash}");
+            assert!(!has_hash(&file, &hash.replace('1', "2")).unwrap_or(false));
         }
     }
 

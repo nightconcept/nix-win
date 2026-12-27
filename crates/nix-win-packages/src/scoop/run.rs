@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::compare::list;
 use super::config::{Paused, TokenConfig, recover};
 use super::read::Record;
-use super::{Manifest, Plan, Scoop, cache, is_nightly};
+use super::{Download, Manifest, Plan, Scoop, cache, is_nightly};
 use crate::run::{check, run};
 use crate::{Action, Change, Manager, Output, Report};
 
@@ -181,10 +181,10 @@ impl Scoop<'_> {
         let app = reference(change);
         let manifest = manifest(change, plan).context("its manifest is not known")?;
         let observed = &plan.observed;
-        let (architecture, urls) = observed.downloads(&change.name, &change.action, manifest)?;
+        let (architecture, files) = observed.downloads(&change.name, &change.action, manifest)?;
         let mut cmd = self.command(["download", &app, "-u", "-a", architecture.name()]);
         let private = self.setup.private_hosts.iter();
-        let private: Vec<_> = private.filter(|host| host.serves_any(urls)).collect();
+        let private: Vec<_> = private.filter(|host| host.serves_any(files)).collect();
         let output = if private.is_empty() {
             run(self.runner, &cmd, WHAT)?
         } else {
@@ -202,12 +202,15 @@ impl Scoop<'_> {
                 .with_context(|| format!("{WHAT} failed: {}", output.reason()))?,
             version => version,
         };
-        let is_cached = |url: &&String| cache::holds(&self.setup.cache, &change.name, version, url);
-        let found = urls.iter().filter(is_cached).count();
-        if found < urls.len() {
+        let cache = &self.setup.cache;
+        let is_cached = |file: &&Download| cache::holds(cache, &change.name, version, file);
+        let found = files.iter().filter(is_cached).count();
+        if found < files.len() {
             bail!(
-                "{WHAT} failed: {found} of its {} files are in Scoop's cache: {}",
-                urls.len(),
+                "{WHAT} failed: Scoop's cache has {found} of its {} files as the bucket wants them, \
+                 and `scoop cache rm {}` deletes what is there: {}",
+                files.len(),
+                change.name,
                 output.reason()
             );
         }
@@ -458,7 +461,7 @@ mod tests {
                 version: "2.0".into(),
                 depends: depends.iter().map(ToString::to_string).collect(),
                 helpers: Vec::new(),
-                urls: same_urls(&[&format!("https://h/{name}.exe")]),
+                downloads: same_urls(&[&format!("https://h/{name}.exe")]),
             };
             let mut buckets = self.observed.buckets.iter_mut();
             let bucket = buckets.find(|b| b.name == bucket).unwrap();
@@ -526,8 +529,8 @@ mod tests {
         }
     }
 
-    fn same_urls(urls: &[&str]) -> BTreeMap<Architecture, Vec<String>> {
-        let urls: Vec<_> = urls.iter().map(ToString::to_string).collect();
+    fn same_urls(urls: &[&str]) -> BTreeMap<Architecture, Vec<Download>> {
+        let urls: Vec<Download> = urls.iter().map(|url| (*url).into()).collect();
         let all = Architecture::ALL.into_iter();
         all.map(|architecture| (architecture, urls.clone()))
             .collect()
@@ -585,7 +588,7 @@ mod tests {
     fn every_file_for_the_architecture_must_be_in_the_cache() {
         let own = |url: &str, more: &[&str]| {
             let urls = [&[url], more].concat();
-            urls.iter().map(ToString::to_string).collect::<Vec<_>>()
+            urls.iter().map(|url| (*url).into()).collect::<Vec<_>>()
         };
         let fetched = "https://h/app.exe";
         for (installed_for, version, x86, x64, wanted, updates) in [
@@ -631,7 +634,7 @@ mod tests {
             world.install("main", "app", version, Some(&[]));
             world.observed.apps[0].architecture = installed_for;
             let manifests = &mut world.observed.buckets[0].manifests;
-            manifests.get_mut("app").unwrap().urls =
+            manifests.get_mut("app").unwrap().downloads =
                 BTreeMap::from([(Architecture::X86, x86), (Architecture::X64, x64)]);
             let runner = world.runner();
             let report = world.apply(&runner);
@@ -640,6 +643,71 @@ mod tests {
             assert_eq!(world.version("app").as_deref(), Some(now));
             let ran = runner.lines().concat();
             assert!(!ran.contains("'-a'") || ran.contains(&format!("'-a' '{wanted}'")));
+        }
+    }
+
+    #[test]
+    fn a_cached_file_of_another_address_or_content_does_not_pass_for_the_download() {
+        let hash = "sha1:da39a3ee5e6b4b0d3255bfef95601890afd80709";
+        let manifest = |urls: &[&str], hash: Option<&str>| {
+            let hashes = hash.map(|hash| vec![hash; urls.len()]);
+            let body = serde_json::json!({ "version": "2.0", "url": urls, "hash": hashes });
+            Manifest::parse(body.to_string().as_bytes()).unwrap()
+        };
+        let (one, two) = ("https://h/a/tool/v2.exe", "https://h/two.exe");
+        let [readable, hashed] = cache::file_names("app", "2.0", one);
+        // The same name as `https://h/a/tool_v2.exe` has.
+        assert_eq!(readable, "app#2.0#https_h_a_tool_v2.exe");
+        let second = &cache::file_names("app", "2.0", two)[1];
+        for (files, urls, hash, is_whole) in [
+            (vec![(&hashed, "")], &[one][..], Some(hash), true),
+            (vec![(&readable, "")], &[one], Some(hash), true),
+            (vec![(&readable, "old")], &[one], Some(hash), false),
+            (vec![(&hashed, "old")], &[one], Some(hash), false),
+            // Scoop takes the first name when both are there.
+            (
+                vec![(&readable, "old"), (&hashed, "")],
+                &[one],
+                Some(hash),
+                false,
+            ),
+            (
+                vec![(&hashed, ""), (second, "old")],
+                &[one, two],
+                Some(hash),
+                false,
+            ),
+            (
+                vec![(&hashed, ""), (second, "")],
+                &[one, two],
+                Some(hash),
+                true,
+            ),
+            (vec![(&hashed, "")], &[one], Some("sha3:00"), false),
+            (vec![(&hashed, "any")], &[one], None, true),
+            (vec![(&readable, "any")], &[one], None, false),
+        ] {
+            for (version, from) in [("1.0", "main"), ("3.0", "main"), ("2.0", "other")] {
+                let mut world = World::new();
+                world.bucket("main", REV);
+                world.offer("main", "app", &[]);
+                world.declare("main", "app");
+                world.install(from, "app", version, Some(&[]));
+                let manifests = &mut world.observed.buckets[0].manifests;
+                manifests.insert("app".into(), manifest(urls, hash));
+                std::fs::create_dir_all(world.path("cache")).unwrap();
+                for (name, text) in &files {
+                    std::fs::write(world.path("cache").join(name), text).unwrap();
+                }
+                world.gone = vec!["app"];
+                let runner = world.runner();
+                let report = world.apply(&runner);
+                assert_eq!(report.problems.is_empty(), is_whole, "{files:?} {report:?}");
+                let now = if is_whole { "2.0" } else { version };
+                assert_eq!(world.version("app").as_deref(), Some(now));
+                let removed = runner.lines().concat().contains("'uninstall'");
+                assert_eq!(removed, is_whole && from == "other");
+            }
         }
     }
 
@@ -813,7 +881,7 @@ mod tests {
             ("public", "https://forge.example.org/a.zip"),
         ] {
             let manifests = &mut world.observed.buckets[0].manifests;
-            manifests.get_mut(app).unwrap().urls = same_urls(&[url]);
+            manifests.get_mut(app).unwrap().downloads = same_urls(&[url]);
             world.declare("main", app);
             world.install("main", app, "1.0", Some(&[]));
         }

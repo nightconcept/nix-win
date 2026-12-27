@@ -211,8 +211,15 @@ pub struct Manifest {
     pub depends: Vec<String>,
     /// The apps Scoop unpacks this one with, such as `7zip`.
     pub helpers: Vec<String>,
-    /// What a download fetches; empty for an architecture the app doesn't support.
-    pub urls: BTreeMap<Architecture, Vec<String>>,
+    /// Empty for an architecture the app doesn't support.
+    pub downloads: BTreeMap<Architecture, Vec<Download>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    pub url: String,
+    /// As in the manifest, such as `sha1:…`. A nightly has none, since Scoop never checks one.
+    pub hash: Option<String>,
 }
 
 /// What to change, as decided by [`compare`], with the state it was decided for. Nothing else makes one,
@@ -262,10 +269,10 @@ impl PrivateHost {
         format!("{}/", self.url_prefix.trim_end_matches('/'))
     }
 
-    fn serves_any(&self, urls: &[String]) -> bool {
+    fn serves_any(&self, downloads: &[Download]) -> bool {
         let prefix = self.prefix().to_ascii_lowercase();
-        let mut urls = urls.iter();
-        urls.any(|url| url.to_ascii_lowercase().starts_with(&prefix))
+        let mut downloads = downloads.iter();
+        downloads.any(|file| file.url.to_ascii_lowercase().starts_with(&prefix))
     }
 }
 
@@ -441,7 +448,7 @@ impl Observed {
         name: &str,
         action: &Action,
         manifest: &'m Manifest,
-    ) -> Result<(Architecture, &'m [String])> {
+    ) -> Result<(Architecture, &'m [Download])> {
         // Scoop updates an app for the architecture it was installed for.
         let installed = match action {
             Action::Update { .. } | Action::Downgrade { .. } => self.installed(name),
@@ -449,8 +456,8 @@ impl Observed {
         };
         let own = installed.and_then(|app| app.architecture);
         let architecture = own.unwrap_or(self.architecture);
-        match manifest.urls.get(&architecture) {
-            Some(urls) if !urls.is_empty() => Ok((architecture, urls)),
+        match manifest.downloads.get(&architecture) {
+            Some(files) if !files.is_empty() => Ok((architecture, files)),
             _ => bail!("it has no download for {}", architecture.name()),
         }
     }
@@ -501,6 +508,16 @@ fn is_under(path: &str, dir: &Path) -> Option<String> {
     let clean = |text: &str| text.replace('/', "\\").to_lowercase();
     let dir = format!("{}\\", clean(&dir.to_string_lossy()).trim_end_matches('\\'));
     clean(path).strip_prefix(&dir).map(str::to_string)
+}
+
+#[cfg(test)]
+impl From<&str> for Download {
+    fn from(url: &str) -> Self {
+        Self {
+            url: url.into(),
+            hash: None,
+        }
+    }
 }
 
 #[cfg(test)]
