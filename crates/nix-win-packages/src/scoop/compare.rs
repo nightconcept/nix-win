@@ -23,8 +23,9 @@ const HELPERS: [&str; 7] = [
 
 /// What to change so that `observed` becomes `desired`. Apps come after what they need, removals last.
 ///
-/// An installed app is left as it is, and reported, when it or anything the new version needs is held,
-/// missing, from a bucket that is not declared or can't be put at its locked commit, or not known.
+/// An installed app is left as it is, and reported, when it is held, or when anything the new version
+/// needs is missing, from a bucket that is not declared or can't be put at its locked commit, or not
+/// known. A need that is held at another version counts as there, unless its install is unfinished.
 /// Nothing is removed when no app is declared, when a bucket can't be put at its locked commit, or when
 /// it is unknown what an app that stays needs.
 pub fn compare(desired: &Desired, observed: &Observed, activation: Activation) -> Result<Plan> {
@@ -165,6 +166,7 @@ impl<'a> Walk<'a> {
                 self.visit(&key, &app.name, None, &app.name);
             }
         }
+        self.keep_unpackers();
         for (app, needs) in &self.needs {
             if let Some(need) = needs.iter().find(|need| self.behind.contains(*need)) {
                 let why = format!("it needs {need}, which can't be put as declared");
@@ -190,11 +192,13 @@ impl<'a> Walk<'a> {
         bucket.manifests.get(key)
     }
 
-    /// Scoop takes the first bucket that has the app. A blocked one may have it, so the search ends there.
+    /// Scoop takes the first bucket that has the app. One that can't be read may have it, so the search
+    /// ends there.
     fn find_bucket(&self, key: &str) -> Option<&'a str> {
         let mut buckets = self.observed.buckets.iter();
         let found = buckets.find(|bucket| {
-            self.is_blocked(&bucket.name) || self.manifest(&bucket.name, key).is_some()
+            let unknown = !bucket.readable && self.is_declared_bucket(&bucket.name);
+            unknown || self.manifest(&bucket.name, key).is_some()
         })?;
         Some(&found.name)
     }
@@ -205,24 +209,45 @@ impl<'a> Walk<'a> {
             && apps.any(|app| app.global && app.name.eq_ignore_ascii_case(key))
     }
 
-    fn has_helper(&self, helper: &str) -> bool {
+    /// The installed app that Scoop unpacks with, looked for in Scoop's order.
+    fn unpacker(&self, helper: &str) -> Option<&'a Installed> {
         let names: &[&str] = match helper {
-            "innounp" => &["innounp", "innounp-unicode"],
+            "innounp" => &["innounp-unicode", "innounp"],
             "dark" => &["dark", "wixtoolset"],
             helper => &[helper],
         };
-        let mut apps = self.observed.apps.iter();
-        apps.any(|app| {
-            let working = !app.failed && !app.broken;
-            working && names.iter().any(|name| app.name.eq_ignore_ascii_case(name))
-        })
+        let find = |name: &&str, global: bool| {
+            let mut apps = self.observed.apps.iter();
+            apps.find(|app| {
+                let works = !app.failed && !app.broken;
+                works && app.global == global && app.name.eq_ignore_ascii_case(name)
+            })
+        };
+        let mut names = names.iter();
+        names.find_map(|name| find(name, false).or_else(|| find(name, true)))
+    }
+
+    /// Also for apps that wait or are held: their next version is unpacked with it.
+    fn keep_unpackers(&mut self) {
+        for key in self.kept.clone() {
+            let declared = self.declared.get(&key).map(|app| app.bucket.clone());
+            let source = declared.or_else(|| self.source.get(&key).cloned().flatten());
+            let manifest = source.and_then(|bucket| self.manifest(&bucket, &key));
+            for helper in manifest.iter().flat_map(|manifest| &manifest.helpers) {
+                if let Some(app) = self.unpacker(helper).filter(|app| !app.global) {
+                    self.kept.insert(app.name.to_ascii_lowercase());
+                    self.stay(app);
+                }
+            }
+        }
     }
 
     fn visit_needs(&mut self, key: &str, name: &str, manifest: &Manifest, changes: bool) {
         let mut references = manifest.depends.clone();
         if changes {
             let helpers = manifest.helpers.iter();
-            let missing = helpers.filter(|helper| *helper != key && !self.has_helper(helper));
+            let missing =
+                helpers.filter(|helper| *helper != key && self.unpacker(helper).is_none());
             references.extend(missing.cloned());
         }
         let mut needs = Vec::new();
@@ -247,7 +272,16 @@ impl<'a> Walk<'a> {
 
     fn wrong_need(&self, reference: &str, wanted: Option<&str>, need: &str) -> Option<String> {
         if self.is_global_only(need) {
-            return None;
+            let mut apps = self.observed.apps.iter();
+            let app = apps.find(|app| app.global && app.name.eq_ignore_ascii_case(need))?;
+            let why = match (wanted?, app.bucket.as_deref()) {
+                (wanted, Some(source)) if wanted.eq_ignore_ascii_case(source) => return None,
+                (_, Some(source)) => format!("comes from bucket {source}"),
+                (_, None) => "did not come from a bucket".into(),
+            };
+            return Some(format!(
+                "it needs {reference}, but the {need} that is installed for all users {why}"
+            ));
         }
         let source = self.source.get(need).and_then(Option::as_deref);
         let installed = self.observed.installed(need).is_some();
@@ -437,7 +471,8 @@ impl<'a> Walk<'a> {
             let why = format!("it is held at {version}{by_hand}; the bucket has {has}");
             self.leave(&app.name, &why);
         } else if declared.hold.is_none() {
-            self.leave(&app.name, &format!("it is held at {version}{by_hand}"));
+            let why = format!("it is held at {version}{by_hand}; `hold = false` releases it");
+            self.leave(&app.name, &why);
         }
     }
 
@@ -699,6 +734,7 @@ mod tests {
                 head: head.into(),
                 refusal: None,
             },
+            readable: true,
             manifests: manifests
                 .iter()
                 .map(|(name, manifest)| (name.to_string(), manifest.clone()))
@@ -931,7 +967,7 @@ mod tests {
         observed.apps[0].version = Some("2.0".into());
         assert_eq!(
             switch(&desired, &observed),
-            ["leave app: it is held at 2.0 in Scoop"]
+            ["leave app: it is held at 2.0 in Scoop; `hold = false` releases it"]
         );
     }
 
@@ -1159,6 +1195,124 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_keeps_the_app_that_a_declared_app_is_unpacked_with() {
+        let zipped = |version| Manifest {
+            helpers: vec!["dark".into()],
+            ..manifest(version, &[])
+        };
+        let toolset = Installed {
+            depends: Some(vec!["runtime".into()]),
+            ..installed("wixtoolset", "1.0", "extras")
+        };
+        for (hold, installed_app) in [(None, true), (Some(true), true), (None, false)] {
+            for version in ["1.0", "2.0"] {
+                let mut apps = vec![
+                    toolset.clone(),
+                    installed("runtime", "1.0", "extras"),
+                    installed("extra", "1.0", "main"),
+                ];
+                apps.extend(installed_app.then(|| installed("app", "1.0", "main")));
+                let mut observed = Observed {
+                    apps,
+                    buckets: vec![bucket("main", REV, &[("app", zipped(version))])],
+                    ..Observed::default()
+                };
+                let mut desired = desired(&["app"], Cleanup::Zap);
+                desired.apps[0].hold = hold;
+                let removed = |observed: &Observed| {
+                    let mut lines = switch(&desired, observed);
+                    lines.retain(|line| line.starts_with("uninstall"));
+                    lines
+                };
+                assert_eq!(removed(&observed), ["uninstall extra"]);
+
+                observed.apps.push(installed("dark", "1.0", "main"));
+                assert_eq!(
+                    removed(&observed),
+                    ["extra", "wixtoolset", "runtime"].map(|app| format!("uninstall {app}")),
+                    "Scoop takes dark first"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_need_named_with_its_bucket_is_not_met_by_another_buckets_app_for_all_users() {
+        for (need, from, problem) in [
+            ("main/lib", Some("main"), None),
+            ("lib", Some("extras"), None),
+            ("Main/lib", Some("extras"), Some("comes from bucket extras")),
+            ("main/lib", None, Some("did not come from a bucket")),
+        ] {
+            let mut lib = installed("lib", "1.0", "main");
+            lib.global = true;
+            lib.bucket = from.map(Into::into);
+            let app = manifest("2.0", &[need]);
+            let observed = Observed {
+                apps: vec![installed("app", "1.0", "main"), lib],
+                buckets: vec![bucket(
+                    "main",
+                    REV,
+                    &[("app", app), ("lib", manifest("1.0", &[]))],
+                )],
+                ..Observed::default()
+            };
+            let lines = switch(&desired(&["app"], Cleanup::None), &observed);
+            let updates = lines.contains(&"update app 1.0 -> 2.0".into());
+            assert_eq!(updates, problem.is_none(), "{lines:?}");
+            if let Some(problem) = problem {
+                let line = lines.iter().find(|line| line.starts_with("app: ")).unwrap();
+                assert!(line.contains(need) && line.contains(problem), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_bucket_claims_only_the_needs_it_has() {
+        let refused = |manifests: &[(&str, Manifest)]| {
+            let mut bucket = bucket("extras", "x", manifests);
+            if let Checkout::Present { refusal, .. } = &mut bucket.checkout {
+                *refusal = Some("it has local changes".into());
+            }
+            bucket
+        };
+        let main = bucket(
+            "main",
+            REV,
+            &[
+                ("app", manifest("2.0", &["lib"])),
+                ("lib", manifest("2.0", &[])),
+            ],
+        );
+        let mut desired = desired(&["app"], Cleanup::Zap);
+        desired.buckets.push(Bucket {
+            name: "extras".into(),
+            url: "https://h/extras".into(),
+            rev: REV.into(),
+        });
+        let first = |extras: ObservedBucket| {
+            let observed = Observed {
+                apps: vec![installed("extra", "1.0", "main")],
+                buckets: vec![extras, main.clone()],
+                ..Observed::default()
+            };
+            let lines = switch(&desired, &observed);
+            assert!(lines.last().unwrap().contains("none are removed"));
+            lines[0].clone()
+        };
+        let install = "install lib 2.0 from main (needed by app)";
+        assert_eq!(first(refused(&[("other", manifest("1", &[]))])), install);
+        let has_it = refused(&[("lib", manifest("9", &[]))]);
+        let unread = ObservedBucket {
+            readable: false,
+            ..refused(&[])
+        };
+        for extras in [has_it, unread] {
+            assert_eq!(first(extras), "bucket extras: it has local changes");
+        }
+    }
+
+    #[test]
     fn an_app_that_stays_keeps_its_needs_and_unlisted_apps_stop_cleanup() {
         let mut observed = Observed {
             apps: vec![
@@ -1202,6 +1356,7 @@ mod tests {
             checkout: Checkout::Unknown {
                 why: "offline".into(),
             },
+            readable: false,
             ..bucket("extras", "x", &[])
         };
         let main = bucket(
@@ -1328,6 +1483,7 @@ mod tests {
                 bucket.checkout = Checkout::Unknown {
                     why: "offline".into(),
                 };
+                bucket.readable = false;
                 bucket.manifests.clear();
             }
             buckets.push(bucket);

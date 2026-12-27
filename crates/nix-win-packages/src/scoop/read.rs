@@ -251,12 +251,17 @@ impl Scoop<'_> {
         Ok(buckets)
     }
 
-    fn read_bucket(&self, bucket: &Bucket) -> Result<(Checkout, Option<Index>)> {
+    pub(super) fn read_bucket(&self, bucket: &Bucket) -> Result<(Checkout, Option<Index>)> {
         let checkout = self.checkout(&bucket.name)?;
         if let Checkout::Present { url, refusal, .. } = &checkout
             && (refusal.is_some() || !super::same_repository(url, &bucket.url))
         {
-            return Ok((checkout, None));
+            let folder = self.setup.bucket_dir(&bucket.name);
+            // Without a .git of its own, git would answer for a repository around it.
+            let has_locked = folder.join(".git").exists()
+                && self.has_commit(&folder, &bucket.rev).unwrap_or(false);
+            let index = has_locked.then(|| self.index(bucket).ok()).flatten();
+            return Ok((checkout, index));
         }
         let index = self.index(bucket)?;
         Ok((checkout, Some(index)))
@@ -274,6 +279,7 @@ impl Scoop<'_> {
             let observed = ObservedBucket {
                 name: bucket.name.clone(),
                 checkout,
+                readable: index.is_some(),
                 manifests: BTreeMap::new(),
             };
             buckets.push((observed, index));
@@ -312,6 +318,7 @@ impl Scoop<'_> {
                     }
                     Err(error) => {
                         bucket.checkout = unknown(error);
+                        bucket.readable = false;
                         bucket.manifests.clear();
                         *state = None;
                     }

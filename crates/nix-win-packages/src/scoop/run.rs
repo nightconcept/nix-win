@@ -448,6 +448,7 @@ mod tests {
                     head: head.into(),
                     refusal: None,
                 },
+                readable: true,
                 manifests: BTreeMap::new(),
             });
         }

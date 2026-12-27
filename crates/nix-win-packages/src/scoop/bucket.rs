@@ -47,7 +47,7 @@ impl Scoop<'_> {
         Ok(output.text().trim().to_string())
     }
 
-    fn has_commit(&self, folder: &Path, rev: &str) -> Result<bool> {
+    pub(super) fn has_commit(&self, folder: &Path, rev: &str) -> Result<bool> {
         let commit = format!("{rev}^{{commit}}");
         Ok(self.git(folder, &["cat-file", "-e", &commit])?.success())
     }
@@ -520,6 +520,31 @@ mod tests {
         assert_eq!(test.state(), (String::new(), dropped, None));
         test.scoop().pin(&test.bucket(&first)).unwrap();
         assert_eq!(test.state(), ("main".into(), first, None));
+    }
+
+    #[test]
+    fn a_checkout_with_local_work_is_still_read_at_a_locked_commit_it_has() {
+        let test = Repositories::new();
+        let first = test.commit("1");
+        test.scoop().pin(&test.bucket(&first)).unwrap();
+        let second = test.commit("2");
+        std::fs::write(test.folder().join("bucket/mine.json"), "{}").unwrap();
+        let read = |rev: &str| {
+            let bucket = test.bucket(rev);
+
+            let (checkout, index) = test.scoop().read_bucket(&bucket).unwrap();
+            assert!(matches!(
+                checkout,
+                Checkout::Present {
+                    refusal: Some(_),
+                    ..
+                }
+            ));
+            index
+        };
+        let index = read(&first).unwrap();
+        assert_eq!(index.paths.keys().collect::<Vec<_>>(), ["app"]);
+        assert!(read(&second).is_none());
     }
 
     #[test]

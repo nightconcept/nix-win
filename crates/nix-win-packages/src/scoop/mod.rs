@@ -164,6 +164,8 @@ pub struct Installed {
 pub struct ObservedBucket {
     pub name: String,
     pub checkout: Checkout,
+    /// False when the apps of the locked commit are unknown.
+    pub readable: bool,
     /// Manifests of the apps that matter here at the locked commit, by app name in lower case.
     pub manifests: BTreeMap<String, Manifest>,
 }
