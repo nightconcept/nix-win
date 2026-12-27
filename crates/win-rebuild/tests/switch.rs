@@ -35,6 +35,13 @@ if exist "%~dp0nova-nix-fails" echo it failed 1>&2 & exit /b 1
 if "%2"=="remove" del "%~dp0applied.json" & echo removed & exit /b 0
 if "%3"=="--dry-run" goto dry
 echo %2 >> "%~dp0calls.txt"
+if not exist "%~dp0nova-nix-waits" goto write
+echo x > "%~dp0begun"
+:wait
+ping -n 1 127.0.0.1 >nul
+if exist "%~dp0hold" goto wait
+echo x > "%~dp0nova-nix-went-on"
+:write
 for %%f in (%*) do copy /y "%%~dpfpc.json" "%~dp0applied.json" >nul 2>&1
 echo switched
 exit /b 0
@@ -140,7 +147,7 @@ impl Bench {
         entry("activationScript", "script", script)
     }
 
-    fn kill_in_script(&self, args: &[&str]) {
+    fn kill_once_begun(&self, args: &[&str]) {
         let _ = std::fs::remove_file(self.at("begun"));
         std::fs::write(self.at("hold"), "").unwrap();
         let mut child = self.command(args).stderr(Stdio::null()).spawn().unwrap();
@@ -382,7 +389,9 @@ fn a_rollback_that_did_not_finish_is_finished_by_the_next_one() {
         bench.works(&["switch"]);
     }
     let open = bench.hold("f");
-    bench.fails(&["--rollback"]);
+    for _ in 0..2 {
+        bench.fails(&["--rollback"]);
+    }
     drop(open);
     assert_eq!(read(&bench.at("f")), "three");
     let said = bench.works(&["--rollback"]);
@@ -475,7 +484,7 @@ fn a_switch_that_is_killed_can_be_taken_back_or_completed() {
             bench.file("f", "ours"),
             bench.waiting_script(),
         ]));
-        bench.kill_in_script(&["switch"]);
+        bench.kill_once_begun(&["switch"]);
         let status = bench.fails(&["status"]);
         assert!(status.contains("unfinished"), "{status}");
 
@@ -485,6 +494,19 @@ fn a_switch_that_is_killed_can_be_taken_back_or_completed() {
         bench.works(&["restore"]);
         assert_eq!((bench.value("A"), bench.at("f").exists()), (None, false));
     }
+}
+
+#[test]
+fn nova_nix_ends_with_the_win_rebuild_that_waits_for_it() {
+    let bench = bench();
+    std::fs::write(bench.at("nova-nix-waits"), "").unwrap();
+    bench.config(json!([bench.registry("C", json!(1))]));
+    bench.kill_once_begun(&["switch"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!bench.at("nova-nix-went-on").exists());
+    bench.works(&["switch"]);
+    assert!(bench.at("nova-nix-went-on").exists());
+    bench.works(&["restore"]);
 }
 
 #[test]
@@ -507,7 +529,7 @@ fn every_command_that_a_message_names_does_what_the_user_asked_for() {
         }),
         ("a switch that was ended", "four", |bench| {
             bench.config(json!([bench.file("f", "four"), bench.waiting_script()]));
-            bench.kill_in_script(&["switch"]);
+            bench.kill_once_begun(&["switch"]);
             vec![bench.fails(&["status"])]
         }),
         ("an edit before a rollback", "two", |bench| {
@@ -525,7 +547,7 @@ fn every_command_that_a_message_names_does_what_the_user_asked_for() {
             bench.works(&["switch"]);
             bench.config(json!([bench.file("f", "five")]));
             bench.works(&["switch"]);
-            bench.kill_in_script(&["--rollback"]);
+            bench.kill_once_begun(&["--rollback"]);
             vec![bench.fails(&["status"])]
         }),
         ("an edit after a rollback that failed", "two", |bench| {

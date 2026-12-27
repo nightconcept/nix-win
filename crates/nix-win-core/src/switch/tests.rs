@@ -1126,6 +1126,16 @@ fn restore_restarts_explorer_for_what_nova_nix_puts_back() {
 }
 
 #[test]
+fn a_step_without_a_result_still_restarts_explorer() {
+    let bench = bench();
+    bench.fake.world().shell.taskbar_process = 1;
+    let wanted = bench.plan("1", vec![registry(POLICIES, "V", json!(1))]);
+    bench.administrator.how.set(Pretend::EndAfter(0));
+    assert_eq!(bench.switch(&wanted).problems.len(), 1);
+    assert_eq!(bench.fake.calls(), ["exit", "start"]);
+}
+
+#[test]
 fn nova_nix_never_takes_over_what_win_rebuild_could_not_put_back() {
     let bench = bench();
     bench.switch(&bench.plan("1", vec![binary("A", "01")]));

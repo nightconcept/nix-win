@@ -64,13 +64,13 @@ mod tests {
     use crate::tools::Tools;
 
     const STAND_IN: &str = "NIX_WIN_TEST_RUNS_A_SCRIPT_IN";
+    const AS_TOOL: &str = "NIX_WIN_TEST_RUNS_IT_AS_A_TOOL";
 
     #[test]
     fn stand_in_that_runs_a_script() {
         let Some(folder) = std::env::var_os(STAND_IN).map(PathBuf::from) else {
             return;
         };
-        let scripts = LiveScripts::new(Tools::default(), folder.clone(), false);
         let at = |name: &str| folder.join(name).display().to_string();
         let script = format!(
             "Set-Content '{}' ''\nwhile (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}\n\
@@ -79,17 +79,25 @@ mod tests {
             at("go on"),
             at("wrote")
         );
-        scripts.run(&script).unwrap();
+        let tools = Tools::default();
+        match std::env::var_os(AS_TOOL) {
+            Some(_) => drop(tools.windows_powershell(&script).unwrap()),
+            None => {
+                let scripts = LiveScripts::new(tools, folder.clone(), false);
+                scripts.run(&script).unwrap();
+            }
+        }
         std::fs::write(folder.join("told"), "").unwrap();
     }
 
     #[test]
-    fn a_script_ends_with_the_process_that_waits_for_it() {
-        for kill in [false, true] {
+    fn a_program_ends_with_the_process_that_waits_for_it() {
+        for (kill, as_tool) in [(false, false), (true, false), (false, true), (true, true)] {
             let temp = tempfile::tempdir().unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "child::tests::stand_in_that_runs_a_script"])
                 .env(STAND_IN, temp.path())
+                .envs(as_tool.then_some((AS_TOOL, "1")))
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
