@@ -92,8 +92,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 
 1. Take `lock` and keep it to the end, and put a new name in `turn`. Wait until no administrator's step of an earlier run is
    at work. Only then read the state.
-2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, the administrator's step
-   wouldn't be allowed, two options set one thing, or something is no longer as nix-win left it (unless `--force`,
+2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, a change isn't allowed or
+   not possible here, two options set one thing, or something is no longer as nix-win left it (unless `--force`,
    which first puts a copy of it in `replaced/`).
 3. Open the generation as unfinished, with a record for every wanted setting. A value that nova-nix may hold now gets its
    record in step 7. **S**
@@ -129,6 +129,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   such as while the prompt is open, stays too, and the switch ends as partial. For a service only the start type
   counts, since services start and stop by themselves. A Store app that is back after nix-win removed it counts. The
   taskbar's layout is nix-win's own file: it is written again, and a copy of the edited one is kept.
+- **A file with something of its own.** A file or shortcut that is a symbolic link is refused before anything changes, also
+  with `--force`, and an undo leaves it. A file that is replaced keeps its access rights, attributes and streams, and so
+  has them after a `restore`.
 - **Undo comes before nova-nix**, so that a value that moves from win-rebuild to nova-nix is first put back, and nova-nix
   records the first original. If the undo fails, the switch ends there as partial. In the other direction nova-nix puts
   it back in step 6, before step 7 applies it.

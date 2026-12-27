@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, SHStrDupW, SLGP_RAWPATH, ShellLink}
 use windows::core::{HSTRING, Interface};
 
 use crate::Pc;
-use crate::files::{check_missing_folders, missing_folders};
+use crate::files::{check_missing_folders, check_no_link, missing_folders};
 use crate::record::{Placed, Record};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::win::Com;
@@ -89,6 +89,9 @@ pub struct ShortcutState {
     /// The folders above it that aren't there, the topmost first. Undoing deletes them again once
     /// they are empty.
     pub missing_folders: Vec<PathBuf>,
+    /// The file is a symbolic link to where it really is.
+    #[serde(default)]
+    pub is_symbolic_link: bool,
 }
 
 fn text(get: impl FnOnce(&mut [u16]) -> windows::core::Result<()>) -> Result<String> {
@@ -257,6 +260,7 @@ impl Kind for Shortcut {
             file,
             link,
             missing_folders: missing_folders(&*pc.files, &path)?,
+            is_symbolic_link: pc.files.is_symbolic_link(&path)?,
         })
     }
 
@@ -267,6 +271,10 @@ impl Kind for Shortcut {
         after: &ShortcutState,
     ) -> (ShortcutState, ShortcutState) {
         record.merged_placed(before, after)
+    }
+
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        check_no_link(&*pc.files, &self.file())
     }
 
     fn check_state(&self, recorded: &ShortcutState) -> Result<()> {
@@ -305,6 +313,8 @@ impl Kind for Shortcut {
             Undo::Nothing if ours && *live != record.original && live.file.is_none() => {
                 Undo::PutBack
             }
+            // Someone moved the file away since, and left the link.
+            Undo::PutBack if live.is_symbolic_link => Undo::ChangedByHand,
             undo => undo,
         }
     }

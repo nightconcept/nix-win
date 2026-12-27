@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
-use crate::files::{check_missing_folders, missing_folders};
+use crate::files::{check_missing_folders, check_no_link, missing_folders};
 use crate::record::{Placed, Record};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::shortcut::{Contents, saved_form};
@@ -25,6 +25,9 @@ pub struct FileState {
     /// The folders above it that aren't there, the topmost first. Undoing deletes them again once
     /// they are empty.
     pub missing_folders: Vec<PathBuf>,
+    /// The file is a symbolic link to where it really is.
+    #[serde(default)]
+    pub is_symbolic_link: bool,
 }
 
 impl Placed for FileState {
@@ -72,6 +75,7 @@ impl Kind for OwnFile {
         Ok(FileState {
             contents: pc.files.read(&path)?.map(Contents),
             missing_folders: missing_folders(&*pc.files, &path)?,
+            is_symbolic_link: pc.files.is_symbolic_link(&path)?,
         })
     }
 
@@ -82,6 +86,10 @@ impl Kind for OwnFile {
         after: &FileState,
     ) -> (FileState, FileState) {
         record.merged_placed(before, after)
+    }
+
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        check_no_link(&*pc.files, &self.file())
     }
 
     fn check_state(&self, recorded: &FileState) -> Result<()> {
@@ -109,6 +117,8 @@ impl Kind for OwnFile {
             Undo::Nothing if ours && *live != record.original && live.contents.is_none() => {
                 Undo::PutBack
             }
+            // Someone moved the file away since, and left the link.
+            Undo::PutBack if live.is_symbolic_link => Undo::ChangedByHand,
             undo => undo,
         }
     }

@@ -517,7 +517,8 @@ macro_rules! settings {
                 })+ }
             }
 
-            pub(crate) fn check_write(&self, pc: &Pc) -> Result<()> {
+            /// Fails when this PC is known not to let `apply` write.
+            pub fn check_write(&self, pc: &Pc) -> Result<()> {
                 match self { $(Self::$variant(k) => {
                     match k.nothing_to_apply(&k.read(pc)?) {
                         Some(_) => Ok(()),

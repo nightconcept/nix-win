@@ -1023,6 +1023,49 @@ fn a_run_waits_for_the_step_that_the_run_before_it_left_behind() {
 }
 
 #[test]
+fn a_symbolic_link_is_refused_also_with_force_and_restore_leaves_it() {
+    let link = json!({ "path": "D:\\data\\a.lnk", "link": { "target": "C:\\x.exe" } });
+    let file = |contents| json!({ "path": "D:\\data\\f", "contents": contents });
+    for (path, first, next) in [
+        (
+            "d:\\data\\f",
+            setting("file", file("YQ==")),
+            Some(setting("file", file("YmI="))),
+        ),
+        ("d:\\data\\a.lnk", setting("shortcut", link), None),
+    ] {
+        let bench = bench();
+        bench
+            .fake
+            .world()
+            .files
+            .insert(path.into(), (path.into(), b"theirs".to_vec()));
+        bench.fake.world().symbolic_links.insert(path.into());
+        let before = bench.fake.world().clone();
+        let plan = bench.plan("1", vec![binary("A", "01"), first.clone()]);
+        for force in [false, true] {
+            let refusal = bench.try_switch(&plan, Target::Config, force).unwrap_err();
+            assert!(refusal.to_string().contains("symbolic link"), "{refusal}");
+            assert_eq!(*bench.fake.world(), before);
+        }
+
+        // Someone moves our file away and links to it.
+        bench.fake.world().symbolic_links.clear();
+        bench.switch(&plan);
+        bench.fake.world().symbolic_links.insert(path.into());
+        assert_eq!(bench.switch(&plan).problems, Vec::<String>::new());
+        if let Some(next) = next {
+            let next = bench.plan("2", vec![next]);
+            assert!(bench.try_switch(&next, Target::Config, true).is_err());
+        }
+        let linked = bench.fake.world().files[path].clone();
+        let done = bench.restore();
+        assert_eq!((done.problems.len(), done.left.len()), (0, 1), "{done:?}");
+        assert_eq!(bench.fake.world().files[path], linked);
+    }
+}
+
+#[test]
 fn an_edit_that_the_config_took_over_can_be_changed_by_the_config() {
     let bench = bench();
     let value = |number: u32| registry("HKLM\\SOFTWARE\\M", "W", json!(number));

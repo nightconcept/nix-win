@@ -6,13 +6,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use tempfile::TempPath;
+use windows::Win32::Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT;
+use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::shortcut::{self, Link, saved_form};
 
 pub trait Files: Send + Sync {
     /// The bytes of a file, or `None` when it isn't there.
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>>;
-    /// Write a file, making the folders above it where they are missing.
+    /// Write a file, making the folders above it where they are missing. One that is there keeps its
+    /// access rights.
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     /// Delete a file. One that isn't there is fine.
     fn remove(&self, path: &Path) -> Result<()>;
@@ -21,6 +26,8 @@ pub trait Files: Send + Sync {
     /// Move that time on by the smallest step, which is 100 nanoseconds.
     fn make_newer(&self, path: &Path) -> Result<()>;
     fn is_file(&self, path: &Path) -> Result<bool>;
+    /// Whether it is a symbolic link, also one that leads nowhere. `write` and `write_link` refuse one.
+    fn is_symbolic_link(&self, path: &Path) -> Result<bool>;
     fn is_folder(&self, path: &Path) -> Result<bool>;
     /// Every file below a folder, by its path below that folder.
     fn list(&self, folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>>;
@@ -87,13 +94,17 @@ impl Files for LiveFiles {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        check_no_link(self, path)?;
         make_folder_of(path)?;
         // In one piece, since half a file after a kill would look like the work of someone else.
         let whole = || -> Result<()> {
             let folder = path.parent().context("not a file")?;
             let mut file = tempfile::NamedTempFile::new_in(folder)?;
             file.write_all(bytes)?;
-            file.persist(path)?;
+            match path.is_file() {
+                true => replace(path, file.into_temp_path())?,
+                false => drop(file.persist(path)?),
+            }
             Ok(())
         };
         whole().with_context(|| format!("write {}", path.display()))
@@ -128,6 +139,14 @@ impl Files for LiveFiles {
         Ok(path.is_file())
     }
 
+    fn is_symbolic_link(&self, path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(found) => Ok(found.is_symlink()),
+            Err(e) if e.kind() == NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("look at {}", path.display())),
+        }
+    }
+
     fn is_folder(&self, path: &Path) -> Result<bool> {
         Ok(path.is_dir())
     }
@@ -152,8 +171,44 @@ impl Files for LiveFiles {
     }
 
     fn write_link(&self, path: &Path, link: &Link) -> Result<()> {
+        check_no_link(self, path)?;
         make_folder_of(path)?;
         shortcut::save(path, link).with_context(|| format!("write the shortcut {}", path.display()))
+    }
+}
+
+/// Fails for a symbolic link: someone keeps the file elsewhere, and neither the link nor that file
+/// is nix-win's to replace.
+pub(crate) fn check_no_link(files: &dyn Files, path: &Path) -> Result<()> {
+    if files.is_symbolic_link(path)? {
+        bail!(
+            "{} is a symbolic link, which nix-win leaves alone; delete the link, or take the file \
+             out of the config",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+// Unlike a rename, this keeps the access rights, attributes and streams of the old file.
+fn replace(old: &Path, new: TempPath) -> Result<()> {
+    // SAFETY: both paths outlive the call.
+    let replaced = unsafe {
+        ReplaceFileW(
+            &HSTRING::from(old),
+            &HSTRING::from(&*new),
+            PCWSTR::null(),
+            REPLACE_FILE_FLAGS(0),
+            None,
+            None,
+        )
+    };
+    match replaced {
+        // The old file is gone by then, and the new one still has its own name.
+        Err(e) if e.code() == ERROR_UNABLE_TO_MOVE_REPLACEMENT.to_hresult() => {
+            Ok(new.persist(old)?)
+        }
+        done => Ok(done?),
     }
 }
 
@@ -190,6 +245,7 @@ fn walk(root: &Path, below: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) -> Re
 mod tests {
     use super::*;
     use crate::testing::FakePc;
+    use crate::tools::Tools;
 
     #[test]
     fn the_files_in_memory_behave_like_real_ones() {
@@ -238,6 +294,68 @@ mod tests {
             let path = at("links\\x.lnk");
             files.write_link(&path, &link).unwrap();
             assert_eq!(files.read_link(&path).unwrap(), Some(link));
+        }
+    }
+
+    // What icacls says of a file, without its path.
+    fn access(path: &Path, change: &[&str]) -> String {
+        let shown =
+            Tools::default().run("icacls.exe", &[&[path.to_str().unwrap()], change].concat());
+        let shown = String::from_utf8_lossy(&shown.unwrap().stdout).into_owned();
+        shown.replace(path.to_str().unwrap(), "")
+    }
+
+    #[test]
+    fn a_file_that_is_written_again_keeps_its_access_rights_and_streams() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("f");
+        let note = temp.path().join("f:note");
+        std::fs::write(&file, "theirs").unwrap();
+        std::fs::write(&note, "a stream").unwrap();
+        let me = crate::win::own_sid().unwrap();
+        let plain = access(&file, &[]);
+        let full = format!("*{me}:F");
+        access(&file, &["/inheritance:r", "/grant", &full, "*S-1-1-0:R"]);
+        let own = access(&file, &[]);
+        assert_ne!(own, plain);
+        for bytes in [&b"ours"[..], b"theirs"] {
+            LiveFiles.write(&file, bytes).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            assert_eq!(access(&file, &[]), own);
+            assert_eq!(std::fs::read(&note).unwrap(), b"a stream");
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_symbolic_link_and_what_it_leads_to_are_left_alone() {
+        // Windows makes this one, on every PC with this drive.
+        let of_windows = Path::new("C:\\Users\\All Users");
+        assert!(!of_windows.exists() || LiveFiles.is_symbolic_link(of_windows).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let (file, link) = (temp.path().join("f"), temp.path().join("l.lnk"));
+        std::fs::write(&file, "theirs").unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(&file, &link) {
+            // Windows without its developer mode lets only an administrator make one.
+            assert_eq!(e.raw_os_error(), Some(1314));
+            return;
+        }
+        let says = Link {
+            target: "C:\\x.exe".into(),
+            ..Link::default()
+        };
+        for target in ["theirs", "gone"] {
+            for done in [
+                LiveFiles.write(&link, b"ours"),
+                LiveFiles.write_link(&link, &says),
+            ] {
+                assert!(done.unwrap_err().to_string().contains("symbolic link"));
+            }
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            if target == "theirs" {
+                assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+                std::fs::remove_file(&file).unwrap();
+            }
         }
     }
 }

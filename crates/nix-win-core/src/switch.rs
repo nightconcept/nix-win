@@ -85,7 +85,7 @@ pub struct Changes {
     /// One for each wanted setting, in their order.
     wanted: Vec<Compared>,
     edited: Vec<Edited>,
-    /// What the administrator's step wouldn't do.
+    /// What nix-win never does, and what this PC doesn't let it do.
     refused: Vec<String>,
     /// The user's part has something that Explorer reads when it starts.
     explorer: bool,
@@ -161,10 +161,7 @@ impl Changes {
         let list = |items: &[String]| format!("\n  - {}", items.join("\n  - "));
         let mut why: Vec<String> = self.refused_by_nova_nix.clone().into_iter().collect();
         if !self.refused.is_empty() {
-            why.push(format!(
-                "the administrator's step wouldn't do this:{}",
-                list(&self.refused)
-            ));
+            why.push(format!("nix-win can't do this:{}", list(&self.refused)));
         }
         if !force && !edited.is_empty() {
             why.push(format!(
@@ -375,6 +372,8 @@ impl Engine<'_> {
                 },
                 changes,
             );
+        } else if let Err(error) = setting.check_write(self.pc) {
+            changes.refused.push(format!("{error:#} ({option})"));
         }
         if let Comparison::Differs(_) = comparison
             && let Some(kept) = kept

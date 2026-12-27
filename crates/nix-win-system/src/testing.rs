@@ -12,7 +12,7 @@ use crate::app::Apps;
 use crate::environment::Announcer;
 use crate::explorer::{Explorer, Shell};
 use crate::feature::Features;
-use crate::files::Files;
+use crate::files::{Files, check_no_link};
 use crate::hibernate::Power;
 use crate::pc::Folders;
 use crate::registry::{Key, Listing, RawValue, Registry};
@@ -36,6 +36,8 @@ pub struct World {
     /// Full paths in lower case. The paths as written are kept beside the bytes. A shortcut is its
     /// [`Link`] as JSON.
     pub files: BTreeMap<String, (PathBuf, Vec<u8>)>,
+    /// Those of the files that are symbolic links.
+    pub symbolic_links: BTreeSet<String>,
     /// Drives are always there and not listed.
     pub folders: BTreeSet<String>,
     /// The other names are in lower case too.
@@ -273,6 +275,7 @@ impl Files for FakePc {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        check_no_link(self, path)?;
         self.wrote()?;
         self.add_folder(path.parent().context("not a file")?);
         let file = (path.to_path_buf(), bytes.to_vec());
@@ -287,6 +290,7 @@ impl Files for FakePc {
     fn remove(&self, path: &Path) -> Result<()> {
         self.wrote()?;
         self.world().files.remove(&path_id(path));
+        self.world().symbolic_links.remove(&path_id(path));
         self.3.lock().unwrap().of.remove(&path_id(path));
         Ok(())
     }
@@ -304,6 +308,10 @@ impl Files for FakePc {
 
     fn is_file(&self, path: &Path) -> Result<bool> {
         Ok(self.world().files.contains_key(&path_id(path)))
+    }
+
+    fn is_symbolic_link(&self, path: &Path) -> Result<bool> {
+        Ok(self.world().symbolic_links.contains(&path_id(path)))
     }
 
     fn is_folder(&self, path: &Path) -> Result<bool> {
