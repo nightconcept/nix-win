@@ -115,9 +115,9 @@ fn results(ran: Result<Elevated>) -> Vec<OperationResult> {
     }
 }
 
-fn refusal(ran: Result<Elevated>) -> (String, Vec<Record>) {
+fn refusal(ran: Result<Elevated>) -> String {
     match ran.unwrap() {
-        Elevated::Refused { reason, records } => (reason, records),
+        Elevated::Refused(reason) => reason,
         other => panic!("{other:?}"),
     }
 }
@@ -339,7 +339,7 @@ fn a_prompt_that_is_declined_changes_nothing() {
     bench.process.declines = true;
     let before = bench.process.fake.world().clone();
     let declined = bench.run(vec![service("a")]).unwrap();
-    assert!(matches!(declined, Elevated::Declined(records) if records.len() == 1));
+    assert_eq!(declined, Elevated::Declined);
     assert_eq!(*bench.process.fake.world(), before);
 }
 
@@ -367,14 +367,12 @@ fn a_foreign_change_after_a_declined_or_refused_plan_comes_back_at_undo() {
                 settings.push(dword(POLICY, "LockedStartLayout"));
             }
         }
-        let count = settings.len();
-        let records = match bench.run(settings).unwrap() {
-            Elevated::Declined(records) if refused_by.is_none() => records,
-            Elevated::Refused { records, .. } if refused_by.is_some() => records,
+        let records = wanted.each_ref().map(|s| s.record(&pc, None).unwrap());
+        match bench.run(settings).unwrap() {
+            Elevated::Declined if refused_by.is_none() => {}
+            Elevated::Refused(_) if refused_by.is_some() => {}
             other => panic!("{other:?}"),
         };
-        assert_eq!(records.len(), count);
-        assert!(records.iter().all(|record| !record.in_doubt()));
 
         value("C").apply_once(&pc).unwrap();
         fake.world().services.get_mut("b").unwrap().startup_type = StartType::Manual;
@@ -395,23 +393,6 @@ fn a_foreign_change_after_a_declined_or_refused_plan_comes_back_at_undo() {
         results(bench.run_operations(undo.collect()));
         assert_eq!(*fake.world(), before, "{refused_by:?}");
     }
-}
-
-#[test]
-fn a_declined_undo_keeps_the_doubt_of_an_apply_that_was_cut_off() {
-    let mut bench = bench();
-    bench.process.declines = true;
-    let on = apply("hibernate", json!({ "enable": true }));
-    let cut_off = on.record(&bench.process.fake.pc(), None).unwrap();
-    bench.process.fake.world().hibernate = true;
-    let mut applied = cut_off.clone();
-    applied.applied = json!(true);
-    let undo = Operation::Undo {
-        setting: on,
-        record: applied.clone(),
-    };
-    let declined = bench.run_operations(vec![undo]).unwrap();
-    assert_eq!(declined, Elevated::Declined(vec![applied]));
 }
 
 #[test]
@@ -520,7 +501,7 @@ fn a_plan_that_changed_after_hashing_is_refused() {
             }
             std::fs::write(plan, bytes).unwrap();
         }));
-        let (refused, _) = refusal(bench.run(vec![service("a")]));
+        let refused = refusal(bench.run(vec![service("a")]));
         assert!(refused.contains("was changed on its way"), "{refused}");
         assert_eq!(*bench.process.fake.world(), before, "seed {seed}");
     }
@@ -862,7 +843,7 @@ fn another_administrator_never_writes_the_registry_of_the_user() {
         dword(POLICY, "LockedStartLayout"),
         apply("activationScript", script),
     ] {
-        let (refused, _) = refusal(bench.run(vec![service("a"), operation]));
+        let refused = refusal(bench.run(vec![service("a"), operation]));
         assert!(refused.contains("another one"), "{refused}");
         assert_eq!(*bench.process.fake.world(), before);
     }

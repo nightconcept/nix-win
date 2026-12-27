@@ -9,7 +9,7 @@ use windows::core::w;
 use crate::Pc;
 use crate::record::Record;
 use crate::registry::{Data, Key, RawValue, Registry, ValueState, shown, wide_bytes};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Undo, registry_place};
 
 pub(crate) const MACHINE: &str =
     "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
@@ -68,6 +68,10 @@ impl Kind for MachineVariable {
 
     fn target(&self) -> String {
         format!("machine variable {}", self.name)
+    }
+
+    fn places(&self) -> Vec<String> {
+        vec![registry_place(MACHINE, &self.name)]
     }
 
     fn validate(&self) -> Result<()> {

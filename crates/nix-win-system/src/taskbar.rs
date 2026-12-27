@@ -102,6 +102,8 @@ pub enum LayoutRead {
     /// Explorer still has to restart for it. As long as the one with this process runs, none has
     /// read it. With 0 that isn't known, so an earlier one may have.
     WaitsFor(u32),
+    /// A write of the layout has begun, which it then waits for like that. Before, it was read.
+    MayWaitFor(u32),
     /// Another Explorer did, such as that of the next sign-in, and nobody can tell its pins from
     /// those that the user made since.
     Unseen,
@@ -379,8 +381,12 @@ impl TaskbarState {
         }
     }
 
+    fn file_plans(&self, record: &Record<Self>) -> BTreeMap<PathBuf, Undo> {
+        plan_files(&self.files, &record.part(|state| state.files.clone()))
+    }
+
     fn plan_files(&self, record: &Record<Self>) -> Undo {
-        let plans = plan_files(&self.files, &record.part(|state| state.files.clone()));
+        let plans = self.file_plans(record);
         let original = &record.original;
         let folders_left =
             *original != record.applied && self.missing_folders != original.missing_folders;
@@ -468,6 +474,13 @@ impl Taskbar {
             }
         }
         Ok(true)
+    }
+
+    /// Whether an Explorer that starts now reads the layout for the first time, so that only
+    /// [`Taskbar::restart`] may restart it.
+    pub fn is_unread(&self, pc: &Pc, record: &Record) -> Result<bool> {
+        let layout = record.typed::<TaskbarState>()?.applied.layout;
+        Ok(layout != LayoutRead::Read && Self::policy_is_on(pc)?)
     }
 
     /// Restart Explorer so that it reads a changed layout, and make the record of the taskbar tell
@@ -566,9 +579,46 @@ impl Taskbar {
 impl Kind for Taskbar {
     type State = TaskbarState;
 
-    // Its record tells more: whether Explorer read the layout.
-    fn tells_a_lost_apply(&self) -> bool {
-        false
+    fn open(&self, pc: &Pc, record: &mut Record<TaskbarState>) {
+        if record.applied.layout == LayoutRead::Read && !record.is_unclear() {
+            let process = pc.explorer.shell().map_or(0, |shell| shell.taskbar_process);
+            record.applied.layout = LayoutRead::MayWaitFor(process);
+        }
+        record.open();
+    }
+
+    // The pins are in the record since before the write, with the Explorer that hadn't read it.
+    fn settle(&self, live: &TaskbarState, record: &mut Record<TaskbarState>) {
+        if !record.in_doubt() {
+            return;
+        }
+        let applied = &record.applied;
+        let mut left = applied.clone();
+        let layout = PathBuf::from(LAYOUT);
+        let render = Contents(self.render(&applied.folder).into_bytes());
+        let links = self.pins.iter().filter_map(|pin| link_for(&pin.target));
+        let links: Vec<PathBuf> = links.collect();
+        let is_wanted = |path: &Path| links.iter().any(|link| same_name(link, path));
+        // Anything but what was there and what nix-win writes is an edit of what it wrote.
+        if live.files.get(&layout) != applied.files.get(&layout) {
+            left.files.insert(layout.clone(), render);
+        }
+        for (path, contents) in live.files.iter().filter(|(path, _)| is_wanted(path)) {
+            left.files.insert(path.clone(), contents.clone());
+        }
+        left.files
+            .retain(|path, _| live.files.contains_key(path) || is_wanted(path) || *path == layout);
+        left.missing_folders = live.missing_folders.clone();
+        let is_written = left.files != applied.files;
+        let waits = match applied.layout {
+            LayoutRead::MayWaitFor(process) if is_written => LayoutRead::WaitsFor(process),
+            LayoutRead::MayWaitFor(_) => LayoutRead::Read,
+            _ if is_written => waits_for(record, 0),
+            earlier => earlier,
+        };
+        record.set(self.merge(record, &record.applied, &left));
+        record.applied.layout = waits;
+        record.settled();
     }
 
     fn target(&self) -> String {
@@ -685,9 +735,16 @@ impl Kind for Taskbar {
     }
 
     fn catch_up(&self, pc: &Pc, live: &TaskbarState, record: &mut Record<TaskbarState>) {
-        let layout = Path::new(LAYOUT);
-        if record.in_doubt() && live.files.get(layout) != record.applied.files.get(layout) {
-            record.applied.layout = waits_for(record, 0);
+        if let LayoutRead::MayWaitFor(_) = record.applied.layout {
+            record.applied.layout = LayoutRead::Read;
+        }
+        // An undo that failed midway took away the mark that Explorer read it.
+        if record.applied.layout == LayoutRead::Read
+            && record.applied.files.contains_key(Path::new(LAYOUT))
+            && matches!(is_read(pc, &live.taskband), Ok(false))
+            && let Ok(shell) = pc.explorer.shell()
+        {
+            record.applied.layout = LayoutRead::WaitsFor(shell.taskbar_process);
         }
         // The Explorer from before the layout is still there, so what changed is the user's.
         if let LayoutRead::WaitsFor(process @ 1..) = record.applied.layout
@@ -710,6 +767,9 @@ impl Kind for Taskbar {
     ) -> Result<Outcome> {
         // Asked before the write: an Explorer that starts later may read the new layout.
         let process = pc.explorer.shell().map_or(0, |shell| shell.taskbar_process);
+        if let LayoutRead::MayWaitFor(_) = record.applied.layout {
+            record.applied.layout = LayoutRead::Read;
+        }
         let (earlier, waits) = (record.applied.layout, waits_for(record, process));
         let done = self.write(pc, live);
         let written = self.write_down(pc, record, live);
@@ -782,12 +842,38 @@ impl Kind for Taskbar {
     }
 
     fn plan_undo(&self, live: &TaskbarState, record: &Record<TaskbarState>) -> Undo {
-        Undo::of_parts([live.plan_files(record), live.plan_pins(record)])
+        // The user's pins may start what nix-win keeps in its folder.
+        match live.plan_pins(record) {
+            Undo::ChangedByHand => Undo::ChangedByHand,
+            pins => Undo::of_parts([live.plan_files(record), pins]),
+        }
+    }
+
+    fn changed_by_hand(
+        &self,
+        live: &TaskbarState,
+        record: &Record<TaskbarState>,
+    ) -> Option<String> {
+        let as_it_is = "is no longer as nix-win left it, so it stays as it is";
+        if live.plan_pins(record) == Undo::ChangedByHand {
+            let why = match record.applied.layout {
+                LayoutRead::Read => as_it_is,
+                _ => {
+                    "stays as it is: Explorer read nix-win's layout while no win-rebuild ran, so \
+                     nobody can tell nix-win's pins from those that you made since"
+                }
+            };
+            return Some(format!("{} {why}", self.target()));
+        }
+        let mut plans = live.file_plans(record).into_iter();
+        let edited = plans.find(|(_, plan)| *plan == Undo::ChangedByHand);
+        edited.map(|(path, _)| format!("{} of {} {as_it_is}", path.display(), self.target()))
     }
 
     // Pins that the user made have a place in the record of their own.
     fn is_foreign(&self, live: &TaskbarState, record: &Record<TaskbarState>) -> bool {
-        live.plan_files(record) == Undo::ChangedByHand
+        let plans = live.file_plans(record);
+        plans.values().any(|plan| *plan == Undo::ChangedByHand)
     }
 
     fn put_back(
@@ -822,10 +908,13 @@ impl Kind for Taskbar {
                 wait_for_pins(pc, None)?;
             }
             let restarted = restarted?;
-            if plan == Undo::ChangedByHand
-                && let Some(left) = self.nothing_to_undo(&plan)
-            {
-                return Ok(left);
+            if plan == Undo::ChangedByHand {
+                // Read again for the words: it changed while Explorer was down.
+                let left = self.changed_by_hand(&self.read(pc)?, record);
+                return Ok(Outcome {
+                    changed_by_hand: left,
+                    ..Outcome::default()
+                });
             }
             if restarted != Restart::Done {
                 return Ok(Outcome {
@@ -1504,11 +1593,13 @@ mod tests {
             on_taskbar_with(&["Firefox"], &pc);
             let policy = set_policy(&pc);
             let wanted = taskbar(&["MSEdge"]);
-            let saved = wanted.record(&pc, None).unwrap();
+            let mut saved = wanted.record(&pc, None).unwrap();
+            wanted.open(&pc, &mut saved);
             wanted.apply(&pc, &mut saved.clone()).unwrap();
             if sign_in {
                 restart_unseen(&pc);
             }
+            wanted.settle(&wanted.read(&pc).unwrap(), &mut saved);
             let mut record = wanted.record(&pc, Some(&saved)).unwrap();
             assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
             assert_eq!(restart(&wanted, &pc, &mut record), None);
@@ -1516,8 +1607,9 @@ mod tests {
                 value.undo(&pc, &mut record).unwrap();
             }
             let undone = wanted.undo(&pc, &mut record).unwrap();
-            assert!(undone.changed_by_hand.is_some());
-            assert_eq!(pins_of(&pc), ["MSEdge"]);
+            assert_eq!(undone.changed_by_hand.is_some(), sign_in);
+            let left = if sign_in { "MSEdge" } else { "Firefox" };
+            assert_eq!(pins_of(&pc), [left]);
         }
     }
 

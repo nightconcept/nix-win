@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use nix_win_system::elevate::outlived::{Outlived, wait_in};
 use nix_win_system::elevate::{Pretend, pretend};
-use nix_win_system::testing::{FakePc, FakeService, Random, World};
+use nix_win_system::testing::{
+    FakePc, FakeService, Pinning, Random, World, band, pins_of, set_pins,
+};
 use nix_win_system::{Contents, Key, RawValue, StartType, nova_nix_takes};
 use serde_json::json;
 
@@ -13,11 +15,16 @@ use super::*;
 use crate::state::Disk;
 use crate::wanted::Want;
 
+mod any_failure;
+
 /// A PC, everything a switch works with on it, and the state that was saved last.
 struct Bench {
     /// With the lock of the state, and in place of the folder below Program Files.
     temp: tempfile::TempDir,
     fake: FakePc,
+    explorer: Pinning,
+    /// An Explorer read a layout while no run could write down what became of the pins.
+    unseen: Cell<bool>,
     user: FakeNova,
     administrator: FakeAdministrator,
     apps: FakeApps,
@@ -307,6 +314,8 @@ fn bench() -> Bench {
         serde_json::to_string(&State::default()).unwrap(),
     ));
     Bench {
+        explorer: Pinning::new(&fake),
+        unseen: Cell::default(),
         user: FakeNova {
             fake: fake.clone(),
             plans: RefCell::default(),
@@ -360,6 +369,7 @@ impl Bench {
             path,
             user: None,
             by_nova_nix: by_nova_nix.len(),
+            user_places: by_nova_nix.iter().map(place).collect(),
             user_registry: by_nova_nix,
             settings: own.into_iter().map(want).collect(),
             not_applied: Vec::new(),
@@ -380,7 +390,8 @@ impl Bench {
 
     // As a new process does: with the state that was saved, and nothing else.
     fn run<T>(&self, work: impl FnOnce(&Engine, &mut Open) -> T) -> T {
-        let pc = self.fake.pc();
+        let pc = self.explorer.pc();
+        let (pins, starts) = (pins_of(&pc), self.starts());
         let say = |text: &str| self.said.borrow_mut().push(text.to_string());
         let engine = Engine {
             pc: &pc,
@@ -399,9 +410,27 @@ impl Bench {
         let mut open = open.unwrap();
         let earlier = self.administrator.late.take();
         let done = work(&engine, &mut open);
+        let was_killed = open.state != self.state();
+        if was_killed && self.starts() > starts && pins_of(&pc) != pins {
+            self.unseen.set(true);
+        }
+        if self.explorer.is_down() {
+            self.explorer_starts();
+        }
         // If the run didn't wait for it, it does its harm now.
         earlier.into_iter().for_each(Outlived::finish);
         done
+    }
+
+    fn starts(&self) -> usize {
+        let calls = self.fake.calls();
+        calls.into_iter().filter(|call| *call == "start").count()
+    }
+
+    // Not by nix-win.
+    fn explorer_starts(&self) {
+        let read = self.explorer.sign_in();
+        self.unseen.set(self.unseen.get() || read);
     }
 
     fn try_switch(&self, wanted: &Wanted, target: Target, force: bool) -> Result<Done> {
@@ -446,107 +475,6 @@ const POLICIES: &str = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer";
 
 const ENVIRONMENT: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
 
-const TARGETS: usize = 20;
-
-// One of the settings, by a number that stays with its target.
-fn random_setting(random: &mut Random, target: usize) -> Setting {
-    let on = random.chance();
-    let data = |random: &mut Random| {
-        let values = [
-            json!(1),
-            json!("text"),
-            json!({ "type": "absent" }),
-            json!({ "type": "binary", "value": "0102" }),
-        ];
-        random.pick(&values).clone()
-    };
-    match target {
-        // nova-nix takes some of their values, and win-rebuild the others.
-        0 => registry("HKCU\\Software\\N", "A", data(random)),
-        1 => registry("HKCU\\Software\\N\\In", "B", data(random)),
-        2 => registry("HKCU\\Software\\N", "C", json!(random.below(3))),
-        3 => registry("HKLM\\SOFTWARE\\M\\In", "V", data(random)),
-        4 => registry("HKLM\\SOFTWARE\\M", "W", data(random)),
-        5 | 6 => {
-            let start = *random.pick(&["automatic", "manual", "disabled"]);
-            let name = if target == 5 { "a" } else { "b" };
-            let mut value = json!({ "name": name, "startupType": start });
-            if random.chance() {
-                value["running"] = json!(on && start != "disabled");
-            }
-            setting("service", value)
-        }
-        7 => {
-            let value = *random.pick(&["a", "%b%"]);
-            setting("machineVariable", json!({ "name": "X", "value": value }))
-        }
-        8 => setting("machinePathEntry", json!({ "entry": "C:\\New" })),
-        9 | 10 => {
-            let name = if target == 9 { "f" } else { "g" };
-            let contents = *random.pick(&["", "YQ==", "YmI="]);
-            let path = format!("D:\\data\\new\\{name}");
-            setting("file", json!({ "path": path, "contents": contents }))
-        }
-        11 => setting("optionalFeature", json!({ "name": "wsl", "enable": on })),
-        12 => setting("hibernate", json!({ "enable": on })),
-        13 => {
-            let program = *random.pick(&["a.exe", "b.exe"]);
-            let create = json!({ "program": program, "triggers": [{ "type": "logon" }] });
-            let value = json!({ "path": "\\x\\y\\T", "enable": on, "create": create });
-            setting("scheduledTask", value)
-        }
-        14 | 15 => {
-            let value = json!({ "name": "s", "text": "x", "admin": target == 15 });
-            setting("activationScript", value)
-        }
-        16 => registry(POLICIES, "DisableSearchBoxSuggestions", json!(1)),
-        17 => setting("taskbar", json!({ "pins": ["C:\\arke.exe"] })),
-        18 => {
-            let link = json!({ "target": random.pick(&["C:\\x.exe", "C:\\y.exe"]) });
-            let value = json!({ "path": "C:\\menu\\new\\a.lnk", "link": link });
-            setting("shortcut", value)
-        }
-        _ => setting(
-            "service",
-            json!({ "name": "none", "startupType": "manual" }),
-        ),
-    }
-}
-
-fn random_pc(random: &mut Random) -> Bench {
-    let bench = bench();
-    let fake = &bench.fake;
-    for name in ["a", "b"] {
-        let start = *random.pick(&[StartType::Automatic, StartType::Manual, StartType::Disabled]);
-        let running = random.chance() && start != StartType::Disabled;
-        add_service(fake, name, start, running);
-    }
-    fake.world().features.insert("wsl".into(), random.chance());
-    fake.world().hibernate = random.chance();
-    let pc = fake.pc();
-    pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
-    put(&pc, ENVIRONMENT, "Path", "C:\\Windows");
-    for software in ["hkcu\\software", "hklm\\software"] {
-        let mut world = fake.world();
-        world.registry.entry(software.into()).or_default();
-    }
-    for (key, name) in [
-        ("HKCU\\Software\\N", "A"),
-        ("HKCU\\Software\\N", "C"),
-        ("HKLM\\SOFTWARE\\M\\In", "V"),
-    ] {
-        if random.chance() {
-            put(&pc, key, name, "theirs");
-        }
-    }
-    if random.chance() {
-        pc.files
-            .write("D:\\data\\new\\f".as_ref(), b"theirs")
-            .unwrap();
-    }
-    bench
-}
-
 fn put(pc: &Pc, key: &str, name: &str, text: &str) {
     let value = RawValue::text(text);
     let key = Key::parse(key).unwrap();
@@ -562,12 +490,8 @@ fn seen_of(pc: &Pc, setting: &Setting) -> Value {
     state
 }
 
-fn seen(pc: &Pc, settings: &BTreeMap<String, Setting>) -> BTreeMap<String, Value> {
-    let found = settings.values().map(|s| (s.target(), seen_of(pc, s)));
-    found.collect()
-}
-
 /// What someone else wrote last at the place of a setting.
+#[derive(Clone)]
 struct Edit {
     setting: Setting,
     wrote: Value,
@@ -583,42 +507,82 @@ fn holds(all: &Value, part: &Value) -> bool {
 }
 
 impl Bench {
-    // Someone else writes what no config has. nova-nix answers for the values that it holds.
+    // Someone else writes what no config has. nova-nix answers for the values that it holds. None
+    // when what was written can't be known again.
     fn edit(&self, setting: &Setting, number: usize) -> Option<Edit> {
         let pc = self.fake.pc();
         let text = format!("mine {number}");
-        let field = match setting {
-            Setting::Registry(value) => {
-                let mut book = self.user.book.borrow().clone().into_iter();
-                let held = book.any(|(held, _)| held.key() == setting.key());
-                if held || self.user.stopped.borrow().is_some() {
-                    return None;
-                }
-                put(&pc, &value.key.to_string(), &value.name, &text);
-                "value"
+        let value = |key: &str, name: &str| {
+            let mut book = self.user.book.borrow().clone().into_iter();
+            let at = registry(key, name, json!(0)).key();
+            let held = book.any(|(held, _)| held.key() == at);
+            if held || self.user.stopped.borrow().is_some() {
+                return None;
             }
-            Setting::MachineVariable(variable) => {
-                put(&pc, ENVIRONMENT, &variable.name, &text);
-                "value"
-            }
-            Setting::File(file) => {
-                pc.files.write(&file.path, text.as_bytes()).unwrap();
-                "contents"
-            }
-            Setting::Shortcut(shortcut) => {
-                pc.files.write(&shortcut.path, text.as_bytes()).unwrap();
-                "file"
-            }
+            put(&pc, key, name, &text);
+            Some(json!(RawValue::text(&text)))
+        };
+        let file = |path: &Path| {
+            pc.files.write(path, text.as_bytes()).unwrap();
+            Some(json!(Contents(text.clone().into_bytes())))
+        };
+        let world = || self.fake.world();
+        let wrote = match setting {
+            Setting::Registry(wanted) => value(&wanted.key.to_string(), &wanted.name),
+            Setting::MachineVariable(variable) => value(ENVIRONMENT, &variable.name),
+            Setting::File(wanted) => file(&wanted.path),
+            Setting::Shortcut(shortcut) => file(&shortcut.path),
             Setting::Service(service) if service.name != "none" => {
                 let start = StartType::Other(100 + number as u32);
                 pc.services.set_start_type(&service.name, start).unwrap();
-                "startupType"
+                Some(json!(start))
             }
-            _ => return None,
+            Setting::Startup(startup) if number.is_multiple_of(2) => {
+                let run = startup.run_value().unwrap();
+                run.and_then(|run| value(&run.key.to_string(), &run.name))
+            }
+            Setting::Startup(startup) => {
+                let mut other = startup.clone();
+                (other.enable, other.command) = (number % 4 == 1, None);
+                let other = Setting::Startup(other);
+                let mut record = other.record(&pc, None).unwrap();
+                other.apply(&pc, &mut record).unwrap();
+                None
+            }
+            Setting::FileManager(manager) => {
+                let values = manager.values().unwrap();
+                let one = &values[number % values.len()];
+                value(&one.key.to_string(), &one.name)
+            }
+            Setting::Taskbar(_) => {
+                let mut pins = pins_of(&pc);
+                pins.push(format!("Mine{number}"));
+                set_pins(&pc, &pins);
+                None
+            }
+            Setting::OptionalFeature(_) => {
+                world().features.values_mut().for_each(|on| *on = !*on);
+                None
+            }
+            Setting::Hibernate(_) => {
+                let mut world = world();
+                world.hibernate = !world.hibernate;
+                None
+            }
+            Setting::ScheduledTask(_) => {
+                for task in world().tasks.values_mut() {
+                    match number.is_multiple_of(2) {
+                        true => task.enabled = !task.enabled,
+                        false => task.xml = task.xml.replace(".exe", "2.exe"),
+                    }
+                }
+                None
+            }
+            _ => None,
         };
-        Some(Edit {
+        wrote.map(|wrote| Edit {
             setting: setting.clone(),
-            wrote: setting.read(&pc).unwrap()[field].clone(),
+            wrote,
         })
     }
 
@@ -641,247 +605,6 @@ impl Bench {
         let mut all = originals.chain(copies).chain([live, stopped]);
         all.any(|found| holds(&found, &edit.wrote))
     }
-}
-
-/// What a seed did so far.
-struct Story<'a> {
-    bench: &'a Bench,
-    steps: Vec<String>,
-    places: Vec<Setting>,
-    edits: BTreeMap<String, Edit>,
-    /// Everything that someone else ever wrote, with its target.
-    wrote: Vec<(String, Value)>,
-}
-
-impl Story<'_> {
-    fn others_edit(&mut self, random: &mut Random) {
-        // An edit at the very moment of a write is lost with any program.
-        self.bench.administrator.finish_late();
-        for _ in 0..random.below(3) {
-            if self.places.is_empty() {
-                return;
-            }
-            let place = random.pick(&self.places);
-            if let Some(edit) = self.bench.edit(place, self.wrote.len()) {
-                let step = format!("someone else sets {} to {}", place.target(), edit.wrote);
-                self.steps.push(step);
-                self.wrote.push((place.target(), edit.wrote.clone()));
-                self.edits.insert(place.key(), edit);
-            }
-        }
-    }
-
-    fn ran(&mut self, what: &str, done: &Result<Done>) {
-        self.steps.push(format!("{what}: {done:#?}"));
-        for edit in self.edits.values() {
-            let gone = format!("{} at {} is gone", edit.wrote, edit.setting.target());
-            assert!(self.bench.has(edit), "{gone}\n{self}");
-        }
-        if let Err(error) = done {
-            let refused = error.to_string().contains("no longer as nix-win");
-            assert!(!refused || !self.edits.is_empty(), "nobody edited\n{self}");
-        }
-    }
-
-    // As a user who reads the refusal and then insists.
-    fn goes_to(&mut self, wanted: &Wanted, target: Target) -> Done {
-        let mut done = self.bench.try_switch(wanted, target, false);
-        self.ran(&format!("then to {target:?} {:?}", wanted.path), &done);
-        if done.is_err() {
-            done = self.bench.try_switch(wanted, target, true);
-            self.ran("with --force", &done);
-        }
-        let done = done.unwrap_or_else(|e| panic!("{e:#}\n{self}"));
-        assert_eq!(done.problems, Vec::<String>::new(), "{self}");
-        assert_reached(self.bench, wanted, &done, &self.to_string());
-        done
-    }
-}
-
-impl std::fmt::Display for Story<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.steps.join("\n"))
-    }
-}
-
-fn waits(done: &Done, kept: &Kept) -> bool {
-    let target = kept.setting.target();
-    done.waits.iter().any(|why| why.starts_with(&target))
-}
-
-fn assert_reached(bench: &Bench, wanted: &Wanted, done: &Done, context: &str) {
-    let pc = bench.fake.pc();
-    let own = wanted.settings.iter().map(|want| want.setting.clone());
-    let user = wanted.user_registry.iter().cloned().map(Setting::Registry);
-    for setting in own.chain(user).filter(|setting| !is_script(setting)) {
-        let live = setting.read(&pc).unwrap();
-        let compared = setting.compare(&live).unwrap();
-        assert!(
-            matches!(compared, Comparison::Same | Comparison::NotHere(_)),
-            "{context}\n{setting:?}: {compared:?}"
-        );
-    }
-    let state = bench.state();
-    let keys: BTreeSet<String> = wanted.settings.iter().map(|w| w.setting.key()).collect();
-    for kept in &state.settings {
-        assert!(
-            keys.contains(&kept.setting.key()) || waits(done, kept),
-            "{context}\n{kept:?}"
-        );
-    }
-    let kept: BTreeSet<String> = state.settings.iter().map(|k| k.setting.key()).collect();
-    assert!(kept.is_superset(&keys), "{context}");
-}
-
-#[test]
-fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
-    let seeds = match std::env::var("NIX_WIN_SEEDS") {
-        Ok(range) => {
-            let (from, to) = range.split_once("..").unwrap();
-            from.parse().unwrap()..to.parse().unwrap()
-        }
-        Err(_) => 0..300,
-    };
-    for seed in seeds {
-        let random = &mut Random::new(seed);
-        let bench = random_pc(random);
-        let pc = bench.fake.pc();
-        let mut generations: Vec<Wanted> = Vec::new();
-        let mut settings: BTreeMap<String, Setting> = BTreeMap::new();
-        let mut last: BTreeMap<usize, Setting> = BTreeMap::new();
-        let mut plans: Vec<(String, Vec<Setting>)> = Vec::new();
-        for number in 0..2 + random.below(3) {
-            last.retain(|_, _| random.below(3) > 0);
-            for _ in 0..random.below(6) {
-                let target = random.below(TARGETS);
-                last.insert(target, random_setting(random, target));
-            }
-            plans.push((number.to_string(), last.values().cloned().collect()));
-        }
-        for (_, wanted) in &plans {
-            for part in wanted.iter().flat_map(|s| s.clone().parts(&pc).unwrap()) {
-                settings.insert(part.key(), part);
-            }
-        }
-        let before = seen(&pc, &settings);
-        let world = bench.fake.world().clone();
-        let mut story = Story {
-            bench: &bench,
-            steps: vec![format!("seed {seed}")],
-            places: settings.values().cloned().collect(),
-            edits: BTreeMap::new(),
-            wrote: Vec::new(),
-        };
-        // Half of them have nobody else, to see that none of nix-win's own work looks like it.
-        let others = random.chance();
-
-        for (name, wanted) in plans {
-            let wanted = bench.plan(&name, wanted);
-            if others {
-                story.others_edit(random);
-            }
-            let force = random.below(4) == 0;
-            let how = [
-                Pretend::Agree,
-                Pretend::Agree,
-                Pretend::Decline,
-                Pretend::EndAfter(random.below(3)),
-                Pretend::LoseResults,
-            ];
-            bench.administrator.how.set(*random.pick(&how));
-            let outlives = (random.below(6) == 0).then(|| random.below(4));
-            bench.administrator.outlives.set(outlives);
-            let (writes, for_good) = (random.below(60), random.chance());
-            bench.fake.refuse_after(writes, for_good);
-            let numbers = bench.state().generations;
-            let older = random.below(4) == 0 && !numbers.is_empty();
-            let (what, done) = if random.below(8) == 0 {
-                let done = bench.run(|engine, open| engine.restore(open, None));
-                ("restore".to_string(), done)
-            } else if older {
-                let generation = random.pick(&numbers).clone();
-                let plan = generations
-                    .iter()
-                    .find(|w| w.path.ends_with(format!("{}/plan.json", generation.plan)));
-                let target = Target::Generation(generation.number);
-                let done = bench.try_switch(plan.unwrap(), target, force);
-                (format!("rollback to {}", generation.number), done)
-            } else {
-                let own = wanted.settings.iter().map(|want| json!(want.setting));
-                let user = wanted.user_registry.iter().map(|value| json!(value));
-                let wants: Vec<String> = own.chain(user).map(|s| format!("\n    {s}")).collect();
-                let done = bench.try_switch(&wanted, Target::Config, force);
-                (format!("switch to{}\n ", wants.concat()), done)
-            };
-            let refused = bench.fake.refuse_none();
-            let outlived = outlives.filter(|_| bench.administrator.outlives.take().is_none());
-            let how = bench.administrator.how.get();
-            let what = format!(
-                "{what} (force {force}, {how:?}, {writes} writes, for good {for_good}, refused {refused}, the step outlived it after {outlived:?} writes)"
-            );
-            story.ran(&what, &done);
-            generations.push(wanted);
-        }
-
-        bench.administrator.how.set(Pretend::Agree);
-        for at in [generations.len() - 1, random.below(generations.len())] {
-            if others {
-                story.others_edit(random);
-            }
-            story.goes_to(&generations[at], Target::Config);
-        }
-        let state = bench.state();
-        let older = random.pick(&state.generations).clone();
-        let wanted = generations
-            .iter()
-            .find(|w| w.path.ends_with(format!("{}/plan.json", older.plan)))
-            .unwrap();
-        story.goes_to(wanted, Target::Generation(older.number));
-        if others {
-            story.others_edit(random);
-        }
-
-        let done = bench.restore();
-        story.ran("restore", &Ok(done.clone()));
-        assert_eq!(done.problems, Vec::<String>::new(), "{story}");
-        let said = bench.said.borrow();
-        let left = |target| {
-            let mut said = said.iter().filter(|text| text.contains("stays as it is"));
-            said.any(|text| text.contains(target))
-        };
-        for (target, was) in &before {
-            let now = &seen(&pc, &settings)[target];
-            let mut wrote = story.wrote.iter();
-            let is_theirs = wrote.any(|(at, wrote)| at == target && holds(now, wrote));
-            assert!(
-                now == was || is_theirs || left(target),
-                "{target} was {was}, now {now}\n{story}"
-            );
-        }
-        let state = bench.state();
-        assert!(
-            state.settings.iter().all(|kept| waits(&done, kept)),
-            "{story}"
-        );
-        assert!(!state.nova_nix && state.current.is_none());
-        if !others && state.settings.is_empty() && done.left.is_empty() {
-            assert_eq!(left_behind(&world, &bench.fake.world()), [""; 0], "{story}");
-        }
-    }
-}
-
-// The empty keys and folders that a restore forgot. A key that both nova-nix and win-rebuild wrote
-// in can stay, since neither knows which of them made it for the other. So can a folder of tasks,
-// after a kill between the making of two.
-fn left_behind(before: &World, now: &World) -> Vec<String> {
-    let is_new = |key: &&String| {
-        !before.registry.contains_key(*key) && !key.starts_with("hkcu\\software\\n")
-    };
-    let keys = now.registry.keys().filter(is_new);
-    let folders = now.folders.difference(&before.folders);
-    // After a kill nix-win's own cache may keep the folder of the taskbar's layout.
-    let folders = folders.filter(|folder| !folder.starts_with("c:\\users"));
-    keys.chain(folders).cloned().collect()
 }
 
 fn binary(name: &str, hex: &str) -> Setting {
@@ -1260,7 +983,8 @@ fn an_undo_that_has_to_wait_keeps_its_record_until_it_is_done() {
     let pc = bench.fake.pc();
     pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
     bench.fake.world().shell.taskbar_process = 1;
-    let before = bench.fake.world().clone();
+    set_pins(&pc, &["Firefox".into()]);
+    let before = bench.fake.world().files.clone();
     let taskbar = setting("taskbar", json!({ "pins": ["C:\\arke.exe"] }));
     bench.switch(&bench.plan("1", vec![taskbar]));
     let is_kept = |bench: &Bench| {
@@ -1280,7 +1004,31 @@ fn an_undo_that_has_to_wait_keeps_its_record_until_it_is_done() {
     bench.administrator.how.set(Pretend::Agree);
     assert_eq!(bench.restore().waits, [""; 0]);
     assert!(!is_kept(&bench));
-    assert_eq!(*bench.fake.world(), before);
+    assert_eq!(pins_of(&pc), ["Firefox"]);
+    assert_eq!(bench.fake.world().files, before);
+}
+
+#[test]
+fn a_restart_for_something_else_that_reads_the_layout_loses_no_pins() {
+    let bench = bench();
+    let pc = bench.fake.pc();
+    pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
+    bench.fake.world().shell.taskbar_process = 1;
+    set_pins(&pc, &["Firefox".into()]);
+    let taskbar = setting("taskbar", json!({ "pins": ["C:\\arke.exe"] }));
+    let advanced = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    let advanced = registry(advanced, "V", json!({ "type": "binary", "value": "01" }));
+    bench.fake.world().shell.folder_windows = 1;
+    bench.switch(&bench.plan("1", vec![taskbar, advanced]));
+    bench.fake.world().shell.folder_windows = 0;
+    // The policies stay, so the Explorer that starts for the other value reads the layout.
+    bench.administrator.how.set(Pretend::Decline);
+    let starts = bench.starts();
+    assert_eq!(bench.restore().waits.len(), 1);
+    assert!(bench.starts() > starts);
+    bench.administrator.how.set(Pretend::Agree);
+    assert_eq!(bench.restore().left, [""; 0]);
+    assert_eq!(pins_of(&pc), ["Firefox"]);
 }
 
 #[test]
@@ -1398,4 +1146,49 @@ fn nova_nix_never_takes_over_what_win_rebuild_could_not_put_back() {
         bench.switch(&bench.plan("1", vec![binary("A", "01")]));
     }
     assert!(stopped > 0);
+}
+
+#[test]
+fn a_value_that_equals_the_plan_is_the_users_when_nix_win_wrote_nothing() {
+    let machine = registry("HKLM\\SOFTWARE\\M", "W", json!(1));
+    for nova_nix_fails in [true, false] {
+        let bench = bench();
+        put(&bench.fake.pc(), "HKLM\\SOFTWARE\\M", "W", "before");
+        let user = registry("HKCU\\Software\\N", "A", json!(1));
+        let plan = bench.plan("1", vec![user, machine.clone()]);
+        bench.user.fails.set(nova_nix_fails);
+        bench.administrator.how.set(Pretend::Decline);
+        assert_eq!(bench.switch(&plan).problems.len(), 1);
+        // The user sets the same by hand.
+        let pc = bench.fake.pc();
+        let mut mine = machine.record(&pc, None).unwrap();
+        machine.apply(&pc, &mut mine).unwrap();
+        let mine = live(&bench, &machine);
+        bench.user.fails.set(false);
+        bench.administrator.how.set(Pretend::Agree);
+        bench.switch(&plan);
+        assert_eq!(bench.restore().left, [""; 0]);
+        assert_eq!(live(&bench, &machine), mine);
+    }
+}
+
+#[test]
+fn a_machine_value_changes_its_kind_in_two_switches() {
+    let bench = bench();
+    let key = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    let raw = registry(key, "App", json!({ "type": "binary", "value": "0300" }));
+    let before = bench.fake.world().clone();
+    let entry = setting(
+        "startup",
+        json!({ "name": "App", "enable": false, "from": "hklm" }),
+    );
+    let (raw, entry) = (bench.plan("1", vec![raw]), bench.plan("2", vec![entry]));
+    bench.switch(&raw);
+    let refused = bench.try_switch(&entry, Target::Config, true).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("take both out of the config"), "{refused}");
+    bench.switch(&bench.plan("3", Vec::new()));
+    assert!(bench.switch(&entry).problems.is_empty());
+    bench.restore();
+    assert_eq!(*bench.fake.world(), before);
 }

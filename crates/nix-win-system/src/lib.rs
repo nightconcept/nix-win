@@ -65,7 +65,7 @@ pub use registry::{
 };
 pub use script::{ActivationScript, LiveScripts, ScriptRun, Scripts};
 pub use service::{LiveServices, Running, Service, ServiceState, Services, StartType};
-pub use setting::{Comparison, Kind, Outcome, Setting, Undo};
+pub use setting::{Comparison, Kind, Outcome, Part, Setting, Undo, file_place, registry_place};
 pub use shortcut::{Contents, Link, Shortcut, ShortcutState};
 pub use startup::{Startup, StartupEntry, StartupSource, StartupState};
 pub use task::{

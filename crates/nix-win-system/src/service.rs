@@ -20,7 +20,7 @@ use crate::Pc;
 use crate::found::Found;
 use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, RawValue, Registry};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Part, Undo};
 
 /// When Windows starts a service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +54,12 @@ impl StartType {
             Self::Disabled => "disabled".into(),
             Self::Other(number) => format!("start type {number}"),
         }
+    }
+
+    // Windows takes the delay in a second write, so one can be there in place of the other when
+    // that was interrupted.
+    fn is_automatic(self) -> bool {
+        matches!(self, Self::Automatic | Self::AutomaticDelayed)
     }
 }
 
@@ -133,9 +139,8 @@ impl Service {
         Ok(())
     }
 
-    // The start type is that of `live` or of `target` whenever this is interrupted, or an undo that
-    // is run again would take it for a hand edit. Only a service that is disabled before and after
-    // is on manual while it starts, because Windows starts no disabled one.
+    // A service that is disabled before and after is on manual while it starts, because Windows
+    // starts no disabled one.
     fn bring_to(&self, pc: &Pc, live: &ServiceState, target: &ServiceState) -> Result<Outcome> {
         self.refuse_driver(pc)?;
         let (services, name) = (&*pc.services, self.name.as_str());
@@ -258,52 +263,60 @@ impl Kind for Service {
     }
 
     fn plan_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Undo {
+        let start = plan_start(live, record);
         let (original, applied) = (&record.original, &record.applied);
         let (Some(now), Some(first), Some(last)) = (&live.0, &original.0, &applied.0) else {
-            return match live == original {
-                true => Undo::Nothing,
-                false => Undo::ChangedByHand,
-            };
+            return start;
         };
         let running = match now.running {
             // An administrator can tell, so it is for the elevated step to decide.
             Running::Unknown if first.running != last.running => Undo::PutBack,
-            // A lost apply may have started it. It stays, but not without a word.
-            running
-                if record.in_doubt()
-                    && first.running == last.running
-                    && running != first.running =>
-            {
-                Undo::ChangedByHand
-            }
-            running if running == running_after_undo(now, first, last) => Undo::Nothing,
+            running if running == running_after_undo(now, first, last, &start) => Undo::Nothing,
             _ => Undo::PutBack,
         };
-        let startup_type = record.part(|state| state.0.as_ref().map(|state| state.startup_type));
-        Undo::of_parts([Undo::of(&Some(now.startup_type), &startup_type), running])
+        Undo::of_parts([start, running])
     }
 
-    // Services start and stop by themselves, so only the start type tells of someone else.
-    fn is_foreign(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
-        let start = |state: &Self::State| state.0.as_ref().map(|state| state.startup_type);
-        Undo::of(&start(live), &record.part(start)) == Undo::ChangedByHand
+    // A service starts and stops by itself, so only the start type can be a hand edit.
+    fn parts(&self, live: &Self::State, record: &Record<Self::State>) -> Vec<Part> {
+        vec![Part {
+            place: self.key(),
+            name: format!("the start type of {}", self.target()),
+            undo: plan_start(live, record),
+            is_ours: record.is_ours(),
+        }]
     }
+
+    fn after_lost_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Self::State {
+        let mut left = record.applied.clone();
+        if let (Some(left), Some(now), Some(first)) = (&mut left.0, &live.0, &record.original.0) {
+            let (is, original) = (now.startup_type, first.startup_type);
+            let is_delayed_next = is.is_automatic() && original.is_automatic();
+            let was_to_start = is == StartType::Manual
+                && original == StartType::Disabled
+                && first.running == Running::Running;
+            if is_delayed_next || was_to_start {
+                left.startup_type = is;
+            }
+        }
+        left
+    }
+
+    const TELLS_EACH_PART: bool = true;
 
     fn after_lost_apply(&self, applied: &Self::State, live: &Self::State) -> Self::State {
         let (Some(last), Some(now)) = (&applied.0, &live.0) else {
             return applied.clone();
         };
-        if self.compare(live) == Comparison::Same {
-            return live.clone();
-        }
-        let mut left = last.clone();
-        if now.startup_type == self.startup_type {
-            left.startup_type = now.startup_type;
-        }
-        if self.running.map(|on| Some(on).into()) == Some(now.running) {
-            left.running = now.running;
-        }
-        Found(Some(left))
+        let (is, was, wanted) = (now.startup_type, last.startup_type, self.startup_type);
+        let is_midway = is.is_automatic() && wanted.is_automatic();
+        Found(Some(ServiceState {
+            startup_type: if is == was || is_midway { is } else { wanted },
+            running: match self.running.map(|on| Running::from(Some(on))) {
+                Some(running) if running == now.running => running,
+                _ => last.running,
+            },
+        }))
     }
 
     fn put_back(
@@ -316,21 +329,34 @@ impl Kind for Service {
         let (Some(live), Some(original), Some(applied)) = (&live.0, &original.0, &applied.0) else {
             return Ok(Outcome::default());
         };
+        let start = plan_start(&Found(Some(live.clone())), record);
         let target = ServiceState {
-            startup_type: original.startup_type,
-            running: running_after_undo(live, original, applied),
+            startup_type: match start {
+                Undo::PutBack => original.startup_type,
+                _ => live.startup_type,
+            },
+            running: running_after_undo(live, original, applied, &start),
         };
         self.bring_to(pc, live, &target)
     }
 }
 
-// Services start and stop by themselves, so one that did since is no hand edit and stays as it is.
+fn plan_start(live: &Found<ServiceState>, record: &Record<Found<ServiceState>>) -> Undo {
+    let start = |state: &Found<ServiceState>| state.0.as_ref().map(|state| state.startup_type);
+    let record = record.part(start);
+    Undo::of(&start(live), &record).unless_untouched(&record)
+}
+
+// One that started or stopped since is no hand edit and stays as it is. So does one that someone
+// disabled.
 fn running_after_undo(
     live: &ServiceState,
     original: &ServiceState,
     applied: &ServiceState,
+    start: &Undo,
 ) -> Running {
-    if live.running == applied.running && original.running != Running::Unknown {
+    let is_off = *start == Undo::ChangedByHand && live.startup_type == StartType::Disabled;
+    if live.running == applied.running && original.running != Running::Unknown && !is_off {
         original.running
     } else {
         live.running

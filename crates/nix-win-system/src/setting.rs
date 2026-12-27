@@ -1,4 +1,5 @@
-use std::fmt::Debug;
+use std::fmt::{Debug, Display};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -17,7 +18,7 @@ use crate::record::Record;
 use crate::registry::RegistryValue;
 use crate::script::ActivationScript;
 use crate::service::Service;
-use crate::shortcut::Shortcut;
+use crate::shortcut::{Shortcut, saved_form};
 use crate::startup::Startup;
 use crate::task::ScheduledTask;
 use crate::taskbar::Taskbar;
@@ -40,7 +41,8 @@ pub enum Undo {
     /// The PC has the original already, or nix-win never wrote what differs.
     Nothing,
     PutBack,
-    /// The PC has neither the original nor what nix-win left there. It stays as it is.
+    /// Nothing of nix-win is left: the PC has neither the original nor what nix-win left there. It
+    /// stays as it is.
     ChangedByHand,
     /// There is no way back, for the reason given.
     Impossible(String),
@@ -57,25 +59,46 @@ impl Undo {
         }
     }
 
-    // For one of several parts: one that nix-win never wrote is no reason to keep the others.
+    // For one of several parts: nobody asks about one that nix-win never wrote.
     pub(crate) fn unless_untouched<T: PartialEq>(self, record: &Record<T>) -> Self {
         match self {
-            Self::ChangedByHand if record.original == record.applied && !record.in_doubt() => {
-                Self::Nothing
-            }
+            Self::ChangedByHand if !record.is_ours() => Self::Nothing,
             plan => plan,
         }
     }
 
-    // A setting stays whole when one of its parts was changed by hand.
+    // Each part goes back or stays for itself.
     pub(crate) fn of_parts(parts: impl IntoIterator<Item = Undo>) -> Self {
-        parts
-            .into_iter()
-            .fold(Self::Nothing, |all, part| match (&all, &part) {
-                (Self::ChangedByHand, _) | (_, Self::Nothing) => all,
-                _ => part,
-            })
+        let parts: Vec<Undo> = parts.into_iter().collect();
+        let mut plans = [Self::PutBack, Self::ChangedByHand].into_iter();
+        plans
+            .find(|plan| parts.contains(plan))
+            .unwrap_or(Self::Nothing)
     }
+}
+
+/// One thing on the PC that a setting may write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// In one spelling, whichever kind of setting writes it.
+    pub place: String,
+    /// What to call it, with the target of the setting.
+    pub name: String,
+    pub undo: Undo,
+    /// nix-win has it, or may have it.
+    pub is_ours: bool,
+}
+
+/// The place of a registry value.
+pub fn registry_place(key: impl Display, name: &str) -> String {
+    // The name of a value can hold a `\`, and a key's can't be empty, so `\\` ends the key.
+    format!("{key}\\\\{name}").to_lowercase()
+}
+
+/// The place of a file, by its full path.
+pub fn file_place(path: &Path) -> String {
+    let path = saved_form(&path.display().to_string());
+    format!("the file {path}").to_lowercase()
 }
 
 /// What an `apply` or `undo` did.
@@ -93,7 +116,7 @@ pub struct Outcome {
     /// again at the next switch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<String>,
-    /// Why `undo` changed nothing: the target is no longer as nix-win left it.
+    /// What `undo` left: it is no longer as nix-win left it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_by_hand: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -132,6 +155,28 @@ pub trait Kind: Serialize + DeserializeOwned {
     /// one key contradict each other.
     fn key(&self) -> String {
         self.target().to_lowercase()
+    }
+
+    /// The places that this may write, in the order of `parts`.
+    fn places(&self) -> Vec<String> {
+        vec![self.key()]
+    }
+
+    /// The things that a record tells of, each with what `undo` does to it on a PC of which `read`
+    /// gives `live`.
+    fn parts(&self, live: &Self::State, record: &Record<Self::State>) -> Vec<Part> {
+        let parts = self.places().into_iter().map(|place| Part {
+            place,
+            name: self.target(),
+            undo: self.plan_undo(live, record),
+            is_ours: record.is_ours(),
+        });
+        parts.collect()
+    }
+
+    /// Count what is at these places as written by nix-win.
+    fn adopt(&self, found: &Self::State, record: &mut Record<Self::State>, _places: &[String]) {
+        record.applied = found.clone();
     }
 
     fn validate(&self) -> Result<()>;
@@ -213,13 +258,33 @@ pub trait Kind: Serialize + DeserializeOwned {
         self.check_record(last)?;
         let mut last = last.clone();
         self.catch_up(pc, &live, &mut last);
-        Ok(last.reopened(|last| self.merge(last, &live, &live)))
+        Ok(last.refreshed(|last| self.merge(last, &live, &live)))
+    }
+
+    /// The record to save right before an apply, so that one that ends without a word is known.
+    fn open(&self, _pc: &Pc, record: &mut Record<Self::State>) {
+        record.open();
     }
 
     /// Whether applying would replace what someone else left there: neither the original nor what
     /// nix-win last wrote.
     fn is_foreign(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
-        self.plan_undo(live, record) == Undo::ChangedByHand
+        self.changed_by_hand(live, record).is_some()
+    }
+
+    /// What `undo` leaves, since it is no longer as nix-win left it.
+    fn changed_by_hand(&self, live: &Self::State, record: &Record<Self::State>) -> Option<String> {
+        let parts = self.parts(live, record).into_iter();
+        let changed = parts.filter(|part| part.undo == Undo::ChangedByHand);
+        let names: Vec<String> = changed.map(|part| part.name).collect();
+        let is = if names.len() > 1 { "are" } else { "is" };
+        let it = if names.len() > 1 {
+            "they stay as they are"
+        } else {
+            "it stays as it is"
+        };
+        let names = names.join(" and ");
+        (!names.is_empty()).then(|| format!("{names} {is} no longer as nix-win left it, so {it}"))
     }
 
     fn apply(&self, pc: &Pc, record: &mut Record<Self::State>) -> Result<Outcome> {
@@ -269,21 +334,21 @@ pub trait Kind: Serialize + DeserializeOwned {
     /// Bring a record up to date with what happened since, where the PC still tells.
     fn catch_up(&self, _pc: &Pc, _live: &Self::State, _record: &mut Record<Self::State>) {}
 
-    /// Update the record after a write, whether or not it failed.
+    /// Update the record after a write, whether or not it failed. Tells whether anything changed.
     fn write_down(
         &self,
         pc: &Pc,
         record: &mut Record<Self::State>,
         before: &Self::State,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match self.read(pc) {
             Ok(after) => {
                 record.set(self.merge(record, before, &after));
                 record.close();
-                Ok(())
+                Ok(after != *before)
             }
             Err(error) => {
-                record.leave_open();
+                record.open();
                 Err(error).with_context(|| format!("read {} after a change", self.target()))
             }
         }
@@ -308,10 +373,8 @@ pub trait Kind: Serialize + DeserializeOwned {
         Some(outcome)
     }
 
-    /// Whether a PC that is as wanted tells that a lost apply did its work.
-    fn tells_a_lost_apply(&self) -> bool {
-        true
-    }
+    /// Whether `after_lost_apply` tells for each part whether the lost apply wrote it.
+    const TELLS_EACH_PART: bool = false;
 
     /// What a lost apply left, as far as the PC tells: `applied`, with those parts of `live` that
     /// are as wanted. A setting with several writes can have been ended between two of them.
@@ -322,19 +385,29 @@ pub trait Kind: Serialize + DeserializeOwned {
         }
     }
 
+    /// What nix-win has on a PC where an undo ended without a word. One of several writes can have
+    /// ended between two of them, and left something that is in neither state.
+    fn after_lost_undo(&self, _live: &Self::State, record: &Record<Self::State>) -> Self::State {
+        record.applied.clone()
+    }
+
     // Someone else may have written the very same. Putting back the original is then still what
     // the user asks for, while leaving it would lose the original of everything that a killed
     // elevated step did.
     fn settle(&self, live: &Self::State, record: &mut Record<Self::State>) {
-        if !record.in_doubt() || !self.tells_a_lost_apply() {
+        if record.is_undoing() {
+            record.applied = self.after_lost_undo(live, record);
+            record.settled();
+        }
+        if !record.in_doubt() {
             return;
         }
         let left = self.after_lost_apply(&record.applied, live);
         if left != record.applied {
             record.set(self.merge(record, &record.applied, &left));
-            if left == *live {
-                record.close();
-            }
+        }
+        if Self::TELLS_EACH_PART || left == *live {
+            record.settled();
         }
     }
 
@@ -343,26 +416,27 @@ pub trait Kind: Serialize + DeserializeOwned {
         self.check_record(record)?;
         let live = self.read(pc)?;
         self.catch_up(pc, &live, record);
-        if let Some(outcome) = self.nothing_to_undo(&self.plan_undo(&live, record)) {
+        if let Some(outcome) = self.nothing_to_undo(&live, record) {
             return Ok(outcome);
         }
+        let left = self.changed_by_hand(&live, record);
         let done = self.put_back(pc, &live, record);
         let written = self.write_down(pc, record, &live);
-        let outcome = done?;
-        written?;
+        let mut outcome = done?;
+        outcome.changed &= written?;
+        if outcome.pending.is_none() && outcome.changed_by_hand.is_none() {
+            outcome.changed_by_hand = left;
+        }
         Ok(outcome)
     }
 
-    fn nothing_to_undo(&self, undo: &Undo) -> Option<Outcome> {
-        match undo {
+    fn nothing_to_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Option<Outcome> {
+        match self.plan_undo(live, record) {
             Undo::PutBack => None,
             Undo::Nothing => Some(Outcome::default()),
             Undo::Impossible(why) => Some(Outcome::note(why)),
             Undo::ChangedByHand => Some(Outcome {
-                changed_by_hand: Some(format!(
-                    "{} is no longer as nix-win left it, so it stays as it is",
-                    self.target()
-                )),
+                changed_by_hand: self.changed_by_hand(live, record),
                 ..Outcome::default()
             }),
         }
@@ -393,6 +467,29 @@ macro_rules! settings {
                 match self { $(Self::$variant(k) => k.key(),)+ }
             }
 
+            /// The places that this may write.
+            pub fn places(&self) -> Vec<String> {
+                match self { $(Self::$variant(k) => k.places(),)+ }
+            }
+
+            /// The things that a record tells of, on a PC of which `read` gives `live`.
+            pub fn parts_of(&self, live: &Value, record: &Record) -> Result<Vec<Part>> {
+                match self { $(Self::$variant(k) => {
+                    Ok(k.parts(&state::<$kind>(live)?, &record.typed()?))
+                })+ }
+            }
+
+            /// Count what is at these places as written by nix-win, so that `undo` puts back the
+            /// original in place of it.
+            pub fn adopt(&self, found: &Value, record: &mut Record, at: &[String]) -> Result<()> {
+                match self { $(Self::$variant(k) => {
+                    let mut typed = record.typed()?;
+                    k.adopt(&state::<$kind>(found)?, &mut typed, at);
+                    *record = typed.to_json()?;
+                    Ok(())
+                })+ }
+            }
+
             pub fn validate(&self) -> Result<()> {
                 match self { $(Self::$variant(k) => k.validate(),)+ }
             }
@@ -412,12 +509,22 @@ macro_rules! settings {
             }
 
             /// The record to apply with, from that of the last generation if it had this setting.
-            /// Make those of all settings before the first `apply`, and save them then: they tell
-            /// what was there if this process ends before it is done.
             pub fn record(&self, pc: &Pc, last: Option<&Record>) -> Result<Record> {
                 match self { $(Self::$variant(k) => {
                     let last = last.map(Record::typed).transpose()?;
                     k.record(pc, last.as_ref())?.to_json()
+                })+ }
+            }
+
+            /// Marks the record for an apply that is about to begin. Save it with this setting before
+            /// the apply, and only then: what the PC has after one that ended without a word tells
+            /// whether it wrote.
+            pub fn open(&self, pc: &Pc, record: &mut Record) -> Result<()> {
+                match self { $(Self::$variant(k) => {
+                    let mut typed = record.typed()?;
+                    k.open(pc, &mut typed);
+                    *record = typed.to_json()?;
+                    Ok(())
                 })+ }
             }
 
@@ -485,8 +592,15 @@ macro_rules! settings {
                 })+ }
             }
 
-            /// Puts back what nix-win changed, to what was there before its first change. Where
-            /// the PC no longer has what nix-win left, nothing is put back. After an error or
+            /// What `undo` would leave on such a PC, since it is no longer as nix-win left it.
+            pub fn changed_by_hand(&self, live: &Value, record: &Record) -> Result<Option<String>> {
+                match self { $(Self::$variant(k) => {
+                    Ok(k.changed_by_hand(&state::<$kind>(live)?, &record.typed()?))
+                })+ }
+            }
+
+            /// Puts back what nix-win changed, to what was there before its first change. What
+            /// the PC no longer has as nix-win left it stays, part by part. After an error or
             /// `pending`, save the record and undo again.
             pub fn undo(&self, pc: &Pc, record: &mut Record) -> Result<Outcome> {
                 match self { $(Self::$variant(k) => {
@@ -497,8 +611,9 @@ macro_rules! settings {
                 })+ }
             }
 
-            /// Closes the record of an apply that ended without a word, if the PC is now as this
-            /// setting, which that apply was for, wants it. Do it before `record` or `undo`.
+            /// Brings the record of an apply or undo that ended without a word up to date with what
+            /// the PC tells of it. The setting is the one that the apply was for. Do it before
+            /// `record` or `undo`.
             pub fn settle(&self, pc: &Pc, record: &mut Record) -> Result<()> {
                 match self { $(Self::$variant(k) => {
                     let mut typed = record.typed()?;
@@ -537,8 +652,14 @@ macro_rules! settings {
                 })+ }
             }
 
-            pub(crate) fn nothing_to_undo(&self, undo: &Undo) -> Option<Outcome> {
-                match self { $(Self::$variant(k) => k.nothing_to_undo(undo),)+ }
+            pub(crate) fn nothing_to_undo(
+                &self,
+                live: &Value,
+                record: &Record,
+            ) -> Result<Option<Outcome>> {
+                match self { $(Self::$variant(k) => {
+                    Ok(k.nothing_to_undo(&state::<$kind>(live)?, &record.typed()?))
+                })+ }
             }
         }
     };

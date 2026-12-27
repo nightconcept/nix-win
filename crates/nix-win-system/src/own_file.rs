@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::Pc;
 use crate::files::{check_missing_folders, check_no_link, missing_folders};
 use crate::record::{Placed, Record};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Undo, file_place};
 use crate::shortcut::{Contents, saved_form};
 
 /// A whole file outside the profile, where no administrator is needed.
@@ -56,7 +56,7 @@ impl Kind for OwnFile {
     }
 
     fn key(&self) -> String {
-        format!("the file {}", self.file().display()).to_lowercase()
+        file_place(&self.path)
     }
 
     fn validate(&self) -> Result<()> {

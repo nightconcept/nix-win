@@ -22,6 +22,13 @@ fn try_switch(pc: &Pc, setting: &Setting, kept: &mut Kept) -> Result<Outcome> {
     done
 }
 
+// As it is saved right before an apply that then ends without a word.
+fn begun(pc: &Pc, setting: &Setting) -> Record {
+    let mut record = setting.record(pc, None).unwrap();
+    setting.open(pc, &mut record).unwrap();
+    record
+}
+
 fn switch(pc: &Pc, setting: &Setting, kept: &mut Kept) -> Outcome {
     try_switch(pc, setting, kept).unwrap()
 }
@@ -122,15 +129,16 @@ fn a_lost_apply_is_known_by_what_it_left() {
     };
     let pc = FakePc::default().pc();
     let before = theirs(&pc);
-    let mut lost = one.record(&pc, None).unwrap();
-    one.settle(&pc, &mut lost).unwrap();
-    assert!(lost.in_doubt(), "nothing was written yet");
+    let mut lost = begun(&pc, &one);
+    let mut unwritten = lost.clone();
+    one.settle(&pc, &mut unwritten).unwrap();
+    assert!(lost.in_doubt() && !unwritten.is_ours());
     one.apply(&pc, &mut lost.clone()).unwrap();
     one.settle(&pc, &mut lost).unwrap();
     assert!(one.undo(&pc, &mut lost).unwrap().changed);
     assert_eq!(get(&pc, key, "W"), before);
 
-    let mut lost = one.record(&pc, None).unwrap();
+    let mut lost = begun(&pc, &one);
     put(&pc, key, "W", "other");
     one.settle(&pc, &mut lost).unwrap();
     let undone = one.undo(&pc, &mut lost).unwrap();
@@ -139,17 +147,18 @@ fn a_lost_apply_is_known_by_what_it_left() {
 }
 
 #[test]
-fn a_service_that_a_lost_apply_may_have_started_is_named() {
+fn a_service_that_a_lost_apply_started_is_stopped_again() {
     let fake = FakePc::default();
     let pc = fake.pc();
     add_service(&fake, "a", StartType::Automatic, false);
     let wanted = json!({ "name": "a", "startupType": "automatic", "running": true });
     let wanted = setting("service", wanted);
-    let mut lost = wanted.record(&pc, None).unwrap();
+    let mut lost = begun(&pc, &wanted);
     fake.world().services.get_mut("a").unwrap().running = true;
+    wanted.settle(&pc, &mut lost).unwrap();
     let undone = wanted.undo(&pc, &mut lost).unwrap();
-    assert!(undone.changed_by_hand.is_some());
-    assert!(fake.world().services["a"].running);
+    assert_eq!(undone.changed_by_hand, None);
+    assert!(!fake.world().services["a"].running);
 }
 
 #[test]
@@ -377,6 +386,7 @@ fn an_undo_that_was_interrupted_finishes_when_it_runs_again() {
                 let before = fake.world().clone();
                 let mut kept = None;
                 switch(&pc, &setting, &mut kept);
+                kept.as_mut().unwrap().begin_undo();
                 let earlier = kept.clone();
                 fake.refuse_after(writes, for_good);
                 let first = try_undo(&pc, &setting, &mut kept);
@@ -388,6 +398,7 @@ fn an_undo_that_was_interrupted_finishes_when_it_runs_again() {
                 if !saved {
                     kept = earlier;
                 }
+                setting.settle(&pc, kept.as_mut().unwrap()).unwrap();
                 let again = undo(&pc, &setting, &mut kept);
                 assert_eq!(again.changed_by_hand, None, "{name}, after {writes} writes");
                 assert_eq!(*fake.world(), before, "{name}, after {writes} writes");
@@ -406,7 +417,7 @@ fn an_apply_that_was_interrupted_goes_on_and_can_be_undone() {
                 let pc = fake.pc();
                 prepare(&fake);
                 let before = fake.world().clone();
-                let mut record = setting.record(&pc, None).unwrap();
+                let mut record = begun(&pc, &setting);
                 let earlier = record.clone();
                 fake.refuse_after(writes, for_good);
                 let first = setting.apply(&pc, &mut record);
@@ -414,32 +425,27 @@ fn an_apply_that_was_interrupted_goes_on_and_can_be_undone() {
                     first.unwrap();
                     break;
                 }
-                let mut kept = Some(if saved { record } else { earlier });
-                let mut settled = kept.clone().unwrap();
+                let mut settled = if saved { record } else { earlier };
                 setting.settle(&pc, &mut settled).unwrap();
+                let mut kept = Some(settled.clone());
                 let live = setting.read(&pc).unwrap();
                 assert!(
                     !setting.is_foreign(&live, &settled).unwrap(),
                     "{name}, after {writes} writes"
                 );
                 let partly = (fake.world().clone(), kept.clone());
-                if saved {
-                    let undone = undo(&pc, &setting, &mut kept);
-                    assert_eq!(
-                        undone.changed_by_hand, None,
-                        "{name}, after {writes} writes"
-                    );
-                    assert_eq!(*fake.world(), before, "{name}, after {writes} writes");
-                }
+                let undone = undo(&pc, &setting, &mut kept);
+                assert_eq!(
+                    undone.changed_by_hand, None,
+                    "{name}, after {writes} writes"
+                );
+                assert_eq!(*fake.world(), before, "{name}, after {writes} writes");
                 *fake.world() = partly.0;
                 kept = partly.1;
                 switch(&pc, &setting, &mut kept);
                 let left = undo(&pc, &setting, &mut kept).changed_by_hand;
-                // Without the record of the first apply, its writes could be someone else's.
-                if saved || left.is_none() {
-                    assert_eq!(left, None, "{name}, after {writes} writes");
-                    assert_eq!(*fake.world(), before, "{name}, after {writes} writes");
-                }
+                assert_eq!(left, None, "{name}, after {writes} writes");
+                assert_eq!(*fake.world(), before, "{name}, after {writes} writes");
             }
         }
     }
@@ -557,7 +563,10 @@ fn atoms(fake: &FakePc) -> Atoms {
         atoms.insert(format!("feature {name}"), on.to_string());
     }
     for (path, task) in &world.tasks {
-        atoms.insert(format!("task {path} is on"), task.enabled.to_string());
+        // One that nix-win made goes with its on or off.
+        if !task.xml.contains("nix-win") {
+            atoms.insert(format!("task {path} is on"), task.enabled.to_string());
+        }
         atoms.insert(format!("task {path}"), task.xml.clone());
     }
     atoms.insert("hibernate".into(), world.hibernate.to_string());
@@ -744,9 +753,10 @@ fn undoing_never_touches_the_changes_of_others_and_brings_back_everything_else()
                     );
                 }
                 written.retain(|name, ours| {
-                    let whole =
-                        undone.changed_by_hand.is_none() && before.get(name) == ours.left.as_ref();
-                    if ours.by == target && whole && !ours.returned {
+                    // A task that someone changed stays with its on or off.
+                    let is_whole = undone.changed_by_hand.is_none() || !name.starts_with("task");
+                    let is_ours = is_whole && before.get(name) == ours.left.as_ref();
+                    if ours.by == target && is_ours && !ours.returned {
                         assert_eq!(
                             after.get(name),
                             ours.before.as_ref(),

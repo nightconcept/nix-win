@@ -17,7 +17,7 @@ use windows::core::{HSTRING, Interface};
 use crate::Pc;
 use crate::files::{check_missing_folders, check_no_link, missing_folders};
 use crate::record::{Placed, Record};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Undo, file_place};
 use crate::win::Com;
 
 /// A shortcut file.
@@ -210,6 +210,10 @@ impl Kind for Shortcut {
 
     fn key(&self) -> String {
         format!("shortcut {}", self.file().display()).to_lowercase()
+    }
+
+    fn places(&self) -> Vec<String> {
+        vec![file_place(&self.path)]
     }
 
     fn validate(&self) -> Result<()> {

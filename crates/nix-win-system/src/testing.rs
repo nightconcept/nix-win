@@ -386,6 +386,13 @@ impl Services for FakePc {
     }
 
     fn set_start_type(&self, name: &str, start: StartType) -> Result<()> {
+        // As on Windows, where the delay is a second write.
+        let was = self.start_type(name)?;
+        let was_automatic = [StartType::Automatic, start].map(Some).contains(&was);
+        if start == StartType::AutomaticDelayed && !was_automatic {
+            self.wrote()?;
+            self.service(name, |service| service.startup_type = StartType::Automatic)?;
+        }
         self.wrote()?;
         self.service(name, |service| service.startup_type = start)
     }

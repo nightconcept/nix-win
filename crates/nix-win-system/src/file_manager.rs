@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::Pc;
 use crate::record::Record;
 use crate::registry::{Data, RegistryValue, ValueState};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Part, Undo};
 
 const WIN_E_CLASS: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 
@@ -58,7 +58,7 @@ impl FileManager {
     }
 
     // The values for Arke include those for any other program.
-    fn places() -> Result<Vec<RegistryValue>> {
+    fn values_of_any() -> Result<Vec<RegistryValue>> {
         let arke = Self {
             program: "C:\\arke.exe".into(),
         };
@@ -76,11 +76,37 @@ fn plan_values(live: &[ValueState; 7], record: &Record<[ValueState; 7]>) -> [Und
 }
 
 impl Kind for FileManager {
-    /// The states of `FileManager::places`, in their order.
+    /// The states of `values_of_any`, in their order.
     type State = [ValueState; 7];
 
     fn target(&self) -> String {
         "the program that opens folders".into()
+    }
+
+    fn places(&self) -> Vec<String> {
+        let values = self.values().into_iter().flatten();
+        values.map(|value| value.key()).collect()
+    }
+
+    fn parts(&self, live: &Self::State, record: &Record<Self::State>) -> Vec<Part> {
+        let values = Self::values_of_any().into_iter().flatten();
+        let plans = plan_values(live, record).into_iter().enumerate();
+        let parts = values.zip(plans).map(|(value, (at, undo))| Part {
+            place: value.key(),
+            name: format!("{}, for {},", value.target(), self.target()),
+            undo,
+            is_ours: record.part(|values| values[at].value.clone()).is_ours(),
+        });
+        parts.collect()
+    }
+
+    fn adopt(&self, found: &Self::State, record: &mut Record<Self::State>, at: &[String]) {
+        let values = Self::values_of_any().into_iter().flatten();
+        for (index, value) in values.enumerate() {
+            if at.contains(&value.key()) {
+                record.applied[index] = found[index].clone();
+            }
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -106,10 +132,10 @@ impl Kind for FileManager {
     }
 
     fn read(&self, pc: &Pc) -> Result<Self::State> {
-        let places = Self::places()?;
+        let places = Self::values_of_any()?;
         let found: Vec<ValueState> = places
             .iter()
-            .map(|place| place.read(pc))
+            .map(|value| value.read(pc))
             .collect::<Result<_>>()?;
         found
             .try_into()
@@ -117,7 +143,7 @@ impl Kind for FileManager {
     }
 
     fn check_state(&self, recorded: &Self::State) -> Result<()> {
-        let places = Self::places()?;
+        let places = Self::values_of_any()?;
         let mut states = places.iter().zip(recorded);
         states.try_for_each(|(place, state)| place.check_state(state))
     }
@@ -138,7 +164,7 @@ impl Kind for FileManager {
 
     fn compare(&self, live: &Self::State) -> Comparison {
         let same = || -> Result<bool> {
-            let places = Self::places()?;
+            let places = Self::values_of_any()?;
             Ok(self.values()?.iter().all(|value| {
                 let mut found = places.iter().zip(live);
                 found.any(|(place, live)| {
@@ -167,16 +193,17 @@ impl Kind for FileManager {
         Undo::of_parts(plan_values(live, record))
     }
 
+    const TELLS_EACH_PART: bool = true;
+
     fn after_lost_apply(&self, applied: &Self::State, live: &Self::State) -> Self::State {
-        let (Ok(places), Ok(values)) = (Self::places(), self.values()) else {
+        let (Ok(places), Ok(values)) = (Self::values_of_any(), self.values()) else {
             return applied.clone();
         };
         std::array::from_fn(|at| {
             let mut wanted = values.iter();
-            let wanted = wanted.find(|value| value.target() == places[at].target());
-            match wanted.is_some_and(|value| value.compare(&live[at]) == Comparison::Same) {
-                true => live[at].clone(),
-                false => applied[at].clone(),
+            match wanted.find(|value| value.key() == places[at].key()) {
+                Some(value) => live[at].after_lost_write(&applied[at], value.value.to_raw()),
+                None => applied[at].clone(),
             }
         })
     }
@@ -188,7 +215,7 @@ impl Kind for FileManager {
         record: &Record<Self::State>,
     ) -> Result<Outcome> {
         let plans = plan_values(live, record);
-        let places = Self::places()?;
+        let places = Self::values_of_any()?;
         for ((place, original), plan) in places.iter().zip(&record.original).zip(plans).rev() {
             if plan == Undo::PutBack {
                 original.put_back(&*pc.registry, &place.key, &place.name)?;

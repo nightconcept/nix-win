@@ -144,13 +144,11 @@ pub enum OperationResult {
 pub enum Elevated {
     /// One result for each operation, in their order. Some may have failed.
     Ran(Vec<OperationResult>),
-    /// The user said no to the prompt. Nothing changed. Save these records, one for each operation.
-    Declined(Vec<Record>),
-    /// One of the operations isn't allowed, so none was done. Save these records likewise.
-    Refused {
-        reason: String,
-        records: Vec<Record>,
-    },
+    /// The user said no to the prompt. Nothing changed, so the records from before this step still
+    /// tell all.
+    Declined,
+    /// One of the operations isn't allowed, for this reason. Nothing changed either.
+    Refused(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -238,11 +236,7 @@ pub enum Pretend {
 /// What [`run`] does, but in this process and to `pc`, without a prompt.
 #[cfg(any(test, feature = "testing"))]
 pub fn pretend(pc: &Pc, operations: Vec<Operation>, how: Pretend) -> Result<Elevated> {
-    let untouched: Vec<Record> = operations.iter().map(nothing_written).collect();
-    let refused = |error: anyhow::Error| Elevated::Refused {
-        reason: format!("{error:#}"),
-        records: untouched.clone(),
-    };
+    let refused = |error: anyhow::Error| Elevated::Refused(format!("{error:#}"));
     if let Err(error) = operations.iter().try_for_each(check) {
         return Ok(refused(error));
     }
@@ -251,7 +245,7 @@ pub fn pretend(pc: &Pc, operations: Vec<Operation>, how: Pretend) -> Result<Elev
         return Ok(Elevated::Ran(settled.into_iter().flatten().collect()));
     }
     if how == Pretend::Decline {
-        return Ok(Elevated::Declined(untouched));
+        return Ok(Elevated::Declined);
     }
     let left = || operations.iter().zip(&settled).filter(|(_, s)| s.is_none());
     if let Err(error) = left().try_for_each(|(operation, _)| operation.check_on(pc)) {
@@ -282,21 +276,9 @@ fn settled(pc: &Pc, operation: &Operation) -> Option<OperationResult> {
     let mut record = operation.record().clone();
     let outcome = match operation {
         Operation::Apply { setting, .. } => setting.keep(&live, &mut record).ok()??,
-        Operation::Undo { setting, .. } => {
-            let undo = setting.plan_undo(&live, &record).ok()?;
-            setting.nothing_to_undo(&undo)?
-        }
+        Operation::Undo { setting, .. } => setting.nothing_to_undo(&live, &record).ok()??,
     };
     Some(OperationResult::Done { outcome, record })
-}
-
-// An undo may have the record of an apply that ended without a word, long before this.
-fn nothing_written(operation: &Operation) -> Record {
-    let mut record = operation.record().clone();
-    if let Operation::Apply { .. } = operation {
-        record.close();
-    }
-    record
 }
 
 fn run_with(
@@ -306,12 +288,8 @@ fn run_with(
     launcher: &dyn Launcher,
     store: &Store,
 ) -> Result<Elevated> {
-    let untouched: Vec<Record> = operations.iter().map(nothing_written).collect();
     if let Err(error) = operations.iter().try_for_each(check) {
-        return Ok(Elevated::Refused {
-            reason: format!("{error:#}"),
-            records: untouched,
-        });
+        return Ok(Elevated::Refused(format!("{error:#}")));
     }
     let mut results: Vec<Option<OperationResult>> = operations
         .iter()
@@ -340,7 +318,7 @@ fn run_with(
             turn: turn.name.clone(),
         };
         let Some(code) = launcher.launch(&job.to_args())? else {
-            return Ok(Elevated::Declined(untouched));
+            return Ok(Elevated::Declined);
         };
         let text = store.read_results(&job.run, &job.user).with_context(|| {
             format!("the administrator process (exit code {code}) left no result to trust")
@@ -348,10 +326,7 @@ fn run_with(
         let mut ran = match parse_results(&text, &job.sha256, count)? {
             Answer::Ran(ran) => ran.into_iter(),
             Answer::Refused(reason) => {
-                return Ok(Elevated::Refused {
-                    reason,
-                    records: untouched,
-                });
+                return Ok(Elevated::Refused(reason));
             }
         };
         for result in results.iter_mut().filter(|result| result.is_none()) {

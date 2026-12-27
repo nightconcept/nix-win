@@ -6,9 +6,11 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Stage {
-    /// Made before an apply that hasn't told its end.
-    Open,
     Closed,
+    /// Saved right before an apply that hasn't told its end.
+    Open,
+    /// Saved right before an undo that hasn't told its end.
+    Undoing,
     /// An apply ended without a word, and the PC differs from the original since.
     Unclear,
 }
@@ -30,7 +32,11 @@ pub struct Record<S = Value> {
 impl<S> Record<S> {
     /// Whether an apply may have written parts that this still calls untouched.
     pub(crate) fn in_doubt(&self) -> bool {
-        self.stage != Stage::Closed
+        matches!(self.stage, Stage::Open | Stage::Unclear)
+    }
+
+    pub(crate) fn is_undoing(&self) -> bool {
+        self.stage == Stage::Undoing
     }
 
     pub(crate) fn is_unclear(&self) -> bool {
@@ -50,15 +56,40 @@ impl<S> Record<S> {
     }
 
     pub(crate) fn close(&mut self) {
-        if self.stage == Stage::Open {
+        if self.stage != Stage::Unclear {
             self.stage = Stage::Closed;
         }
     }
 
-    pub(crate) fn leave_open(&mut self) {
-        if self.stage == Stage::Closed {
+    /// The PC told what became of the apply.
+    pub(crate) fn settled(&mut self) {
+        self.stage = Stage::Closed;
+    }
+
+    pub(crate) fn open(&mut self) {
+        if self.stage != Stage::Unclear {
             self.stage = Stage::Open;
         }
+    }
+
+    /// The state that nix-win last left.
+    pub fn applied(&self) -> &S {
+        &self.applied
+    }
+
+    /// Marks it for an undo that is about to begin. Save it before the undo: an undo of several
+    /// writes that ends between two of them goes on where it was.
+    pub fn begin_undo(&mut self) {
+        if self.stage == Stage::Closed {
+            self.stage = Stage::Undoing;
+        }
+    }
+}
+
+impl<S: PartialEq> Record<S> {
+    /// Whether nix-win has this, or may have it.
+    pub(crate) fn is_ours(&self) -> bool {
+        self.original != self.applied || self.in_doubt()
     }
 }
 
@@ -67,7 +98,7 @@ impl<S: Clone + PartialEq> Record<S> {
         Self {
             original: live.clone(),
             applied: live,
-            stage: Stage::Open,
+            stage: Stage::Closed,
         }
     }
 
@@ -94,17 +125,17 @@ impl<S: Clone + PartialEq> Record<S> {
 
     /// The record for the next apply, from that of the last generation. `merge` is given it with
     /// and without a doubt about how the last apply ended.
-    pub(crate) fn reopened(&self, merge: impl Fn(&Self) -> (S, S)) -> Self {
+    pub(crate) fn refreshed(&self, merge: impl Fn(&Self) -> (S, S)) -> Self {
         let at = |stage| Self {
             stage,
             ..self.clone()
         };
-        let trusting = merge(&at(Stage::Open));
+        let trusting = merge(&at(Stage::Closed));
         let doubting = merge(&at(Stage::Unclear));
         let ((original, applied), stage) = if self.in_doubt() && doubting != trusting {
             (doubting, Stage::Unclear)
         } else {
-            (trusting, Stage::Open)
+            (trusting, Stage::Closed)
         };
         Self {
             original,

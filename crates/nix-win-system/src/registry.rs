@@ -12,7 +12,7 @@ pub use value::{Data, RawValue};
 
 use crate::Pc;
 use crate::record::{Placed, Record};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Undo, registry_place};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Hive {
@@ -169,6 +169,20 @@ impl ValueState {
         })
     }
 
+    /// What a lost apply left, on a PC that has this now. A value that is neither what was there
+    /// nor what it wrote is an edit of what it wrote.
+    pub(crate) fn after_lost_write(&self, applied: &Self, wanted: Option<RawValue>) -> Self {
+        let is_untouched = self.value == applied.value;
+        Self {
+            value: if is_untouched {
+                self.value.clone()
+            } else {
+                wanted
+            },
+            missing_keys: self.missing_keys.clone(),
+        }
+    }
+
     pub(crate) fn plan_undo(&self, record: &Record<Self>) -> Undo {
         let (original, applied) = (&record.original, &record.applied);
         let ours = original != applied;
@@ -299,8 +313,7 @@ impl Kind for RegistryValue {
     }
 
     fn key(&self) -> String {
-        // The name of a value can hold a `\`, and a key's can't be empty, so `\\` ends the key.
-        format!("{}\\\\{}", self.key, self.name).to_lowercase()
+        registry_place(&self.key, &self.name)
     }
 
     fn validate(&self) -> Result<()> {

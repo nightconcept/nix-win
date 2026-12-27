@@ -7,7 +7,7 @@ use crate::Pc;
 use crate::feature::on_off;
 use crate::record::Record;
 use crate::registry::{Data, Key, RawValue, RegistryValue, ValueState, shown};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Part, Undo, registry_place};
 
 // What Task Manager writes for an entry that is turned off: an odd first byte, then the time,
 // which is left at zero so that the value is the same each time. An even first byte is on.
@@ -45,7 +45,7 @@ impl StartupSource {
         }
     }
 
-    fn approved_key(self) -> Result<Key> {
+    fn approved_path(self) -> String {
         let (hive, name) = match self {
             Self::Hkcu => ("HKCU", "Run"),
             Self::Hklm => ("HKLM", "Run"),
@@ -53,9 +53,13 @@ impl StartupSource {
             Self::Folder => ("HKCU", "StartupFolder"),
             Self::CommonFolder => ("HKLM", "StartupFolder"),
         };
-        Key::parse(&format!(
+        format!(
             "{hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\{name}"
-        ))
+        )
+    }
+
+    fn approved_key(self) -> Result<Key> {
+        Key::parse(&self.approved_path())
     }
 
     fn describe(self) -> &'static str {
@@ -149,6 +153,10 @@ impl Startup {
         }
     }
 
+    fn run_place(&self) -> String {
+        registry_place(USER_RUN, &self.name)
+    }
+
     fn read_entry(&self, pc: &Pc) -> Result<StartupEntry> {
         let folder = match self.from {
             StartupSource::CommonFolder => &pc.folders.common_startup,
@@ -170,6 +178,40 @@ impl Kind for Startup {
 
     fn target(&self) -> String {
         format!("startup entry {} from {}", self.name, self.from.describe())
+    }
+
+    fn places(&self) -> Vec<String> {
+        let approved = registry_place(self.from.approved_path(), &self.name);
+        let run = self.command.is_some().then(|| self.run_place());
+        std::iter::once(approved).chain(run).collect()
+    }
+
+    fn parts(&self, live: &StartupState, record: &Record<StartupState>) -> Vec<Part> {
+        let approved = Part {
+            place: registry_place(self.from.approved_path(), &self.name),
+            name: format!("the on or off of {}", self.target()),
+            undo: plan_approved(live, record),
+            is_ours: record.part(|state| state.approved.value.clone()).is_ours(),
+        };
+        let run = Part {
+            place: self.run_place(),
+            name: format!("the command of {}", self.target()),
+            undo: self.plan_entry(live, record),
+            is_ours: record.part(|state| state.run().value).is_ours(),
+        };
+        let has_run = self.from == StartupSource::Hkcu;
+        std::iter::once(approved)
+            .chain(has_run.then_some(run))
+            .collect()
+    }
+
+    fn adopt(&self, found: &StartupState, record: &mut Record<StartupState>, at: &[String]) {
+        if at.contains(&registry_place(self.from.approved_path(), &self.name)) {
+            record.applied.approved = found.approved.clone();
+        }
+        if at.contains(&self.run_place()) {
+            record.applied.entry = found.entry.clone();
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -304,15 +346,15 @@ impl Kind for Startup {
         Undo::of_parts([self.plan_entry(live, record), plan_approved(live, record)])
     }
 
+    const TELLS_EACH_PART: bool = true;
+
     fn after_lost_apply(&self, applied: &StartupState, live: &StartupState) -> StartupState {
-        if self.compare(live) == Comparison::Same {
-            return live.clone();
-        }
         let mut left = applied.clone();
-        if let (Some(command), StartupEntry::Run(run)) = (&self.command, &live.entry)
-            && run.value == Data::text(command).to_raw()
-        {
-            left.entry = live.entry.clone();
+        if let Some(command) = &self.command {
+            left.entry = StartupEntry::Run(
+                live.run()
+                    .after_lost_write(&applied.run(), Data::text(command).to_raw()),
+            );
         }
         if live.is_on() == self.enable && applied.is_on() != self.enable {
             left.approved = live.approved.clone();

@@ -283,7 +283,10 @@ impl Kind for ScheduledTask {
         let (original, applied) = (&record.original, &record.applied);
         let is_own = |found: &TaskFound| found.own_xml.is_some();
         let xml = |state: &TaskState| state.task.as_ref().and_then(|task| task.own_xml.clone());
+        let is_as_applied = xml(live).is_some() && xml(live) == xml(applied);
         match Undo::of(&live.task, &record.part(|state| state.task.clone())) {
+            // One that nix-win made is still its own when someone turned it on or off.
+            Undo::ChangedByHand if is_as_applied && xml(original) != xml(applied) => Undo::PutBack,
             // There are still the empty folders that nix-win made.
             Undo::Nothing if original != applied && live != original && live.task.is_none() => {
                 Undo::PutBack
@@ -317,7 +320,14 @@ impl Kind for ScheduledTask {
         {
             return live.clone();
         }
-        applied.clone()
+        // The folders are made before the task.
+        TaskState {
+            missing_folders: match live.task {
+                None => live.missing_folders.clone(),
+                Some(_) => applied.missing_folders.clone(),
+            },
+            ..applied.clone()
+        }
     }
 
     fn put_back(&self, pc: &Pc, live: &TaskState, record: &Record<TaskState>) -> Result<Outcome> {
@@ -326,7 +336,19 @@ impl Kind for ScheduledTask {
             Some(TaskFound {
                 enabled,
                 own_xml: Some(xml),
-            }) => self.register(pc, xml, *enabled)?,
+            }) => {
+                let on_or_off = record.part(|state| state.task.as_ref().map(|t| t.enabled));
+                let now = live.task.as_ref();
+                let is_edited = now.is_some_and(|now| {
+                    let applied = record.applied.task.as_ref();
+                    applied.is_some_and(|applied| applied.own_xml == now.own_xml)
+                        && Undo::of(&Some(now.enabled), &on_or_off) == Undo::ChangedByHand
+                });
+                let enabled = now
+                    .filter(|_| is_edited)
+                    .map_or(*enabled, |now| now.enabled);
+                self.register(pc, xml, enabled)?;
+            }
             Some(TaskFound { enabled, .. }) => pc.tasks.set_enabled(&self.path, *enabled)?,
             None if live.task.is_some() => pc.tasks.delete(&self.path)?,
             None => {}

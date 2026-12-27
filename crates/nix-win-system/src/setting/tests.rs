@@ -279,6 +279,53 @@ fn assert_survives_an_apply(fake: &FakePc, next: &Setting, record: &Record, foun
 }
 
 #[test]
+fn only_the_part_that_was_changed_by_hand_stays() {
+    let run = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    let folder = "HKCU\\Software\\Classes\\Folder\\shell\\open\\command";
+    let service = json!({ "name": "a", "startupType": "disabled", "running": false });
+    let startup = json!({ "name": "App", "command": "app.exe", "enable": false });
+    let manager = json!({ "program": "C:\\arke.exe" });
+    let edits = [
+        ("service", service, None),
+        ("startup", startup, Some((run, "App"))),
+    ];
+    let edits = edits
+        .into_iter()
+        .chain([("fileManager", manager, Some((folder, "")))]);
+    for (kind, value, edited) in edits {
+        let fake = FakePc::default();
+        let pc = fake.pc();
+        pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
+        let running = FakeService {
+            startup_type: StartType::Automatic,
+            running: true,
+            driver: false,
+        };
+        fake.world().services.insert("a".into(), running);
+        let edit = || match edited {
+            Some((key, name)) => {
+                let mine = json!({ "key": key, "name": name, "value": "mine" });
+                setting("registry", mine).apply_once(&pc).unwrap();
+            }
+            None => drop(pc.services.set_start_type("a", StartType::Manual)),
+        };
+        let clean = fake.world().clone();
+        edit();
+        let only_edited = fake.world().clone();
+        *fake.world() = clean;
+        let ours = setting(kind, value);
+        let mut record = ours.record(&pc, None).unwrap();
+        ours.apply(&pc, &mut record).unwrap();
+        edit();
+        let undone = ours.undo(&pc, &mut record).unwrap();
+        assert!(undone.changed, "{kind}");
+        let why = undone.changed_by_hand.unwrap();
+        assert!(why.contains(&format!(" {}", ours.target())), "{why}");
+        assert_eq!(*fake.world(), only_edited, "{kind}");
+    }
+}
+
+#[test]
 fn an_edit_by_hand_of_any_kind_survives_an_undo_and_an_apply() {
     let registry = |value: u32| json!({ "key": "HKLM\\SOFTWARE\\X", "name": "V", "value": value });
     let service = |start: &str| json!({ "name": "a", "startupType": start });
@@ -317,6 +364,10 @@ fn an_edit_by_hand_of_any_kind_survives_an_undo_and_an_apply() {
         let found = ours.read(&pc).unwrap();
         by_hand.apply_once(&pc).unwrap();
         assert_survives_an_apply(&fake, &ours, &record, &found);
+        if kind == "fileManager" {
+            // The other program left some of its values, and those go.
+            continue;
+        }
         let before = fake.world().clone();
         let undone = ours.undo(&pc, &mut record).unwrap();
         assert!(!undone.changed, "{kind}");
