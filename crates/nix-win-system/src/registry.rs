@@ -276,6 +276,11 @@ impl Kind for RegistryValue {
         self.label()
     }
 
+    fn key(&self) -> String {
+        // The name of a value can hold a `\`, and a key's can't be empty, so `\\` ends the key.
+        format!("{}\\\\{}", self.key, self.name).to_lowercase()
+    }
+
     fn validate(&self) -> Result<()> {
         if self.name.contains('\0') {
             bail!("a registry value's name can't hold a NUL: {:?}", self.name);

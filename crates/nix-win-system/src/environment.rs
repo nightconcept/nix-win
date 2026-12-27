@@ -222,6 +222,10 @@ impl Kind for MachinePathEntry {
         format!("machine Path entry {}", self.entry)
     }
 
+    fn key(&self) -> String {
+        format!("machine path entry {}", folded(&self.entry))
+    }
+
     fn validate(&self) -> Result<()> {
         let bad = |c: char| c.is_control() || matches!(c, ';' | '"');
         if self.entry.trim().is_empty() || self.entry.contains(bad) {

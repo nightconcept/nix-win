@@ -113,8 +113,14 @@ pub trait Kind: Serialize + DeserializeOwned {
     /// What `read` finds, "absent" included, as a generation records it.
     type State: Serialize + DeserializeOwned + PartialEq + Debug;
 
-    /// What it sets, such as `service WerSvc`. Two settings for one target contradict each other.
+    /// What it sets, such as `service WerSvc`, in the config's spelling.
     fn target(&self) -> String;
+
+    /// The target in one spelling, to find the setting of an earlier generation. Two settings with
+    /// one key contradict each other.
+    fn key(&self) -> String {
+        self.target().to_lowercase()
+    }
 
     fn validate(&self) -> Result<()>;
 
@@ -222,6 +228,12 @@ macro_rules! settings {
         impl Setting {
             pub fn target(&self) -> String {
                 match self { $(Self::$variant(k) => k.target(),)+ }
+            }
+
+            /// The target in one spelling. Two settings with one key are for the same thing, also
+            /// when the config of each spells it in its own way.
+            pub fn key(&self) -> String {
+                match self { $(Self::$variant(k) => k.key(),)+ }
             }
 
             pub fn validate(&self) -> Result<()> {

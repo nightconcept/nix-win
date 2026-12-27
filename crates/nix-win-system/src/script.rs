@@ -40,6 +40,11 @@ impl Kind for ActivationScript {
         format!("{who} activation script {}", self.name)
     }
 
+    // The names are the config's own, and Nix tells `a` from `A`.
+    fn key(&self) -> String {
+        self.target()
+    }
+
     fn validate(&self) -> Result<()> {
         if self.name.is_empty() || self.name.contains(char::is_control) {
             bail!("not the name of an activation script: {:?}", self.name);

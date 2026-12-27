@@ -188,6 +188,11 @@ impl Kind for Shortcut {
         format!("shortcut {}", self.path.display())
     }
 
+    fn key(&self) -> String {
+        let path = saved_form(&self.path.display().to_string());
+        format!("shortcut {path}").to_lowercase()
+    }
+
     fn validate(&self) -> Result<()> {
         let path = &self.path;
         let is_link = path

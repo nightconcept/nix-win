@@ -373,6 +373,51 @@ fn the_administrators_part_is_split_off() {
 }
 
 #[test]
+fn one_target_has_one_key_in_any_spelling() {
+    let registry = |key: &str, name: &str| json!({ "key": key, "name": name, "value": 1 });
+    let entry = |entry: &str| json!({ "entry": entry });
+    let link = |path: &str| json!({ "path": path, "link": { "target": "C:\\x.exe" } });
+    let service = |name: &str| json!({ "name": name, "startupType": "manual" });
+    for (kind, one, other, same) in [
+        (
+            "registry",
+            registry("HKLM\\SOFTWARE\\X", "V"),
+            registry("hkey_local_machine\\Software\\x\\", "v"),
+            true,
+        ),
+        (
+            "registry",
+            registry("HKLM\\SOFTWARE\\X", "a\\b"),
+            registry("HKLM\\SOFTWARE\\X\\a", "b"),
+            false,
+        ),
+        (
+            "registry",
+            registry("HKLM\\SOFTWARE\\X", ""),
+            registry("HKLM\\SOFTWARE\\X", "(default)"),
+            false,
+        ),
+        ("machinePathEntry", entry("C:\\New"), entry("c:/new/"), true),
+        (
+            "machinePathEntry",
+            entry("C:\\New"),
+            entry("C:\\Newer"),
+            false,
+        ),
+        (
+            "shortcut",
+            link("C:\\m\\a.lnk"),
+            link("c:/m/x/../A.lnk"),
+            true,
+        ),
+        ("service", service("WerSvc"), service("wersvc"), true),
+    ] {
+        let (one, other) = (setting(kind, one), setting(kind, other));
+        assert_eq!(one.key() == other.key(), same, "{one:?} {other:?}");
+    }
+}
+
+#[test]
 fn a_state_of_another_kind_is_refused() {
     let fake = FakePc::default();
     let wanted = setting("hibernate", json!({ "enable": true }));
