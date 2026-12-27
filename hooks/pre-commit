@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -e
+
+echo "pre-commit: cargo fmt --check"
+cargo fmt -- --check
+
+echo "pre-commit: cargo clippy"
+cargo clippy --workspace -- -D warnings

@@ -1,0 +1,5 @@
+/target/
+/.scratch/
+.orchestrator/artifacts/
+.orchestrator/state.json
+.orchestrator/*.lock

@@ -1,0 +1,16 @@
+{
+  "lanes": 2,
+  "compile_slots": 2,
+  "default_kind": "code",
+  "release": "cutover",
+  "machines": {
+    "celes": { "use": "this machine: builds and tests of nix-win. Danny's desktop; never run a real switch on it", "lock": "echo no run lock for nix-win" }
+  },
+  "kinds": {
+    "code": { "verify": "just check", "verify_windows": "just check", "compiles": true },
+    "bucket": { "verify": "pwsh -NoProfile -File tests/run.ps1", "verify_windows": "pwsh -NoProfile -File tests/run.ps1", "compiles": false },
+    "dotfiles": { "verify": "none", "compiles": false },
+    "docs": { "verify": "none", "skip": ["verify"], "compiles": false },
+    "cutover": { "owner": true }
+  }
+}
