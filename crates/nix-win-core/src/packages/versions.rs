@@ -49,7 +49,7 @@ impl VersionsFile {
         }
         let cannot = || format!("can't write to {}", path.display());
         let versions = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
+            Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
                 .with_context(|| format!("{} isn't a list of versions", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Versions::new(),
             Err(e) => return Err(e).with_context(cannot),

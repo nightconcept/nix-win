@@ -570,9 +570,11 @@ fn new_versions_are_written_in_order_and_unread_ones_stay() {
     );
     assert!(!pc.ran.borrow().iter().any(|line| line.contains("install")));
 
-    std::fs::write(&file, text.replace('\n', "\r\n")).unwrap();
+    // As an editor on Windows can save it, and as the build reads it.
+    let edited = format!("\u{feff}{}", text.replace('\n', "\r\n"));
+    std::fs::write(&file, &edited).unwrap();
     assert_eq!(update(&entries).unwrap().text, "No version moved\n");
-    assert!(std::fs::read_to_string(&file).unwrap().contains("\r\n"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
 }
 
 #[test]
