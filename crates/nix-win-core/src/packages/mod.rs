@@ -83,7 +83,8 @@ impl Changes {
     }
 
     pub fn has_changes(&self) -> bool {
-        self.plans().any(Plan::has_changes)
+        let is_unread = self.winget.as_ref().is_some_and(winget::Plan::needs_terms);
+        is_unread || self.plans().any(Plan::has_changes)
     }
 
     /// What to keep with the generation while `apply` runs. The record that `apply` gives replaces it.
@@ -156,7 +157,8 @@ impl<'a> Packages<'a> {
     }
 
     /// Read the PC and compare. Changes nothing but nix-win's own folder. A manager that can't be read is
-    /// a problem and doesn't stop the others.
+    /// a problem and doesn't stop the others. When winget's terms aren't accepted yet, that is a line, and
+    /// `apply` accepts them and compares then.
     pub fn compare(&self, wanted: &Wanted, goal: Goal) -> Changes {
         let (wanted, activation) = match goal {
             Goal::Switch => (wanted.clone(), Activation::Switch),

@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Deref;
 use std::path::PathBuf;
 
@@ -9,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::clean;
-use crate::run::{run, run_ok};
+use crate::run::{check, run};
 use crate::{Action, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version};
 
 const WINGET: Manager = Manager::Winget;
@@ -18,6 +19,10 @@ const WINGET: Manager = Manager::Winget;
 const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
 /// `APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_TO_FINISH`: installed, and done after a restart.
 const NEEDS_RESTART: i32 = 0x8A15_0109_u32 as i32;
+
+/// `APPINSTALLER_CLI_ERROR_SOURCE_AGREEMENTS_NOT_ACCEPTED`, and `APPINSTALLER_CLI_ERROR_PROMPT_INPUT_ERROR`
+/// from a winget that asks and gets no answer.
+const TERMS_NOT_ACCEPTED: [i32; 2] = [0x8A15_0046_u32 as i32, 0x8A15_0042_u32 as i32];
 
 /// Starts of ids that cleanup never removes: winget lists them although other programs or Windows
 /// installed them, and those stop working without them.
@@ -79,6 +84,8 @@ pub enum Cleanup {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observed {
     pub packages: Vec<Installed>,
+    /// winget lists nothing until the terms of its sources are accepted.
+    pub needs_terms: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,13 +99,39 @@ pub struct Installed {
 /// What to change, as decided by [`compare`]. Nothing else makes one, so [`Winget::apply`] never gets
 /// another manager's changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Plan(crate::Plan);
+pub struct Plan {
+    plan: crate::Plan,
+    /// What to compare again once the terms are accepted.
+    unread: Option<Desired>,
+}
 
 impl Deref for Plan {
     type Target = crate::Plan;
 
     fn deref(&self) -> &crate::Plan {
-        &self.0
+        &self.plan
+    }
+}
+
+impl Plan {
+    /// Whether [`Winget::apply`] has to accept the terms of a source before it knows what to change.
+    pub fn needs_terms(&self) -> bool {
+        self.unread.is_some()
+    }
+}
+
+/// The terms of a source aren't accepted yet, so winget answers nothing.
+#[derive(Debug)]
+struct NeedsTerms;
+
+impl std::error::Error for NeedsTerms {}
+
+impl fmt::Display for NeedsTerms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the terms of winget's sources aren't accepted yet; a switch accepts them, and so can you \
+             with `winget list`",
+        )
     }
 }
 
@@ -147,6 +180,14 @@ impl Desired {
 pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     desired.validate()?;
     let mut plan = crate::Plan::default();
+    if observed.needs_terms {
+        let why = format!("{NeedsTerms}. Until then its apps can't be listed");
+        plan.push(WINGET, "all packages", None, Action::Leave { why });
+        return Ok(Plan {
+            plan,
+            unread: Some(desired.clone()),
+        });
+    }
     let mut unknown = None;
     for package in &desired.packages {
         let mut installed = observed.packages.iter();
@@ -196,7 +237,7 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
         let message = format!("none are removed, because winget can't tell the version of {id}");
         plan.problem(WINGET, "undeclared packages", message);
     }
-    Ok(Plan(plan))
+    Ok(Plan { plan, unread: None })
 }
 
 fn compare_version(package: &Package, installed: Option<&str>) -> Option<Action> {
@@ -336,11 +377,25 @@ pub struct Winget<'a> {
     pub scratch: PathBuf,
 }
 
+/// Accepts the terms of winget's sources with every command. Only [`Winget::apply`] does that.
+struct Accepting<'a>(&'a dyn Runner);
+
+impl Runner for Accepting<'_> {
+    fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+        self.0
+            .run(&cmd.clone().args(["--accept-source-agreements"]))
+    }
+}
+
 impl Winget<'_> {
-    fn command<'s>(&self, args: impl IntoIterator<Item = &'s str>) -> Cmd {
-        Cmd::new(&self.program)
-            .args(args)
-            .args(["--accept-source-agreements", "--disable-interactivity"])
+    /// Run winget, which then fails where it would ask something.
+    fn ask<'s>(&self, args: impl IntoIterator<Item = &'s str>, what: &str) -> Result<Output> {
+        let cmd = Cmd::new(&self.program).args(args);
+        let output = run(self.runner, &cmd.args(["--disable-interactivity"]), what)?;
+        if TERMS_NOT_ACCEPTED.contains(&output.code) {
+            return Err(NeedsTerms.into());
+        }
+        Ok(output)
     }
 
     fn export(&self) -> Result<Vec<Installed>> {
@@ -353,8 +408,9 @@ impl Winget<'_> {
                 .with_context(|| format!("couldn't delete {}", file.display()))?;
         }
         let path = file.to_string_lossy();
-        let cmd = self.command(["export", "--output", &path, "--include-versions"]);
-        run_ok(self.runner, &cmd, "winget export")?;
+        const WHAT: &str = "winget export";
+        let args = ["export", "--output", &path, "--include-versions"];
+        check(self.ask(args, WHAT)?, WHAT)?;
         let text = std::fs::read_to_string(&file).context("winget export wrote no file")?;
         parse_export(&text)
     }
@@ -370,8 +426,7 @@ impl Winget<'_> {
     }
 
     fn listed_version(&self, id: &str) -> Result<Option<Option<String>>> {
-        let args = ["list", "--id", id, "--exact"];
-        let output = run(self.runner, &self.command(args), "winget list")?;
+        let output = self.ask(["list", "--id", id, "--exact"], "winget list")?;
         if output.code == NOT_FOUND {
             return Ok(None);
         }
@@ -384,12 +439,18 @@ impl Winget<'_> {
         }
     }
 
-    /// Look at the installed packages. Changes nothing.
+    /// Look at the installed packages. Changes nothing, and accepts no terms.
     ///
     /// Declared and absent packages missing from winget's export are asked for one by one, because the
     /// export leaves out some that winget only recognises when searched by id.
     pub fn read(&self, desired: &Desired) -> Result<Observed> {
-        clean(self.look(desired))
+        match self.look(desired) {
+            Err(error) if error.is::<NeedsTerms>() => Ok(Observed {
+                needs_terms: true,
+                ..Observed::default()
+            }),
+            found => clean(found),
+        }
     }
 
     fn look(&self, desired: &Desired) -> Result<Observed> {
@@ -410,13 +471,16 @@ impl Winget<'_> {
                 });
             }
         }
-        Ok(Observed { packages })
+        Ok(Observed {
+            packages,
+            needs_terms: false,
+        })
     }
 
     /// Take out the changes to a version that winget doesn't offer, and make each a problem. Asks winget
     /// about each package that would change.
     pub fn without_unavailable(&self, plan: Plan) -> Plan {
-        let Plan(mut plan) = plan;
+        let Plan { mut plan, unread } = plan;
         for change in std::mem::take(&mut plan.changes) {
             let wanted = match &change.action {
                 Action::Install {
@@ -441,7 +505,7 @@ impl Winget<'_> {
                 None => plan.changes.push(change),
             }
         }
-        Plan(plan)
+        Plan { plan, unread }
     }
 
     fn versions(&self, id: &str, source: &str) -> Result<Vec<String>> {
@@ -454,7 +518,7 @@ impl Winget<'_> {
             source,
             "--versions",
         ];
-        let output = run_ok(self.runner, &self.command(args), "winget show")?;
+        let output = check(self.ask(args, "winget show")?, "winget show")?;
         let versions = parse_versions(&output.text());
         if versions.is_empty() {
             bail!("winget lists no version");
@@ -465,7 +529,32 @@ impl Winget<'_> {
     /// Carry out a plan, and `say` each change before it starts. One package that fails doesn't stop the
     /// others. winget is asked for the version after each change, and one that is missing, unknown or not
     /// the wanted one is a problem.
+    ///
+    /// Accepts the terms of winget's sources. When they kept the plan from being made, it is made now.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
+        let winget = Winget {
+            runner: &Accepting(self.runner),
+            program: self.program.clone(),
+            scratch: self.scratch.clone(),
+        };
+        let Some(desired) = &plan.unread else {
+            return winget.change_all(plan, say);
+        };
+        say("winget: accept the terms of its sources, and look at the installed apps");
+        let observed = winget.read(desired);
+        let plan = observed.and_then(|observed| compare(desired, &observed));
+        match plan.map(|plan| winget.without_unavailable(plan)) {
+            Ok(plan) if !plan.needs_terms() => winget.change_all(&plan, say),
+            plan => {
+                let mut report = Report::default();
+                let error = plan.err().unwrap_or_else(|| NeedsTerms.into());
+                report.problem(WINGET, "nothing was changed", &error);
+                report
+            }
+        }
+    }
+
+    fn change_all(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan);
         for change in plan.changes.iter().filter(|change| change.is_change()) {
             say(&change.to_string());
@@ -532,8 +621,7 @@ impl Winget<'_> {
     }
 
     fn finish(&self, args: &[&str], what: &str) -> Result<&'static str> {
-        let cmd = self.command(args.iter().copied());
-        let output: Output = run(self.runner, &cmd, what)?;
+        let output = self.ask(args.iter().copied(), what)?;
         match output.code {
             0 => Ok(""),
             NEEDS_RESTART => Ok("; Windows must restart to finish it"),
@@ -588,6 +676,7 @@ mod tests {
     fn lines(desired: &Desired, observed: &[Installed]) -> Vec<String> {
         let observed = Observed {
             packages: observed.to_vec(),
+            ..Observed::default()
         };
         let plan = compare(desired, &observed).unwrap();
         let changes = plan.changes.iter().map(ToString::to_string);
@@ -786,6 +875,65 @@ mod tests {
         assert_eq!(runner.lines().len(), 3);
     }
 
+    /// Answers only when the terms are accepted, or never.
+    fn asking_for_terms(code: i32, can_accept: bool) -> Fake {
+        Fake::new(move |cmd| {
+            assert!(cmd.stdin.is_none() && cmd.args.contains(&"--disable-interactivity".into()));
+            let accepts = cmd.args.contains(&"--accept-source-agreements".into());
+            if !(accepts && can_accept) {
+                return exit(code, "[Y] Yes  [N] No:");
+            }
+            match cmd.args[0].as_str() {
+                "show" => ok("Version\n---\n3.0\n"),
+                "list" => exit(NOT_FOUND, ""),
+                _ => exporting(cmd).unwrap_or_else(|| ok("")),
+            }
+        })
+    }
+
+    #[test]
+    fn only_apply_accepts_the_terms_of_a_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let desired = Desired {
+            packages: vec![package("Valve.Steam", None), package("A.New", Some("3.0"))],
+            absent: vec!["Twice.App".into()],
+            ..Desired::default()
+        };
+        for code in TERMS_NOT_ACCEPTED {
+            let runner = asking_for_terms(code, true);
+            let winget = winget(&runner, temp.path());
+            let observed = winget.read(&desired).unwrap();
+            let plan = winget.without_unavailable(compare(&desired, &observed).unwrap());
+            assert!(plan.needs_terms());
+            assert_eq!(plan.problems, []);
+            let lines: Vec<_> = plan.changes.iter().map(ToString::to_string).collect();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("a switch accepts them"), "{lines:?}");
+            let latest = winget.latest(&desired);
+            assert!(latest.problems[0].message.contains("aren't accepted yet"));
+            assert!(!runner.lines().concat().contains("agreements"));
+
+            let said = std::cell::RefCell::new(Vec::new());
+            let report = winget.apply(&plan, &|step| said.borrow_mut().push(step.to_string()));
+            assert_eq!(
+                said.borrow()[1..],
+                [
+                    "winget: install A.New 3.0 from winget",
+                    "winget: uninstall Twice.App"
+                ]
+            );
+            assert!(
+                !format!("{report:?}").contains("accepted yet"),
+                "{report:?}"
+            );
+
+            let runner = asking_for_terms(code, false);
+            let report = self::winget(&runner, temp.path()).apply(&plan, &|_| {});
+            assert_eq!(report.problems.len(), 1);
+            assert!(report.problems[0].message.contains("aren't accepted yet"));
+        }
+    }
+
     #[test]
     fn a_failed_read_is_an_error() {
         let temp = tempfile::tempdir().unwrap();
@@ -828,11 +976,12 @@ mod tests {
             },
             &Observed {
                 packages: vec![installed("A.Down", Some("2.0")), installed("A.Bad", None)],
+                ..Observed::default()
             },
         )
         .unwrap();
         let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
-        let end = "--accept-source-agreements --disable-interactivity";
+        let end = "--disable-interactivity --accept-source-agreements";
         let install = |id: &str| {
             format!(
                 "winget install --id {id} --exact --silent --accept-package-agreements \
@@ -884,7 +1033,14 @@ mod tests {
             installed("A.Bad", Some("1")),
             installed("A.Lost", Some("0.1")),
         ];
-        let plan = compare(&desired, &Observed { packages }).unwrap();
+        let plan = compare(
+            &desired,
+            &Observed {
+                packages,
+                ..Observed::default()
+            },
+        )
+        .unwrap();
         let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
         assert!(report.outcome().is_err());
         assert_eq!(
@@ -917,7 +1073,14 @@ mod tests {
                 _ => exporting_nothing(cmd),
             });
             let packages = before.to_vec();
-            let plan = compare(desired, &Observed { packages }).unwrap();
+            let plan = compare(
+                desired,
+                &Observed {
+                    packages,
+                    ..Observed::default()
+                },
+            )
+            .unwrap();
             let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
             assert_eq!(report.done.len() + report.problems.len(), 1);
             let error = report.outcome().err();
@@ -955,7 +1118,14 @@ mod tests {
                 _ => ok(""),
             });
             let packages = vec![installed("Valve.Steam", Some("2.9"))];
-            let plan = compare(desired, &Observed { packages }).unwrap();
+            let plan = compare(
+                desired,
+                &Observed {
+                    packages,
+                    ..Observed::default()
+                },
+            )
+            .unwrap();
             winget(&runner, temp.path()).apply(&plan, &|_| {})
         };
         let update = Desired {
@@ -996,7 +1166,14 @@ mod tests {
             installed("A.Newer", Some("1.0")),
             installed("A.Bad", None),
         ];
-        let plan = compare(&desired, &Observed { packages }).unwrap();
+        let plan = compare(
+            &desired,
+            &Observed {
+                packages,
+                ..Observed::default()
+            },
+        )
+        .unwrap();
         let plan = winget(&runner, temp.path()).without_unavailable(plan);
         let changes: Vec<_> = plan.changes.iter().map(ToString::to_string).collect();
         assert_eq!(
