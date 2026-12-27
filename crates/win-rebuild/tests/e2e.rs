@@ -203,7 +203,7 @@ fn what_windows_cannot_have_stops_the_build() {
           programs.powershell = {
             enable = true;
             functions = { g = "1"; G = "2"; "" = "3"; };
-            shellAliases = { "" = "git"; e = "$EDITOR"; none = ""; ls = "ls -a --color"; };
+            shellAliases = { "" = "git"; e = "$EDITOR"; none = ""; ls = "ls -a --color"; rm = "rm -iv"; };
           };
           home.file.".mine" = lib.mkIf true { text = "x"; onChange = lib.mkForce "echo x"; };
           xdg.configFile."mine" = { text = "x"; onChange = "echo x"; };
@@ -238,7 +238,8 @@ fn what_windows_cannot_have_stops_the_build() {
         "programs.powershell.shellAliases has an empty name",
         "programs.powershell.shellAliases.e is '$EDITOR', which isn't a command",
         "programs.powershell.shellAliases.none is '', which isn't a command",
-        "programs.powershell.shellAliases.ls is 'ls -a --color', but ls is PowerShell's Get-ChildItem",
+        "programs.powershell.shellAliases.ls is 'ls -a --color', but ls is PowerShell's Get-ChildItem, which has no --color",
+        "programs.powershell.shellAliases.rm is 'rm -iv', but rm is PowerShell's Remove-Item, which has no -iv",
         "home.file.\".mine\".onChange is Bash",
         "xdg.configFile.mine.onChange is Bash",
         "home.sessionVariablesExtra is Bash",
@@ -505,6 +506,8 @@ fn an_alias_can_have_the_name_of_what_it_runs() {
           cp = "cp -Recurse";
           mkdir = "mkdir -p";
           rm = "rm";
+          cat = "cat -Tot 1 -ea:Stop -Verb";
+          sort = "sort -Descending -- | where.exe --x";
         };
     "#;
     let code = "[void](mkdir a/b); (Get-Item a/b).Attributes = 'Directory, Hidden'; \

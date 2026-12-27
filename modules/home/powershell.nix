@@ -80,14 +80,31 @@ let
   emptyName =
     option: names: lib.optional (lib.elem "" names) "${option} has an empty name";
 
-  # Bash's programs of these names take options that PowerShell's commands don't.
-  bashNames = [ "cat" "cp" "diff" "kill" "ls" "man" "mkdir" "mv" "ps" "pwd" "rm" "rmdir" "sleep" "sort" "tee" ];
+  optionsByName = import ./powershell-options.nix;
+  # PowerShell takes the start of an option for the whole one.
+  isUnknownOption =
+    program: word:
+    let
+      name = builtins.match "-([a-z-][^:]*)(:.*)?" (lib.toLower word);
+      known = words optionsByName.${program} ++ [
+        "confirm"
+        "debug"
+        "ea"
+        "erroraction"
+        "verbose"
+        "whatif"
+      ];
+    in
+    name != null && word != "--" && !(lib.any (lib.hasPrefix (lib.head name)) known);
 
   aliasErrors =
     name: command:
     let
       option = lib.showOption [ "programs" "powershell" "shellAliases" name ];
       program = lib.toLower (programOf command);
+      unknown = lib.filter (isUnknownOption program) (
+        words (lib.head (builtins.split "[|;&]" command))
+      );
     in
     lib.optional (builtins.match "([]\"'($[{@,].*)?" (lib.trim command) != null)
       "${option} is '${command}', which isn't a command; to run what a variable or a text names, write `& ` before it"
@@ -95,10 +112,10 @@ let
       lib.optional
         (
           isOwnProgram name command
-          && lib.elem program bashNames
-          && lib.any (lib.hasPrefix "--") (words command)
+          && optionsByName ? ${program}
+          && unknown != [ ]
         )
-        "${option} is '${command}', but ${program} is PowerShell's ${ownNames.${program}}, which has no options with two dashes; for a program of that name write ${program}.exe";
+        "${option} is '${command}', but ${program} is PowerShell's ${ownNames.${program}}, which has no ${lib.head unknown}; for a program of that name write ${program}.exe";
 
   interactive =
     lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases)
