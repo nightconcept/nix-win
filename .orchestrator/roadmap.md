@@ -4,15 +4,9 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
 
 ## In Progress
 
-- **home-programs**: Program configs that need only core: the PowerShell profile with starship, mise and zoxide hooks, Home Manager's YAML configs such as gh, VS Code settings, and config files placed where Windows programs read them.
-  - merge: allowed
-  - needs: core
 - **packages**: Wire `nix-win-packages` into the plan and commands: options, bucket pins from flake.lock, versions.json, `update-versions`.
   - merge: allowed
   - needs: core, packages-lib
-- **system-lib**: Standalone crate `crates/nix-win-system`: registry, services, features, tasks, Store apps, hibernation, startup entries, taskbar and the elevated helper, each with read, compare, apply and undo.
-  - merge: allowed
-  - resume: D:\git\nix-win.system-lib (system-lib)
 
 ## Up Next
 
@@ -35,4 +29,8 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
 
 ## Blocked
 
-_None._
+- **home-programs**: Program configs that need only core: the PowerShell profile with starship, mise and zoxide hooks, Home Manager's YAML configs such as gh, VS Code settings, and config files placed where Windows programs read them.
+  - merge: allowed
+  - needs: core
+  - blocked: 2026-12-27 stuck 3 times; last at review: repeated round 4 past 2 free: Both older findings are closed. A PowerShell alias whose value writes to a file now prints instead and leaves the file empty, a regression of the last commit.
+  - resume: D:\git\nix-win.home-programs (home-programs)
