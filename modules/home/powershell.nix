@@ -48,19 +48,59 @@ let
       lib.toLower command
     ) != null;
 
+  call = command: "${command} @args\n";
+
+  optionsOf =
+    command:
+    let
+      unquoted = lib.concatStrings (
+        lib.filter lib.isString (builtins.split "\"[^\"]*\"|'[^']*'" command)
+      );
+    in
+    lib.filter (word: lib.hasPrefix "-" word && word != "--") (
+      words (lib.head (builtins.split "[|;&]" unquoted))
+    );
+
+  # In `ls = "ls -Force"` the second `ls` is what it was without the alias, as in Bash: PowerShell's
+  # own command if that has every option by its full name, and otherwise the program.
+  callOwnName =
+    name: text:
+    let
+      program = programOf text;
+      rest = lib.removePrefix program text;
+      own = ownNames.${lib.toLower name} or null;
+      ownCall = call "${own}${rest}";
+      ownCommand = quote (lib.head (words own));
+      options = map (option: quote (lib.head (builtins.match "-([^:]*).*" option))) (optionsOf rest);
+      programCall = ''
+        $nixWinProgram = Get-Command -Name ${quote program} -CommandType Application, Cmdlet, ExternalScript -TotalCount 1 -ErrorAction Ignore
+        if ($nixWinProgram) {
+        ${call "& $nixWinProgram${rest}"}} else {
+        ${
+          if words text == [ "mkdir" "-p" ] then
+            call "New-Item -ItemType Directory -Force"
+          else
+            "throw ${quote "the alias ${name} is '${text}', which needs a program named ${program}, and none is on Path"}\n"
+        }}
+      '';
+    in
+    if own == null then
+      programCall
+    else if options == [ ] then
+      ownCall
+    else
+      # Some options, such as `-File`, are there only for a path on a drive.
+      ''
+        $nixWinOptions = @(Get-Command -Name ${ownCommand}; Get-Command -Name ${ownCommand} -ArgumentList $HOME -ErrorAction Ignore).Parameters.Keys
+        if (!@(${lib.concatStringsSep ", " options}).Where({ $_ -notin $nixWinOptions })) {
+        ${ownCall}} else {
+        ${programCall}}
+      '';
+
   alias =
     name: command:
     let
       text = lib.trim command;
-      program = programOf text;
-      rest = lib.removePrefix program text;
-      # In `ls = "ls -Force"` the second `ls` is what it was without the alias, as in Bash.
-      called =
-        if isOwnProgram name text then
-          ownNames.${lib.toLower name}
-            or "& (Get-Command -Name ${quote program} -CommandType Application, Cmdlet, ExternalScript -TotalCount 1)"
-        else
-          program;
     in
     if lib.toLower text == lib.toLower name then
       ""
@@ -69,7 +109,7 @@ let
     else if builtins.match "[A-Za-z0-9_.:/\\~-]+" text != null then
       removeAlias name + "Set-Alias -Name ${quote name} -Value ${quote text}\n"
     else
-      function name "${called}${rest} @args";
+      function name (if isOwnProgram name text then callOwnName name text else call text);
 
   sameNames =
     option: names:
@@ -80,42 +120,10 @@ let
   emptyName =
     option: names: lib.optional (lib.elem "" names) "${option} has an empty name";
 
-  optionsByName = import ./powershell-options.nix;
-  # PowerShell takes the start of an option for the whole one.
-  isUnknownOption =
-    program: word:
-    let
-      name = builtins.match "-([a-z-][^:]*)(:.*)?" (lib.toLower word);
-      known = words optionsByName.${program} ++ [
-        "confirm"
-        "debug"
-        "ea"
-        "erroraction"
-        "verbose"
-        "whatif"
-      ];
-    in
-    name != null && word != "--" && !(lib.any (lib.hasPrefix (lib.head name)) known);
-
   aliasErrors =
     name: command:
-    let
-      option = lib.showOption [ "programs" "powershell" "shellAliases" name ];
-      program = lib.toLower (programOf command);
-      unknown = lib.filter (isUnknownOption program) (
-        words (lib.head (builtins.split "[|;&]" command))
-      );
-    in
     lib.optional (builtins.match "([]\"'($[{@,].*)?" (lib.trim command) != null)
-      "${option} is '${command}', which isn't a command; to run what a variable or a text names, write `& ` before it"
-    ++
-      lib.optional
-        (
-          isOwnProgram name command
-          && optionsByName ? ${program}
-          && unknown != [ ]
-        )
-        "${option} is '${command}', but ${program} is PowerShell's ${ownNames.${program}}, which has no ${lib.head unknown}; for a program of that name write ${program}.exe";
+      "${lib.showOption [ "programs" "powershell" "shellAliases" name ]} is '${command}', which isn't a command; to run what a variable or a text names, write `& ` before it";
 
   interactive =
     lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases)

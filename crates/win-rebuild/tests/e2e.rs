@@ -203,7 +203,7 @@ fn what_windows_cannot_have_stops_the_build() {
           programs.powershell = {
             enable = true;
             functions = { g = "1"; G = "2"; "" = "3"; };
-            shellAliases = { "" = "git"; e = "$EDITOR"; none = ""; ls = "ls -a --color"; rm = "rm -iv"; };
+            shellAliases = { "" = "git"; e = "$EDITOR"; none = ""; ls = "ls --color=auto"; cp = "cp -i"; };
           };
           home.file.".mine" = lib.mkIf true { text = "x"; onChange = lib.mkForce "echo x"; };
           xdg.configFile."mine" = { text = "x"; onChange = "echo x"; };
@@ -238,8 +238,6 @@ fn what_windows_cannot_have_stops_the_build() {
         "programs.powershell.shellAliases has an empty name",
         "programs.powershell.shellAliases.e is '$EDITOR', which isn't a command",
         "programs.powershell.shellAliases.none is '', which isn't a command",
-        "programs.powershell.shellAliases.ls is 'ls -a --color', but ls is PowerShell's Get-ChildItem, which has no --color",
-        "programs.powershell.shellAliases.rm is 'rm -iv', but rm is PowerShell's Remove-Item, which has no -iv",
         "home.file.\".mine\".onChange is Bash",
         "xdg.configFile.mine.onChange is Bash",
         "home.sessionVariablesExtra is Bash",
@@ -255,6 +253,10 @@ fn what_windows_cannot_have_stops_the_build() {
         assert!(text.contains(part), "{part} in {text}");
     }
     assert!(!text.contains("services.off"), "{text}");
+    for alias in ["ls", "cp"] {
+        let part = format!("shellAliases.{alias} ");
+        assert!(!text.contains(&part), "{part} in {text}");
+    }
 }
 
 fn pwsh(path: &Path, args: &[&str]) -> String {
@@ -339,7 +341,7 @@ fn the_powershell_profile_survives_every_value() {
 
     let use_it = format!(
         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; . '{profile}'; $global:order; & 'HKLM:'; & \"it's `u{{2019}}[x]\" 1; gc; two; args two; cd; \
-         (Get-Command hostname).Definition; [bool](Get-Command wrong, open -ErrorAction Ignore); exit"
+         try {{ hostname }} catch {{ \"$_\" }}; [bool](Get-Command wrong, open -ErrorAction Ignore); exit"
     );
     let run = || {
         let output = pwsh_output(&fakes, &["-NoExit", "-Command", &use_it]);
@@ -360,7 +362,7 @@ fn the_powershell_profile_survives_every_value() {
         "one",
         "two",
         "here",
-        "& (Get-Command -Name 'hostname' -CommandType Application, Cmdlet, ExternalScript -TotalCount 1) /? @args",
+        "the alias hostname is 'hostname /?', which needs a program named hostname, and none is on Path",
         "True",
     ];
     let (typed, errors) = run();
@@ -506,13 +508,60 @@ fn an_alias_can_have_the_name_of_what_it_runs() {
           cp = "cp -Recurse";
           mkdir = "mkdir -p";
           rm = "rm";
-          cat = "cat -Tot 1 -ea:Stop -Verb";
+          cat = "cat -totalcount 1 -ErrorAction:Stop";
           sort = "sort -Descending -- | where.exe --x";
+          pwd = "pwd -StackName mine";
         };
     "#;
     let code = "[void](mkdir a/b); (Get-Item a/b).Attributes = 'Directory, Hidden'; \
-                cp a c; (ls a).Name; Test-Path c/b; rm -Recurse -Force c; Test-Path c";
-    assert_eq!(session(settings, code), "b\nTrue\nFalse\n");
+                cp a c; (ls a).Name; Test-Path c/b; rm -Recurse -Force c; Test-Path c; \
+                (mkdir a/b).Name; Set-Content two 'x', 'y'; cat two; \
+                Set-Content cat.cmd, cp.cmd, ls.cmd, mkdir.cmd '@echo program %*'; $env:Path = \"$PWD;$env:Path\"; \
+                cat two; cp two three; Test-Path three; (ls a).Name; mkdir e; Test-Path e";
+    assert_eq!(
+        session(settings, code),
+        "b\nTrue\nFalse\nb\nx\nx\nTrue\nb\nprogram -p e\nFalse\n"
+    );
+}
+
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn options_of_another_program_never_reach_powershells_command() {
+    let settings = r#"
+        home.shellAliases = {
+          cp = "cp -i";
+          ls = "ls --color=auto";
+          rm = "rm -iv";
+          kill = "kill -9";
+          cat = "cat -Tot 1";
+          mv = "mv -Force -i";
+          grep = "grep --color=auto";
+        };
+    "#;
+    let code = "Set-Content one x; \
+                foreach ($try in { cp one two }, { ls }, { rm one }, { kill nobody }, { cat one }, { mv one two }, { 'x' | grep x }) \
+                { try { & $try; 'ran' } catch { \"$_\" } }; (Get-ChildItem).Name; \
+                Set-Content cp.cmd, ls.cmd, rm.cmd, kill.cmd, cat.cmd, mv.cmd, grep.cmd '@echo %~n0 %*'; $env:Path = \"$PWD;$env:Path\"; \
+                cp one two; ls; rm one; kill nobody; cat one; mv one two; 'x' | grep x";
+    let missing: String = [
+        ("cp", "cp -i"),
+        ("ls", "ls --color=auto"),
+        ("rm", "rm -iv"),
+        ("kill", "kill -9"),
+        ("cat", "cat -Tot 1"),
+        ("mv", "mv -Force -i"),
+        ("grep", "grep --color=auto"),
+    ]
+    .map(|(name, command)| {
+        format!("the alias {name} is '{command}', which needs a program named {name}, and none is on Path\n")
+    })
+    .concat();
+    assert_eq!(
+        session(settings, code),
+        missing
+            + "one\ncp -i one two\nls --color=auto\nrm -iv one\nkill -9 nobody\n\
+               cat -Tot 1 one\nmv -Force -i one two\ngrep --color=auto x\n"
+    );
 }
 
 #[test]
