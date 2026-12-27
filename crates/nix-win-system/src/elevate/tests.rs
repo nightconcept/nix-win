@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::hibernate::Power;
@@ -79,7 +79,12 @@ fn bench() -> Bench {
 }
 
 impl Bench {
-    fn run(&self, operations: Vec<Operation>) -> Result<Elevated> {
+    fn run(&self, settings: Vec<Setting>) -> Result<Elevated> {
+        let pc = self.process.fake.pc();
+        self.run_operations(settings.into_iter().map(|s| applying(&pc, s)).collect())
+    }
+
+    fn run_operations(&self, operations: Vec<Operation>) -> Result<Elevated> {
         let pc = Pc {
             user_sid: own_sid()?,
             ..self.process.fake.pc()
@@ -87,27 +92,43 @@ impl Bench {
         run_with(&pc, operations, &self.process, &self.process.store())
     }
 
-    fn results(&self, operations: Vec<Operation>) -> Vec<OperationResult> {
-        match self.run(operations).unwrap() {
-            Elevated::Ran(results) => results,
-            Elevated::Declined => panic!("declined"),
-        }
+    fn results(&self, settings: Vec<Setting>) -> Vec<OperationResult> {
+        results(self.run(settings))
     }
 }
 
-fn apply(kind: &str, value: Value) -> Operation {
-    let setting = json!({ "kind": kind, "value": value });
-    serde_json::from_value(json!({ "do": "apply", "setting": setting })).unwrap()
+fn results(ran: Result<Elevated>) -> Vec<OperationResult> {
+    match ran.unwrap() {
+        Elevated::Ran(results) => results,
+        Elevated::Declined => panic!("declined"),
+    }
 }
 
-fn service(name: &str) -> Operation {
+fn applying(pc: &Pc, setting: Setting) -> Operation {
+    let record = setting.record(pc, None).unwrap();
+    Operation::Apply { setting, record }
+}
+
+fn undoing(setting: &Setting, original: Value, applied: Value) -> Operation {
+    let record = json!({ "original": original, "applied": applied, "stage": "closed" });
+    Operation::Undo {
+        setting: setting.clone(),
+        record: serde_json::from_value(record).unwrap(),
+    }
+}
+
+fn apply(kind: &str, value: Value) -> Setting {
+    serde_json::from_value(json!({ "kind": kind, "value": value })).unwrap()
+}
+
+fn service(name: &str) -> Setting {
     apply(
         "service",
         json!({ "name": name, "startupType": "disabled" }),
     )
 }
 
-fn dword(key: &str, name: &str) -> Operation {
+fn dword(key: &str, name: &str) -> Setting {
     apply("registry", json!({ "key": key, "name": name, "value": 1 }))
 }
 
@@ -125,38 +146,29 @@ fn operations_are_applied_and_undone_with_one_start_each() {
         apply("hibernate", json!({ "enable": true })),
         apply("machineVariable", json!({ "name": "X", "value": "1" })),
     ];
-    let settings: Vec<Setting> = wanted
-        .iter()
-        .map(|operation| operation.setting().clone())
-        .collect();
     let pc = fake.pc();
-    let originals: Vec<Value> = settings.iter().map(|s| s.read(&pc).unwrap()).collect();
-    let results = bench.results(wanted.clone());
-    for (result, setting) in results.iter().zip(&settings) {
-        let OperationResult::Done { outcome, after } = result else {
+    let mut undo = Vec::new();
+    for (result, setting) in bench.results(wanted.clone()).into_iter().zip(&wanted) {
+        let OperationResult::Done { outcome, record } = result else {
             panic!("{result:?}");
         };
         assert!(outcome.changed);
-        assert_eq!(*after, After::State(setting.read(&pc).unwrap()));
+        assert_eq!(record.applied, setting.read(&pc).unwrap());
+        let setting = setting.clone();
+        undo.insert(0, Operation::Undo { setting, record });
     }
     assert_eq!(bench.process.launches.borrow().len(), 1);
     assert_eq!(fake.calls(), ["announce"]);
 
     let again = bench.results(wanted);
-    assert_eq!(again.len(), settings.len());
+    assert_eq!(again.len(), undo.len());
     assert_eq!(
         bench.process.launches.borrow().len(),
         1,
         "no prompt when nothing changes"
     );
 
-    let undo = settings.into_iter().zip(originals).rev();
-    let undo = undo.map(|(setting, original)| Operation::Undo {
-        applied: setting.read(&pc).unwrap(),
-        setting,
-        original,
-    });
-    let undone = bench.results(undo.collect());
+    let undone = results(bench.run_operations(undo));
     assert!(
         undone
             .iter()
@@ -173,17 +185,12 @@ fn an_edit_by_hand_survives_the_elevated_step() {
     let fake = bench.process.fake.clone();
     let pc = fake.pc();
     let wanted = vec![service("a"), dword("HKLM\\SOFTWARE\\X", "V")];
-    let settings: Vec<Setting> = wanted.iter().map(|o| o.setting().clone()).collect();
-    let originals: Vec<Value> = settings.iter().map(|s| s.read(&pc).unwrap()).collect();
-    bench.results(wanted);
-    let undo: Vec<Operation> = settings
+    let originals: Vec<Value> = wanted.iter().map(|s| s.read(&pc).unwrap()).collect();
+    bench.results(wanted.clone());
+    let undo: Vec<Operation> = wanted
         .iter()
-        .zip(&originals)
-        .map(|(setting, original)| Operation::Undo {
-            setting: setting.clone(),
-            original: original.clone(),
-            applied: setting.read(&pc).unwrap(),
-        })
+        .zip(originals)
+        .map(|(setting, original)| undoing(setting, original, setting.read(&pc).unwrap()))
         .collect();
     let edit = move || {
         let mut world = fake.world();
@@ -192,7 +199,7 @@ fn an_edit_by_hand_survives_the_elevated_step() {
         drop(world);
         let by_hand = json!({ "key": "HKLM\\SOFTWARE\\X", "name": "V", "value": 5 });
         let by_hand = apply("registry", by_hand);
-        by_hand.setting().apply(&fake.pc()).unwrap();
+        by_hand.apply_once(&fake.pc()).unwrap();
         fake.world().clone()
     };
     let edited = std::rc::Rc::new(RefCell::new(None));
@@ -201,7 +208,7 @@ fn an_edit_by_hand_survives_the_elevated_step() {
         *while_prompted.borrow_mut() = Some(edit());
     }));
     for launches in [2, 2] {
-        for result in bench.results(undo.clone()) {
+        for result in results(bench.run_operations(undo.clone())) {
             let OperationResult::Done { outcome, .. } = result else {
                 panic!("{result:?}")
             };
@@ -245,12 +252,13 @@ impl Power for TurnedOffAfterOneRead {
 fn the_normal_process_never_writes_what_needs_an_administrator() {
     let bench = bench();
     let on = || apply("hibernate", json!({ "enable": true }));
-    let undo = Operation::Undo {
-        setting: on().setting().clone(),
-        original: json!(true),
-        applied: json!(false),
+    let is_off = json!({ "original": false, "applied": false, "stage": "open" });
+    let apply = Operation::Apply {
+        setting: on(),
+        record: serde_json::from_value(is_off).unwrap(),
     };
-    for operation in [on(), undo] {
+    let undo = undoing(&on(), json!(true), json!(false));
+    for operation in [apply, undo] {
         let power = TurnedOffAfterOneRead::default();
         let writes = power.writes.clone();
         let pc = Pc {
@@ -259,11 +267,12 @@ fn the_normal_process_never_writes_what_needs_an_administrator() {
             ..bench.process.fake.pc()
         };
         let ran = run_with(&pc, vec![operation], &bench.process, &bench.process.store());
-        let done = OperationResult::Done {
-            outcome: Outcome::default(),
-            after: After::State(json!(true)),
-        };
-        assert_eq!(ran.unwrap(), Elevated::Ran(vec![done]));
+        for result in results(ran) {
+            let OperationResult::Done { outcome, .. } = result else {
+                panic!("{result:?}")
+            };
+            assert_eq!(outcome, Outcome::default());
+        }
         assert_eq!(writes.load(Ordering::Relaxed), 0);
         assert!(bench.process.launches.borrow().is_empty());
     }
@@ -289,7 +298,7 @@ fn one_failure_does_not_stop_or_hide_the_others() {
     };
     let results = bench.results(vec![
         service("a"),
-        service("disk"),
+        script("exit 7"),
         service("not-here"),
         script("exit 5"),
         script("fine"),
@@ -300,7 +309,7 @@ fn one_failure_does_not_stop_or_hide_the_others() {
         .map(|r| matches!(r, OperationResult::Failed { .. }))
         .collect();
     assert_eq!(failed, [false, true, false, true, false, false]);
-    for (index, why) in [(1, "driver"), (3, "exit code 5")] {
+    for (index, why) in [(1, "exit code 7"), (3, "exit code 5")] {
         let OperationResult::Failed { error, .. } = &results[index] else {
             panic!("{:?}", results[index])
         };
@@ -338,9 +347,10 @@ impl Power for FailsAfterItsWrite {
 fn a_failure_tells_what_is_there_afterwards() {
     for readable in [true, false] {
         let bench = bench();
+        let wanted = apply("hibernate", json!({ "enable": true }));
         let plan = Plan {
             version: VERSION,
-            operations: vec![apply("hibernate", json!({ "enable": true }))],
+            operations: vec![applying(&bench.process.fake.pc(), wanted)],
         };
         let pc = Pc {
             power: Box::new(FailsAfterItsWrite {
@@ -351,14 +361,13 @@ fn a_failure_tells_what_is_there_afterwards() {
         };
         let plan = serde_json::to_value(plan).unwrap();
         let results = serve_raw_with(&bench, &plan, pc).unwrap();
-        let OperationResult::Failed { error, after } = &results[0] else {
+        let OperationResult::Failed { error, record } = &results[0] else {
             panic!("{results:?}")
         };
         assert!(error.contains("failed after the write"));
-        match after {
-            After::State(state) => assert!(readable && *state == json!(true)),
-            After::Unreadable(why) => assert!(!readable && why.contains("can't be read now")),
-        }
+        assert_eq!(record.original, json!(false));
+        assert_eq!(record.applied, json!(readable));
+        assert_eq!(record.in_doubt(), !readable);
     }
 }
 
@@ -419,18 +428,32 @@ fn serve_raw_with(bench: &Bench, plan: &Value, pc: Pc) -> Result<Vec<OperationRe
 fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
     let bench = bench();
     let before = bench.process.fake.world().clone();
-    let good = serde_json::to_value(service("a")).unwrap();
+    let good = applying(&bench.process.fake.pc(), service("a"));
+    let good = serde_json::to_value(good).unwrap();
     let hibernate = json!({ "kind": "hibernate", "value": { "enable": true } });
+    let command = json!({ "kind": "command", "value": { "line": "calc" } });
+    let record = json!({ "original": true, "applied": true, "stage": "closed" });
+    let with = |name: &str, value: Value| {
+        let mut record = record.clone();
+        record[name] = value;
+        record
+    };
+    let own_startup = apply("startup", json!({ "name": "x" }));
+    let applying_startup = applying(&bench.process.fake.pc(), own_startup);
+    let applying_startup = serde_json::to_value(applying_startup).unwrap();
     for unknown in [
-        json!({ "do": "run", "setting": hibernate }),
-        json!({ "do": "apply", "setting": { "kind": "command", "value": { "line": "calc" } } }),
-        json!({ "do": "apply", "setting": hibernate, "then": "calc" }),
-        json!({ "do": "undo", "setting": hibernate, "original": true }),
-        json!({ "do": "undo", "setting": hibernate, "applied": true }),
-        json!({ "do": "undo", "setting": hibernate, "original": "on", "applied": true }),
-        json!({ "do": "undo", "setting": hibernate, "original": null, "applied": true }),
-        json!({ "do": "undo", "setting": hibernate, "original": true, "applied": null }),
-        json!({ "do": "apply", "setting": { "kind": "startup", "value": { "name": "x" } } }),
+        json!({ "do": "run", "setting": hibernate, "record": record }),
+        json!({ "do": "apply", "setting": command, "record": record }),
+        json!({ "do": "apply", "setting": hibernate, "record": record, "then": "calc" }),
+        json!({ "do": "apply", "setting": hibernate }),
+        json!({ "do": "apply", "setting": hibernate, "record": with("original", json!("on")) }),
+        json!({ "do": "undo", "setting": hibernate, "record": with("original", json!("on")) }),
+        json!({ "do": "undo", "setting": hibernate, "record": with("original", json!(null)) }),
+        json!({ "do": "undo", "setting": hibernate, "record": with("applied", json!(null)) }),
+        json!({ "do": "undo", "setting": hibernate, "record": with("stage", json!("done")) }),
+        json!({ "do": "undo", "setting": hibernate, "record": with("more", json!(1)) }),
+        json!({ "do": "undo", "setting": hibernate, "record": { "applied": true } }),
+        applying_startup,
     ] {
         let plan = json!({ "version": 1, "operations": [good, unknown] });
         let refused = serve_raw(&bench, &plan).unwrap_err().to_string();
@@ -440,6 +463,34 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
     let newer = json!({ "version": 2, "operations": [good] });
     assert!(serve_raw(&bench, &newer).is_err());
     assert!(serve_raw(&bench, &json!({ "version": 1, "operations": [good] })).is_ok());
+}
+
+#[test]
+fn undoing_a_startup_entry_of_everyone_leaves_its_command() {
+    let bench = bench();
+    let pc = bench.process.fake.pc();
+    let run = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    let entry = |command: &str| {
+        apply(
+            "registry",
+            json!({ "key": run, "name": "App", "value": command }),
+        )
+    };
+    entry("planted").apply_once(&pc).unwrap();
+    let value = json!({ "name": "App", "enable": false, "from": "hklm" });
+    let off = apply("startup", value);
+    let original = off.read(&pc).unwrap();
+    entry("theirs").apply_once(&pc).unwrap();
+    off.apply_once(&pc).unwrap();
+    let undo = undoing(&off, original, off.read(&pc).unwrap());
+    let undone = results(bench.run_operations(vec![undo]));
+    let OperationResult::Done { outcome, .. } = &undone[0] else {
+        panic!("{undone:?}");
+    };
+    assert!(outcome.changed);
+    let left = entry("theirs");
+    let live = left.read(&pc).unwrap();
+    assert_eq!(left.compare(&live).unwrap(), crate::Comparison::Same);
 }
 
 fn damaged(record: &Value) -> Vec<Value> {
@@ -470,9 +521,9 @@ fn a_damaged_record_of_any_kind_refuses_the_whole_plan() {
     for name in ["App.A_1_x64__h", "App.B_1_x64__h"] {
         bench.process.fake.world().provisioned.insert(name.into());
     }
-    let ours: Setting =
-        serde_json::from_value(json!({ "kind": "scheduledTask", "value": task })).unwrap();
-    ours.apply(&pc).unwrap();
+    apply("scheduledTask", task.clone())
+        .apply_once(&pc)
+        .unwrap();
     for (kind, value) in [
         (
             "registry",
@@ -503,19 +554,18 @@ fn a_damaged_record_of_any_kind_refuses_the_whole_plan() {
             json!({ "name": "x", "text": "x", "admin": true }),
         ),
     ] {
-        let setting = json!({ "kind": kind, "value": value });
-        let parsed: Setting = serde_json::from_value(setting.clone()).unwrap();
-        let record = parsed.read(&pc).unwrap();
-        parsed.check_state(&record).unwrap();
+        let setting = apply(kind, value);
+        let state = setting.read(&pc).unwrap();
+        check(&undoing(&setting, state.clone(), state.clone())).unwrap();
+        let good = serde_json::to_value(applying(&pc, service("a"))).unwrap();
         let before = bench.process.fake.world().clone();
-        let halves = damaged(&record).into_iter().flat_map(|bad| {
-            let as_original = json!({ "original": bad, "applied": record });
-            [as_original, json!({ "original": record, "applied": bad })]
+        let halves = damaged(&state).into_iter().flat_map(|bad| {
+            let as_original = undoing(&setting, bad.clone(), state.clone());
+            [as_original, undoing(&setting, state.clone(), bad)]
         });
-        for mut undo in halves {
-            undo["do"] = json!("undo");
-            undo["setting"] = setting.clone();
-            let plan = json!({ "version": 1, "operations": [service("a"), undo] });
+        for undo in halves {
+            let undo = serde_json::to_value(undo).unwrap();
+            let plan = json!({ "version": 1, "operations": [good, undo] });
             let refused = serve_raw(&bench, &plan).unwrap_err().to_string();
             assert!(refused.contains("refused the plan"), "{undo}: {refused}");
             assert_eq!(*bench.process.fake.world(), before, "{undo}");
@@ -619,10 +669,12 @@ fn the_plan_is_gone_after_the_run() {
 fn a_process_that_ends_early_leaves_the_rest_unknown() {
     let done = Line::Operation {
         index: 0,
-        result: OperationResult::Failed {
+        result: Box::new(OperationResult::Failed {
             error: "x".into(),
-            after: After::Unreadable("y".into()),
-        },
+            record: applying(&FakePc::default().pc(), service("a"))
+                .record()
+                .clone(),
+        }),
     };
     let accepted = Line::Accepted {
         sha256: "ab".into(),
@@ -641,6 +693,7 @@ fn a_process_that_ends_early_leaves_the_rest_unknown() {
 
 #[test]
 fn protected_places_are_refused() {
+    let pc = FakePc::default().pc();
     let cv = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
     let nt = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     let control = "HKLM\\SYSTEM\\CurrentControlSet\\Control";
@@ -708,7 +761,8 @@ fn protected_places_are_refused() {
             "SCRNSAVE.EXE",
         ),
     ] {
-        assert!(check(&dword(&key, name)).is_err(), "{key}\\{name}");
+        let operation = applying(&pc, dword(&key, name));
+        assert!(check(&operation).is_err(), "{key}\\{name}");
     }
     for (key, name) in [
         (
@@ -729,18 +783,14 @@ fn protected_places_are_refused() {
         ),
         (POLICY.into(), "StartLayoutFile"),
     ] {
-        check(&dword(&key, name)).unwrap();
+        check(&applying(&pc, dword(&key, name))).unwrap();
     }
 }
 
 #[test]
 fn a_recorded_state_can_not_reach_anywhere_else() {
     let undo = |kind: &str, value: Value, original: Value| {
-        let setting = json!({ "kind": kind, "value": value });
-        let undo = json!({
-            "do": "undo", "setting": setting, "original": original, "applied": original,
-        });
-        check(&serde_json::from_value(undo).unwrap())
+        check(&undoing(&apply(kind, value), original.clone(), original))
     };
     let value = json!({ "key": "HKLM\\SOFTWARE\\A\\B", "name": "", "value": 1 });
     let keys = |keys: &[&str]| json!({ "value": "absent", "missingKeys": keys });

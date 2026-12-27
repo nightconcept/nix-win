@@ -11,6 +11,7 @@ use crate::environment::{MachinePathEntry, MachineVariable};
 use crate::feature::OptionalFeature;
 use crate::file_manager::FileManager;
 use crate::hibernate::Hibernate;
+use crate::record::Record;
 use crate::registry::RegistryValue;
 use crate::script::ActivationScript;
 use crate::service::Service;
@@ -34,23 +35,33 @@ pub enum Comparison {
 /// What undoing a setting would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Undo {
-    /// The PC has the original already.
+    /// The PC has the original already, or nix-win never wrote what differs.
     Nothing,
     PutBack,
-    /// The PC has neither the original nor what nix-win applied. It stays as it is.
+    /// The PC has neither the original nor what nix-win left there. It stays as it is.
     ChangedByHand,
     /// There is no way back, for the reason given.
     Impossible(String),
 }
 
 impl Undo {
-    pub(crate) fn of<T: PartialEq>(live: &T, original: &T, applied: &T) -> Self {
-        if live == original {
+    pub(crate) fn of<T: PartialEq>(live: &T, record: &Record<T>) -> Self {
+        if *live == record.original {
             Self::Nothing
-        } else if live == applied {
+        } else if *live == record.applied {
             Self::PutBack
         } else {
             Self::ChangedByHand
+        }
+    }
+
+    // For one of several parts: one that nix-win never wrote is no reason to keep the others.
+    pub(crate) fn unless_untouched<T: PartialEq>(self, record: &Record<T>) -> Self {
+        match self {
+            Self::ChangedByHand if record.original == record.applied && !record.in_doubt() => {
+                Self::Nothing
+            }
+            plan => plan,
         }
     }
 
@@ -110,7 +121,7 @@ impl Outcome {
 /// the PC isn't there already.
 pub trait Kind: Serialize + DeserializeOwned {
     /// What `read` finds, "absent" included, as a generation records it.
-    type State: Serialize + DeserializeOwned + PartialEq + Debug;
+    type State: Serialize + DeserializeOwned + Clone + PartialEq + Debug;
 
     /// What it sets, such as `service WerSvc`, in the config's spelling.
     fn target(&self) -> String;
@@ -139,7 +150,23 @@ pub trait Kind: Serialize + DeserializeOwned {
         Ok(())
     }
 
+    /// The original and the applied state after a write that found `before` and left `after`, part
+    /// by part where the setting has parts.
+    fn merge(
+        &self,
+        record: &Record<Self::State>,
+        before: &Self::State,
+        after: &Self::State,
+    ) -> (Self::State, Self::State) {
+        record.merged(before, after)
+    }
+
     fn compare(&self, live: &Self::State) -> Comparison;
+
+    /// Whether Explorer still has to restart for an earlier apply.
+    fn restart_due(&self, _applied: &Self::State) -> bool {
+        false
+    }
 
     /// Something to report that doesn't keep the setting from being applied.
     fn remark(&self, _live: &Self::State) -> Option<String> {
@@ -148,28 +175,79 @@ pub trait Kind: Serialize + DeserializeOwned {
 
     fn write(&self, pc: &Pc, live: &Self::State) -> Result<Outcome>;
 
-    fn plan_undo(&self, live: &Self::State, original: &Self::State, applied: &Self::State) -> Undo {
-        Undo::of(live, original, applied)
+    fn plan_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Undo {
+        Undo::of(live, record)
     }
 
-    /// Put back the original where `live` still has what nix-win applied.
+    /// Put back the original where `live` still has what nix-win left there.
     fn put_back(
         &self,
         pc: &Pc,
         live: &Self::State,
-        original: &Self::State,
-        applied: &Self::State,
+        record: &Record<Self::State>,
     ) -> Result<Outcome>;
 
-    fn apply(&self, pc: &Pc) -> Result<Outcome> {
-        self.validate()?;
+    fn check_record(&self, record: &Record<Self::State>) -> Result<()> {
+        self.check_state(&record.original)?;
+        self.check_state(&record.applied)
+    }
+
+    fn record(&self, pc: &Pc, last: Option<&Record<Self::State>>) -> Result<Record<Self::State>> {
         let live = self.read(pc)?;
-        if let Some(outcome) = self.nothing_to_apply(&live) {
+        let Some(last) = last else {
+            return Ok(Record::begin(live));
+        };
+        self.check_record(last)?;
+        Ok(last.reopened(|last| self.merge(last, &live, &live)))
+    }
+
+    fn apply(&self, pc: &Pc, record: &mut Record<Self::State>) -> Result<Outcome> {
+        self.validate()?;
+        self.check_record(record)?;
+        let live = self.read(pc)?;
+        if let Some(outcome) = self.keep(&live, record) {
             return Ok(outcome);
         }
-        let mut outcome = self.write(pc, &live)?;
+        let done = self.write(pc, &live);
+        let written = self.write_down(pc, record, &live);
+        let mut outcome = done?;
+        written?;
         outcome.notes.extend(self.remark(&live));
         Ok(outcome)
+    }
+
+    #[cfg(test)]
+    fn apply_once(&self, pc: &Pc) -> Result<Outcome> {
+        self.apply(pc, &mut self.record(pc, None)?)
+    }
+
+    /// Update the record after a write, whether or not it failed.
+    fn write_down(
+        &self,
+        pc: &Pc,
+        record: &mut Record<Self::State>,
+        before: &Self::State,
+    ) -> Result<()> {
+        match self.read(pc) {
+            Ok(after) => {
+                record.set(self.merge(record, before, &after));
+                record.close();
+                Ok(())
+            }
+            Err(error) => {
+                record.leave_open();
+                Err(error).with_context(|| format!("read {} after a change", self.target()))
+            }
+        }
+    }
+
+    /// What an apply does to a PC that is as wanted: it only updates the record.
+    fn keep(&self, live: &Self::State, record: &mut Record<Self::State>) -> Option<Outcome> {
+        let mut outcome = self.nothing_to_apply(live)?;
+        record.set(self.merge(record, live, live));
+        record.close();
+        outcome.restart_explorer |= self.restart_due(&record.applied);
+        Some(outcome)
     }
 
     fn nothing_to_apply(&self, live: &Self::State) -> Option<Outcome> {
@@ -182,15 +260,18 @@ pub trait Kind: Serialize + DeserializeOwned {
         Some(outcome)
     }
 
-    fn undo(&self, pc: &Pc, original: &Self::State, applied: &Self::State) -> Result<Outcome> {
+    fn undo(&self, pc: &Pc, record: &mut Record<Self::State>) -> Result<Outcome> {
         self.validate()?;
-        self.check_state(original)?;
-        self.check_state(applied)?;
+        self.check_record(record)?;
         let live = self.read(pc)?;
-        match self.nothing_to_undo(&self.plan_undo(&live, original, applied)) {
-            Some(outcome) => Ok(outcome),
-            None => self.put_back(pc, &live, original, applied),
+        if let Some(outcome) = self.nothing_to_undo(&self.plan_undo(&live, record)) {
+            return Ok(outcome);
         }
+        let done = self.put_back(pc, &live, record);
+        let written = self.write_down(pc, record, &live);
+        let outcome = done?;
+        written?;
+        Ok(outcome)
     }
 
     fn nothing_to_undo(&self, undo: &Undo) -> Option<Outcome> {
@@ -246,14 +327,24 @@ macro_rules! settings {
                 match self { $(Self::$variant(k) => k.reversible(),)+ }
             }
 
-            /// What the PC has now, to record before the first `apply`.
+            /// What the PC has now, for `compare`, `remark` and `plan_undo`.
             pub fn read(&self, pc: &Pc) -> Result<Value> {
                 match self { $(Self::$variant(k) => Ok(serde_json::to_value(k.read(pc)?)?),)+ }
             }
 
-            /// Whether `undo` can use a recorded state: it is complete, and of this target.
-            pub fn check_state(&self, recorded: &Value) -> Result<()> {
-                match self { $(Self::$variant(k) => k.check_state(&state::<$kind>(recorded)?),)+ }
+            /// The record to apply with, from that of the last generation if it had this setting.
+            /// Make those of all settings before the first `apply`, and save them then: they tell
+            /// what was there if this process ends before it is done.
+            pub fn record(&self, pc: &Pc, last: Option<&Record>) -> Result<Record> {
+                match self { $(Self::$variant(k) => {
+                    let last = last.map(Record::typed).transpose()?;
+                    k.record(pc, last.as_ref())?.to_json()
+                })+ }
+            }
+
+            /// Whether `undo` can use a record: it is complete, and of this target.
+            pub fn check_record(&self, record: &Record) -> Result<()> {
+                match self { $(Self::$variant(k) => k.check_record(&record.typed()?),)+ }
             }
 
             pub fn compare(&self, live: &Value) -> Result<Comparison> {
@@ -265,36 +356,48 @@ macro_rules! settings {
                 match self { $(Self::$variant(k) => Ok(k.remark(&state::<$kind>(live)?)),)+ }
             }
 
-            /// Makes the PC match. Changes nothing when it does already.
-            pub fn apply(&self, pc: &Pc) -> Result<Outcome> {
-                match self { $(Self::$variant(k) => k.apply(pc),)+ }
+            /// Makes the PC match, and the record tell what it did. Changes nothing when the PC
+            /// matches already. Save the record afterwards, also after an error.
+            pub fn apply(&self, pc: &Pc, record: &mut Record) -> Result<Outcome> {
+                match self { $(Self::$variant(k) => {
+                    let mut typed = record.typed()?;
+                    let done = k.apply(pc, &mut typed);
+                    *record = typed.to_json()?;
+                    done
+                })+ }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn apply_once(&self, pc: &Pc) -> Result<Outcome> {
+                self.apply(pc, &mut self.record(pc, None)?)
             }
 
             /// What `undo` would do to a PC of which `read` gives `live`.
-            pub fn plan_undo(
-                &self, live: &Value, original: &Value, applied: &Value,
-            ) -> Result<Undo> {
-                match self { $(Self::$variant(k) => Ok(k.plan_undo(
-                    &state::<$kind>(live)?,
-                    &state::<$kind>(original)?,
-                    &state::<$kind>(applied)?,
-                )),)+ }
+            pub fn plan_undo(&self, live: &Value, record: &Record) -> Result<Undo> {
+                match self { $(Self::$variant(k) => {
+                    Ok(k.plan_undo(&state::<$kind>(live)?, &record.typed()?))
+                })+ }
             }
 
-            /// Puts back what `read` gave before the first `apply`, when the PC still has what
-            /// `read` gave after the last one. Anything else was changed by hand and stays.
-            pub fn undo(&self, pc: &Pc, original: &Value, applied: &Value) -> Result<Outcome> {
-                match self { $(Self::$variant(k) => k.undo(
-                    pc,
-                    &state::<$kind>(original)?,
-                    &state::<$kind>(applied)?,
-                ),)+ }
+            /// Puts back what nix-win changed, to what was there before its first change. Where
+            /// the PC no longer has what nix-win left, nothing is put back. After an error or
+            /// `pending`, save the record and undo again.
+            pub fn undo(&self, pc: &Pc, record: &mut Record) -> Result<Outcome> {
+                match self { $(Self::$variant(k) => {
+                    let mut typed = record.typed()?;
+                    let done = k.undo(pc, &mut typed);
+                    *record = typed.to_json()?;
+                    done
+                })+ }
             }
 
-            pub(crate) fn nothing_to_apply(&self, live: &Value) -> Result<Option<Outcome>> {
-                match self {
-                    $(Self::$variant(k) => Ok(k.nothing_to_apply(&state::<$kind>(live)?)),)+
-                }
+            pub(crate) fn keep(&self, live: &Value, record: &mut Record) -> Result<Option<Outcome>> {
+                match self { $(Self::$variant(k) => {
+                    let mut typed = record.typed()?;
+                    let kept = k.keep(&state::<$kind>(live)?, &mut typed);
+                    *record = typed.to_json()?;
+                    Ok(kept)
+                })+ }
             }
 
             pub(crate) fn nothing_to_undo(&self, undo: &Undo) -> Option<Outcome> {
@@ -322,6 +425,18 @@ settings! {
 }
 
 impl Setting {
+    /// Lets a registry value that is new in this generation take over the keys that nix-win made
+    /// for another in an earlier one, whose record is `earlier`. The last of them to be undone then
+    /// removes the keys, whichever that is. Call it between `record` and `apply`.
+    pub fn inherit_missing_keys(&self, record: &mut Record, earlier: &Record) -> Result<()> {
+        if let Setting::Registry(value) = self {
+            let (mut typed, earlier) = (record.typed()?, earlier.typed()?);
+            value.inherit_missing_keys(&mut typed, &earlier);
+            *record = typed.to_json()?;
+        }
+        Ok(())
+    }
+
     /// The setting with the parts that need an administrator split off, in the order to apply them.
     /// A removed Store app is also taken from new users, and the taskbar needs its policy.
     pub fn parts(self, pc: &Pc) -> Result<Vec<Setting>> {

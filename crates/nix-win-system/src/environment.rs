@@ -7,6 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::Pc;
+use crate::record::Record;
 use crate::registry::{Data, Key, RawValue, Registry, ValueState, shown, wide_bytes};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
@@ -94,6 +95,15 @@ impl Kind for MachineVariable {
         recorded.check(&Key::parse(MACHINE)?)
     }
 
+    fn merge(
+        &self,
+        record: &Record<ValueState>,
+        before: &ValueState,
+        after: &ValueState,
+    ) -> (ValueState, ValueState) {
+        record.merged_placed(before, after)
+    }
+
     fn compare(&self, live: &ValueState) -> Comparison {
         let wanted = self.wanted();
         if live
@@ -120,17 +130,12 @@ impl Kind for MachineVariable {
         Ok(done())
     }
 
-    fn plan_undo(&self, live: &ValueState, original: &ValueState, applied: &ValueState) -> Undo {
-        live.plan_undo(original, applied)
+    fn plan_undo(&self, live: &ValueState, record: &Record<ValueState>) -> Undo {
+        live.plan_undo(record)
     }
 
-    fn put_back(
-        &self,
-        pc: &Pc,
-        _: &ValueState,
-        original: &ValueState,
-        _: &ValueState,
-    ) -> Result<Outcome> {
+    fn put_back(&self, pc: &Pc, _: &ValueState, record: &Record<ValueState>) -> Result<Outcome> {
+        let original = &record.original;
         original.put_back(&*pc.registry, &Key::parse(MACHINE)?, &self.name)?;
         Ok(done())
     }
@@ -205,6 +210,29 @@ impl MachinePathEntry {
     fn names(&self, entry: &str) -> bool {
         folded(entry) == folded(&self.entry)
     }
+
+    // The type and text of the Path with the entry added.
+    fn added(&self, pc: &Pc) -> Result<(u32, Vec<u16>)> {
+        // What Windows allows for one variable. A longer Path would leave programs without any.
+        const LONGEST: usize = 32_766;
+        let path = read_path(&*pc.registry)?;
+        let expands = Data::ExpandString(String::new())
+            .to_raw()
+            .map(|raw| raw.kind);
+        let kind = path.as_ref().map(|path| path.kind).or(expands);
+        if self.entry.contains('%') && kind != expands {
+            bail!(
+                "{} names a variable, and the machine Path is of a type that doesn't fill them in",
+                self.entry
+            );
+        }
+        let old = path.map(|path| path.units()).unwrap_or_default();
+        let new = with_entry(&old, &self.units());
+        if new.len() > LONGEST {
+            bail!("the machine Path is full; {} doesn't fit", self.entry);
+        }
+        Ok((kind.unwrap_or_default(), new))
+    }
 }
 
 fn read_path(registry: &dyn Registry) -> Result<Option<RawValue>> {
@@ -259,6 +287,20 @@ impl Kind for MachinePathEntry {
         }
     }
 
+    fn merge(
+        &self,
+        record: &Record<PathState>,
+        before: &PathState,
+        after: &PathState,
+    ) -> (PathState, PathState) {
+        let same = |a: &PathState, b: &PathState| a.entries == b.entries;
+        if before == after && same(before, &record.original) {
+            // Nothing of ours is there, so the rest of the Path is as others left it.
+            return (before.clone(), after.clone());
+        }
+        record.merged_by(before, after, same)
+    }
+
     fn compare(&self, live: &PathState) -> Comparison {
         if !live.entries.is_empty() {
             return Comparison::Same;
@@ -267,30 +309,14 @@ impl Kind for MachinePathEntry {
     }
 
     fn write(&self, pc: &Pc, _: &PathState) -> Result<Outcome> {
-        // What Windows allows for one variable. A longer Path would leave programs without any.
-        const LONGEST: usize = 32_766;
-        let path = read_path(&*pc.registry)?;
-        let expands = Data::ExpandString(String::new())
-            .to_raw()
-            .map(|raw| raw.kind);
-        let kind = path.as_ref().map(|path| path.kind).or(expands);
-        if self.entry.contains('%') && kind != expands {
-            bail!(
-                "{} names a variable, and the machine Path is of a type that doesn't fill them in",
-                self.entry
-            );
-        }
-        let old = path.map(|path| path.units()).unwrap_or_default();
-        let new = with_entry(&old, &self.units());
-        if new.len() > LONGEST {
-            bail!("the machine Path is full; {} doesn't fit", self.entry);
-        }
-        write_path(pc, kind.unwrap_or_default(), new)?;
+        let (kind, path) = self.added(pc)?;
+        write_path(pc, kind, path)?;
         Ok(done())
     }
 
-    fn plan_undo(&self, live: &PathState, original: &PathState, applied: &PathState) -> Undo {
-        match Undo::of(&live.entries, &original.entries, &applied.entries) {
+    fn plan_undo(&self, live: &PathState, record: &Record<PathState>) -> Undo {
+        let original = &record.original;
+        match Undo::of(&live.entries, &record.part(|state| state.entries.clone())) {
             // An apply adds one entry, and only to a Path that has none for the folder.
             Undo::PutBack if !original.entries.is_empty() || live.entries.len() != 1 => {
                 Undo::ChangedByHand
@@ -299,13 +325,8 @@ impl Kind for MachinePathEntry {
         }
     }
 
-    fn put_back(
-        &self,
-        pc: &Pc,
-        live: &PathState,
-        original: &PathState,
-        _: &PathState,
-    ) -> Result<Outcome> {
+    fn put_back(&self, pc: &Pc, live: &PathState, record: &Record<PathState>) -> Result<Outcome> {
+        let original = &record.original;
         let (Some(path), [entry]) = (read_path(&*pc.registry)?, live.entries.as_slice()) else {
             return Ok(Outcome::default());
         };
@@ -373,18 +394,18 @@ mod tests {
             let old = path(&pc).map(|(_, text)| text).unwrap_or_default();
 
             let wanted = [entry("C:\\new"), entry("%ProgramFiles%\\n"), entry("C:\\A")];
-            let mut originals: Vec<_> = wanted.iter().map(|w| (w, w.read(&pc).unwrap())).collect();
-            for (w, _) in &originals {
-                w.apply(&pc).unwrap();
+            let begin = |w| (w, MachinePathEntry::record(w, &pc, None).unwrap());
+            let mut records: Vec<_> = wanted.iter().map(begin).collect();
+            for (w, record) in &mut records {
+                w.apply(&pc, record).unwrap();
                 let (kind, text) = path(&pc).unwrap();
                 assert_eq!(kind, EXPAND);
                 assert!(text.starts_with(&old), "seed {seed}: {old:?} -> {text:?}");
-                assert!(!w.apply(&pc).unwrap().changed, "seed {seed}");
+                assert!(!w.apply(&pc, record).unwrap().changed, "seed {seed}");
             }
-            while !originals.is_empty() {
-                let (w, original) = originals.swap_remove(random.below(originals.len()));
-                let applied = w.read(&pc).unwrap();
-                w.undo(&pc, &original, &applied).unwrap();
+            while !records.is_empty() {
+                let (w, mut record) = records.swap_remove(random.below(records.len()));
+                w.undo(&pc, &mut record).unwrap();
             }
             if world.registry.is_empty() {
                 assert_eq!(path(&pc), None, "seed {seed}");
@@ -399,11 +420,10 @@ mod tests {
         let pc = FakePc::default().pc();
         set_path(&pc, EXPAND, "C:\\a;");
         let ours = entry("C:\\new");
-        let original = ours.read(&pc).unwrap();
-        ours.apply(&pc).unwrap();
-        let applied = ours.read(&pc).unwrap();
+        let mut record = ours.record(&pc, None).unwrap();
+        ours.apply(&pc, &mut record).unwrap();
         set_path(&pc, EXPAND, "C:\\a;C:\\new;C:\\theirs");
-        ours.undo(&pc, &original, &applied).unwrap();
+        ours.undo(&pc, &mut record).unwrap();
         assert_eq!(path(&pc), Some((EXPAND, "C:\\a;C:\\theirs".into())));
     }
 
@@ -412,17 +432,16 @@ mod tests {
         let pc = FakePc::default().pc();
         set_path(&pc, EXPAND, "C:\\a");
         let ours = entry("C:\\new");
-        let original = ours.read(&pc).unwrap();
-        ours.apply(&pc).unwrap();
-        let applied = ours.read(&pc).unwrap();
+        let mut record = ours.record(&pc, None).unwrap();
+        ours.apply(&pc, &mut record).unwrap();
         for by_hand in ["C:\\New\\;C:\\a", "C:\\new;C:\\a;C:\\new"] {
             set_path(&pc, EXPAND, by_hand);
-            let left = ours.undo(&pc, &original, &applied).unwrap();
+            let left = ours.undo(&pc, &mut record).unwrap();
             assert!(!left.changed && left.changed_by_hand.is_some());
             assert_eq!(path(&pc), Some((EXPAND, by_hand.into())));
         }
         set_path(&pc, EXPAND, "C:\\a");
-        let gone = ours.undo(&pc, &original, &applied).unwrap();
+        let gone = ours.undo(&pc, &mut record).unwrap();
         assert_eq!(gone, Outcome::default());
     }
 
@@ -430,12 +449,11 @@ mod tests {
     fn a_later_spelling_takes_off_the_entry_as_it_was_added() {
         let pc = FakePc::default().pc();
         set_path(&pc, EXPAND, "C:\\a;");
-        let original = entry("C:\\New").read(&pc).unwrap();
-        entry("C:\\New").apply(&pc).unwrap();
+        let mut record = entry("C:\\New").record(&pc, None).unwrap();
+        entry("C:\\New").apply(&pc, &mut record).unwrap();
         let respelled = entry("c:/new/");
-        assert!(!respelled.apply(&pc).unwrap().changed);
-        let applied = respelled.read(&pc).unwrap();
-        assert!(respelled.undo(&pc, &original, &applied).unwrap().changed);
+        assert!(!respelled.apply(&pc, &mut record).unwrap().changed);
+        assert!(respelled.undo(&pc, &mut record).unwrap().changed);
         assert_eq!(path(&pc), Some((EXPAND, "C:\\a;".into())));
     }
 
@@ -445,12 +463,11 @@ mod tests {
         let old = [0x43, 0xD800, 0x3B, 0x44];
         write_path(&pc, EXPAND, old.to_vec()).unwrap();
         let ours = entry("E");
-        let original = ours.read(&pc).unwrap();
-        ours.apply(&pc).unwrap();
+        let mut record = ours.record(&pc, None).unwrap();
+        ours.apply(&pc, &mut record).unwrap();
         let units = |pc: &Pc| read_path(&*pc.registry).unwrap().unwrap().units();
         assert_eq!(units(&pc), [&old[..], &[0x3B, 0x45]].concat());
-        let applied = ours.read(&pc).unwrap();
-        ours.undo(&pc, &original, &applied).unwrap();
+        ours.undo(&pc, &mut record).unwrap();
         assert_eq!(units(&pc), old);
     }
 
@@ -458,12 +475,12 @@ mod tests {
     fn a_path_that_does_not_fill_in_variables_keeps_its_type() {
         let pc = FakePc::default().pc();
         set_path(&pc, 1, "C:\\a");
-        entry("C:\\b").apply(&pc).unwrap();
+        entry("C:\\b").apply_once(&pc).unwrap();
         assert_eq!(path(&pc), Some((1, "C:\\a;C:\\b".into())));
-        assert!(entry("%X%\\b").apply(&pc).is_err());
+        assert!(entry("%X%\\b").apply_once(&pc).is_err());
         let text = "x".repeat(32_760);
         set_path(&pc, 1, &text);
-        assert!(entry("C:\\too long").apply(&pc).is_err());
+        assert!(entry("C:\\too long").apply_once(&pc).is_err());
         assert_eq!(path(&pc), Some((1, text)));
     }
 
@@ -476,18 +493,18 @@ mod tests {
         };
         assert!(
             wanted("%SystemRoot%\\x")
-                .apply(&pc)
+                .apply_once(&pc)
                 .unwrap()
                 .environment_changed
         );
         let live = wanted("").read(&pc).unwrap().value.unwrap();
         assert_eq!(live.kind, EXPAND);
-        wanted("100%").apply(&pc).unwrap();
+        wanted("100%").apply_once(&pc).unwrap();
         assert_eq!(wanted("").read(&pc).unwrap().value.unwrap().kind, 1);
         let path = MachineVariable {
             name: "PATH".into(),
             value: "x".into(),
         };
-        assert!(path.apply(&pc).is_err());
+        assert!(path.apply_once(&pc).is_err());
     }
 }

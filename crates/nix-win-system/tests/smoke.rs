@@ -262,8 +262,9 @@ fn this_pc_already_has_what_yuki_applied() {
     for setting in settings(&pc, &profile, &roaming) {
         setting.validate().unwrap();
         if setting.needs_admin() {
+            let record = setting.record(&pc, None).unwrap();
             let setting = setting.clone();
-            elevate::check(&Operation::Apply { setting }).unwrap();
+            elevate::check(&Operation::Apply { setting, record }).unwrap();
         }
         total += 1;
         match setting.read(&pc).and_then(|live| setting.compare(&live)) {

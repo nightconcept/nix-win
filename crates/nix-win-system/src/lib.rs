@@ -1,10 +1,15 @@
 //! Machine and desktop settings of a Windows PC, each of which can be read, compared, applied and
 //! put back.
 //!
-//! [`Setting`] is one wanted setting, in the `kind` and `value` form of a plan entry. Its `read`
-//! gives a JSON state to record before the first `apply` and again after each one. `undo` takes
-//! both, and puts the first back only where the PC still has the last. Read every setting before
-//! applying the first, and undo in the reverse order.
+//! [`Setting`] is one wanted setting, in the `kind` and `value` form of a plan entry. A switch goes
+//! like this:
+//!
+//! 1. `record` for every setting, with the [`Record`] of the last generation where there is one.
+//!    Save them all.
+//! 2. `undo` those that the config dropped, in the reverse order, and `apply` the others. Both
+//!    update the record: save it each time, also after an error.
+//!
+//! `undo` puts back only what nix-win wrote itself and what nobody changed since.
 //!
 //! What needs an administrator goes through [`elevate::run`], in one process for all of it.
 //!
@@ -19,6 +24,7 @@ mod file_manager;
 mod files;
 mod found;
 mod hibernate;
+mod record;
 mod registry;
 mod script;
 mod service;
@@ -43,6 +49,7 @@ pub use files::{Files, LiveFiles};
 pub use found::Found;
 pub use hibernate::{Hibernate, LivePower, Power};
 pub use pc::{Folders, Pc};
+pub use record::Record;
 pub use registry::{
     Data, Hive, Key, Listing, LiveRegistry, RawValue, Registry, RegistryValue, ValueState,
     explorer_reads_at_start, nova_nix_takes,
@@ -56,4 +63,4 @@ pub use task::{
     Day, FoundTask, LiveTasks, RunLevel, ScheduledTask, TaskDefinition, TaskFound, TaskState,
     Tasks, Trigger,
 };
-pub use taskbar::{BandValue, Pin, Taskbar, TaskbarState};
+pub use taskbar::{BandValue, LayoutRead, Pin, Taskbar, TaskbarState};

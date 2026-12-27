@@ -18,6 +18,7 @@ use windows::core::{HSTRING, PCWSTR};
 
 use crate::Pc;
 use crate::found::Found;
+use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, RawValue, Registry};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
@@ -122,19 +123,36 @@ impl Service {
         }
     }
 
-    fn bring_to(&self, pc: &Pc, live: &ServiceState, target: &ServiceState) -> Result<Outcome> {
-        let (services, name) = (&*pc.services, self.name.as_str());
-        if !services.is_program(name)? {
-            bail!("{name} is a driver; only the start type of services is changed");
+    fn refuse_driver(&self, pc: &Pc) -> Result<()> {
+        if !pc.services.is_program(&self.name)? {
+            bail!(
+                "{} is a driver; only the start type of services is changed",
+                self.name
+            );
         }
-        if target.running == Running::Running && live.running != Running::Running {
-            // Windows doesn't start a disabled service.
+        Ok(())
+    }
+
+    // The start type is that of `live` or of `target` whenever this is interrupted, or an undo that
+    // is run again would take it for a hand edit. Only a service that is disabled before and after
+    // is on manual while it starts, because Windows starts no disabled one.
+    fn bring_to(&self, pc: &Pc, live: &ServiceState, target: &ServiceState) -> Result<Outcome> {
+        self.refuse_driver(pc)?;
+        let (services, name) = (&*pc.services, self.name.as_str());
+        let starts = target.running == Running::Running && live.running != Running::Running;
+        if starts && target.startup_type == StartType::Disabled {
             if live.startup_type == StartType::Disabled {
                 services.set_start_type(name, StartType::Manual)?;
             }
-            services.set_running(name, true)?;
+            if let Err(error) = services.set_running(name, true) {
+                services.set_start_type(name, live.startup_type)?;
+                return Err(error);
+            }
         }
         services.set_start_type(name, target.startup_type)?;
+        if starts && target.startup_type != StartType::Disabled {
+            services.set_running(name, true)?;
+        }
         if target.running == Running::Stopped && live.running != Running::Stopped {
             services.set_running(name, false)?;
         }
@@ -181,6 +199,37 @@ impl Kind for Service {
         })))
     }
 
+    fn merge(
+        &self,
+        record: &Record<Self::State>,
+        before: &Self::State,
+        after: &Self::State,
+    ) -> (Self::State, Self::State) {
+        let (Some(first), Some(_)) = (&record.original.0, &record.applied.0) else {
+            return record.merged(before, after);
+        };
+        let (Some(before), Some(after)) = (&before.0, &after.0) else {
+            return record.merged(before, after);
+        };
+        let record = record.part(|state| state.0.clone().unwrap_or_else(|| first.clone()));
+        let (type_first, type_last) = record
+            .part(|state| state.startup_type)
+            .merged(&before.startup_type, &after.startup_type);
+        let (running_first, running_last) = record
+            .part(|state| state.running)
+            .merged(&before.running, &after.running);
+        let state = |startup_type, running| {
+            Found(Some(ServiceState {
+                startup_type,
+                running,
+            }))
+        };
+        (
+            state(type_first, running_first),
+            state(type_last, running_last),
+        )
+    }
+
     fn compare(&self, live: &Self::State) -> Comparison {
         let Some(live) = &live.0 else {
             return Comparison::NotHere(format!("this PC has no service {}", self.name));
@@ -204,30 +253,31 @@ impl Kind for Service {
         }
     }
 
-    fn plan_undo(&self, live: &Self::State, original: &Self::State, applied: &Self::State) -> Undo {
+    fn plan_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Undo {
+        let (original, applied) = (&record.original, &record.applied);
         let (Some(now), Some(first), Some(last)) = (&live.0, &original.0, &applied.0) else {
             return match live == original {
                 true => Undo::Nothing,
                 false => Undo::ChangedByHand,
             };
         };
-        let running = match now.running == running_after_undo(now, first, last) {
-            true => Undo::Nothing,
-            false => Undo::PutBack,
+        let running = match now.running {
+            // An administrator can tell, so it is for the elevated step to decide.
+            Running::Unknown if first.running != last.running => Undo::PutBack,
+            running if running == running_after_undo(now, first, last) => Undo::Nothing,
+            _ => Undo::PutBack,
         };
-        Undo::of_parts([
-            Undo::of(&now.startup_type, &first.startup_type, &last.startup_type),
-            running,
-        ])
+        let startup_type = record.part(|state| state.0.as_ref().map(|state| state.startup_type));
+        Undo::of_parts([Undo::of(&Some(now.startup_type), &startup_type), running])
     }
 
     fn put_back(
         &self,
         pc: &Pc,
         live: &Self::State,
-        original: &Self::State,
-        applied: &Self::State,
+        record: &Record<Self::State>,
     ) -> Result<Outcome> {
+        let (original, applied) = (&record.original, &record.applied);
         let (Some(live), Some(original), Some(applied)) = (&live.0, &original.0, &applied.0) else {
             return Ok(Outcome::default());
         };
@@ -424,7 +474,7 @@ mod tests {
             wanted.compare(&live),
             Comparison::NotHere("this PC has no service Nope".into())
         );
-        let done = wanted.apply(&fake.pc()).unwrap();
+        let done = wanted.apply_once(&fake.pc()).unwrap();
         assert!(!done.changed);
         assert_eq!(done.notes, ["this PC has no service Nope"]);
     }
@@ -439,7 +489,7 @@ mod tests {
         };
         fake.world().services.insert("disk".into(), driver);
         let wanted = service("disk", StartType::Disabled, None);
-        assert!(wanted.apply(&fake.pc()).is_err());
+        assert!(wanted.apply_once(&fake.pc()).is_err());
         assert_eq!(
             fake.world().services["disk"].startup_type,
             StartType::Other(0)
@@ -457,11 +507,10 @@ mod tests {
         fake.world().services.insert("x".into(), stopped);
         let before = fake.world().clone();
         let wanted = service("X", StartType::Automatic, Some(true));
-        let original = wanted.read(&fake.pc()).unwrap();
-        wanted.apply(&fake.pc()).unwrap();
+        let mut record = wanted.record(&fake.pc(), None).unwrap();
+        wanted.apply(&fake.pc(), &mut record).unwrap();
         assert!(fake.world().services["x"].running);
-        let applied = wanted.read(&fake.pc()).unwrap();
-        wanted.undo(&fake.pc(), &original, &applied).unwrap();
+        wanted.undo(&fake.pc(), &mut record).unwrap();
         assert_eq!(*fake.world(), before);
     }
 
@@ -475,11 +524,10 @@ mod tests {
         };
         fake.world().services.insert("x".into(), running);
         let wanted = service("x", StartType::Manual, None);
-        let original = wanted.read(&fake.pc()).unwrap();
-        wanted.apply(&fake.pc()).unwrap();
-        let applied = wanted.read(&fake.pc()).unwrap();
+        let mut record = wanted.record(&fake.pc(), None).unwrap();
+        wanted.apply(&fake.pc(), &mut record).unwrap();
         fake.world().services.get_mut("x").unwrap().running = false;
-        let undone = wanted.undo(&fake.pc(), &original, &applied).unwrap();
+        let undone = wanted.undo(&fake.pc(), &mut record).unwrap();
         assert!(undone.changed && undone.changed_by_hand.is_none());
         let left = fake.world().services["x"].clone();
         assert_eq!(left.startup_type, StartType::Automatic);

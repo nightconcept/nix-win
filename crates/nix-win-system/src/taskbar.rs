@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
-use crate::explorer::{Restart, restart_around, restart_explorer};
+use crate::explorer::{Restart, restart_around};
 use crate::files::{Files, check_missing_folders, missing_folders};
+use crate::record::Record;
 use crate::registry::{Data, Key, RawValue, RegistryValue};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::shortcut::{Contents, Link, same_path, saved_form};
@@ -63,8 +64,8 @@ impl From<Pin> for PinForm {
 /// The setting writes the layout file. [`Taskbar::policy`] gives the two registry values that make
 /// Windows read it, which need an administrator, and [`Taskbar::restart`] then makes Explorer read
 /// it. Windows keeps the pins when the policy goes, so undoing puts the recorded taskbar back while
-/// Explorer is down: undo the policy first. Record the applied state after the restart. Pins that
-/// were added, moved or removed by hand since then stay, and with them the whole taskbar.
+/// Explorer is down: undo the policy first. Once pins were added, moved or removed by hand, the
+/// whole taskbar stays as it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Taskbar {
@@ -86,6 +87,20 @@ pub struct TaskbarState {
     pub taskband: Vec<BandValue>,
     /// The pinned shortcuts, by their path below `User Pinned`.
     pub pinned: BTreeMap<PathBuf, Contents>,
+    pub layout: LayoutRead,
+}
+
+/// Whether Explorer has read the layout that nix-win wrote last. Only a record says anything but
+/// `Read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LayoutRead {
+    Read,
+    /// The Explorer with this process still has to.
+    WaitsFor(u32),
+    /// Another Explorer did, such as that of the next sign-in, and nobody can tell its pins from
+    /// those that the user made since.
+    Unseen,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +110,10 @@ pub struct BandValue {
     pub key: String,
     pub name: String,
     pub value: RawValue,
+}
+
+fn same_name(a: &Path, b: &Path) -> bool {
+    a.display().to_string().to_lowercase() == b.display().to_string().to_lowercase()
 }
 
 fn is_path(target: &str, extension: &str) -> bool {
@@ -140,17 +159,44 @@ fn files_in(
     Ok(found)
 }
 
-// A program may have made its shortcut anew since, which then stays.
+type FileMap = BTreeMap<PathBuf, Contents>;
+
+fn plan_files(live: &FileMap, record: &Record<FileMap>) -> BTreeMap<PathBuf, Undo> {
+    let (original, applied) = (&record.original, &record.applied);
+    let paths = live.keys().chain(original.keys()).chain(applied.keys());
+    let paths: BTreeSet<&PathBuf> = paths.collect();
+    let plan = |path: &PathBuf| {
+        let record = record.part(|files| files.get(path).cloned());
+        Undo::of(&live.get(path).cloned(), &record).unless_untouched(&record)
+    };
+    let plans = paths.into_iter().map(|path| (path.clone(), plan(path)));
+    plans.collect()
+}
+
+fn merge_files(record: &Record<FileMap>, before: &FileMap, after: &FileMap) -> (FileMap, FileMap) {
+    let (original, applied) = (&record.original, &record.applied);
+    let known = original.keys().chain(applied.keys());
+    let paths: BTreeSet<&PathBuf> = known.chain(before.keys()).chain(after.keys()).collect();
+    let (mut first, mut last) = (FileMap::new(), FileMap::new());
+    for path in paths {
+        let record = record.part(|files| files.get(path).cloned());
+        let merged = record.merged(&before.get(path).cloned(), &after.get(path).cloned());
+        first.extend(merged.0.map(|contents| (path.clone(), contents)));
+        last.extend(merged.1.map(|contents| (path.clone(), contents)));
+    }
+    (first, last)
+}
+
+// Two spellings of one name are one file, so what goes is deleted before the others are written.
 fn put_files(
     files: &dyn Files,
     root: &Path,
-    live: &BTreeMap<PathBuf, Contents>,
-    wanted: &BTreeMap<PathBuf, Contents>,
-    applied: &BTreeMap<PathBuf, Contents>,
+    live: &FileMap,
+    record: &Record<FileMap>,
 ) -> Result<()> {
-    let ours = |path: &PathBuf| !live.contains_key(path) || live.get(path) == applied.get(path);
-    let unwanted = live.keys().filter(|path| !wanted.contains_key(*path));
-    for path in unwanted.filter(|path| ours(path)) {
+    let plans = plan_files(live, record);
+    let ours = || plans.iter().filter(|(_, plan)| **plan == Undo::PutBack);
+    for (path, _) in ours().filter(|(path, _)| !record.original.contains_key(*path)) {
         files.remove(&root.join(path))?;
         for folder in path
             .ancestors()
@@ -160,8 +206,8 @@ fn put_files(
             files.remove_folder_if_empty(&root.join(folder))?;
         }
     }
-    for (path, contents) in wanted {
-        if ours(path) && live.get(path) != Some(contents) {
+    for (path, _) in ours() {
+        if let Some(contents) = record.original.get(path) {
             files.write(&root.join(path), &contents.0)?;
         }
     }
@@ -189,7 +235,9 @@ fn read_taskband(pc: &Pc) -> Result<Vec<BandValue>> {
     Ok(band)
 }
 
-fn put_taskband(pc: &Pc, live: &[BandValue], wanted: &[BandValue]) -> Result<()> {
+// The values of `Taskband` itself belong together and go back together. Those of its subkeys are
+// notes of their own, such as a mail program that was pinned once.
+fn put_taskband(pc: &Pc, live: &[BandValue], record: &Record<Vec<BandValue>>) -> Result<()> {
     let root = Key::parse(TASKBAND)?;
     let at = |value: &BandValue| {
         if value.key.is_empty() {
@@ -198,11 +246,24 @@ fn put_taskband(pc: &Pc, live: &[BandValue], wanted: &[BandValue]) -> Result<()>
             root.below(&value.key)
         }
     };
-    for value in live.iter().filter(|value| !wanted.contains(value)) {
-        pc.registry.delete_value(&at(value), &value.name)?;
-    }
-    for value in wanted {
+    let find = |band: &[BandValue], value: &BandValue| {
+        let mut band = band.iter();
+        band.find(|other| other.key == value.key && other.name == value.name)
+            .cloned()
+    };
+    let goes_back = |value: &BandValue| {
+        let part = record.part(|band| find(band, value));
+        value.key.is_empty() || Undo::of(&find(live, value), &part) == Undo::PutBack
+    };
+    let original = &record.original;
+    for value in original.iter().filter(|value| goes_back(value)) {
         pc.registry.set(&at(value), &value.name, &value.value)?;
+    }
+    let extra = live
+        .iter()
+        .filter(|value| find(original, value).is_none() && goes_back(value));
+    for value in extra {
+        pc.registry.delete_value(&at(value), &value.name)?;
     }
     Ok(())
 }
@@ -240,27 +301,114 @@ impl TaskbarState {
         )
     }
 
-    fn plan_pins(&self, original: &Self, applied: &Self) -> Undo {
-        if (&self.taskband, &self.pinned) == (&original.taskband, &original.pinned) {
-            return Undo::Nothing;
-        }
-        // The same pins as before may still have the marks of the layout beside them.
-        if self.pins() == applied.pins() {
+    fn same_pins(&self, other: &Self) -> bool {
+        (&self.taskband, &self.pinned) == (&other.taskband, &other.pinned)
+    }
+
+    fn set_pins(&mut self, of: &Self) {
+        self.taskband = of.taskband.clone();
+        self.pinned = of.pinned.clone();
+        self.layout = of.layout;
+    }
+
+    // Whether each part of the pins is as in one of the two, as an interrupted undo leaves them.
+    fn is_between(&self, original: &Self, applied: &Self) -> bool {
+        let ((list, links), (list_a, links_a), (list_b, links_b)) =
+            (self.pins(), original.pins(), applied.pins());
+        let mut either = links_a.iter().chain(&links_b);
+        (list == list_a || list == list_b)
+            && links
+                .iter()
+                .all(|link| links_a.contains(link) || links_b.contains(link))
+            && either.all(|link| {
+                links.contains(link) || !links_a.contains(link) || !links_b.contains(link)
+            })
+    }
+
+    fn plan_pins(&self, record: &Record<Self>) -> Undo {
+        let (original, applied) = (&record.original, &record.applied);
+        let ours = !original.same_pins(applied);
+        if self.same_pins(original) {
+            Undo::Nothing
+        } else if ours && self.pins() == applied.pins() {
+            // The same pins as before may still have the marks of the layout beside them.
             Undo::PutBack
         } else if self.pins() == original.pins() {
             Undo::Nothing
-        } else {
+        } else if ours && self.is_between(original, applied) {
+            Undo::PutBack
+        } else if ours || applied.layout != LayoutRead::Read || record.in_doubt() {
             Undo::ChangedByHand
+        } else {
+            Undo::Nothing
         }
     }
 
-    fn plan_files(&self, original: &Self, applied: &Self) -> Undo {
-        match Undo::of(&self.files, &original.files, &applied.files) {
+    fn plan_files(&self, record: &Record<Self>) -> Undo {
+        let plans = plan_files(&self.files, &record.part(|state| state.files.clone()));
+        let original = &record.original;
+        let folders_left =
+            *original != record.applied && self.missing_folders != original.missing_folders;
+        match Undo::of_parts(plans.into_values()) {
             // There are still the empty folders that nix-win made.
-            Undo::Nothing if self.missing_folders != original.missing_folders => Undo::PutBack,
+            Undo::Nothing if folders_left => Undo::PutBack,
             undo => undo,
         }
     }
+}
+
+// The pins that `record` tells of after something, not a restart, that found and left these.
+fn merge_pins(
+    record: &Record<TaskbarState>,
+    before: &TaskbarState,
+    after: &TaskbarState,
+) -> (TaskbarState, TaskbarState) {
+    let (first, last) = (&record.original, &record.applied);
+    if !first.same_pins(last) {
+        // Pins that the user changed stay the user's when nix-win adds others.
+        let known = before.is_between(first, last);
+        let written = before.pins() != after.pins();
+        return match written && known {
+            true => (first.clone(), after.clone()),
+            false => (first.clone(), last.clone()),
+        };
+    }
+    let unclear = last.layout != LayoutRead::Read || record.is_unclear();
+    match unclear && before.pins() != first.pins() {
+        true => (first.clone(), last.clone()),
+        false => {
+            let mut now = before.clone();
+            now.layout = last.layout;
+            (before.clone(), now)
+        }
+    }
+}
+
+fn after_restart(
+    record: &Record<TaskbarState>,
+    process: u32,
+    before: &TaskbarState,
+    after: &TaskbarState,
+) -> (TaskbarState, TaskbarState) {
+    let (mut first, mut last) = (record.original.clone(), record.applied.clone());
+    let unseen = match last.layout {
+        LayoutRead::Read => false,
+        LayoutRead::WaitsFor(waited) => waited != process,
+        LayoutRead::Unseen => true,
+    };
+    let ours = !first.same_pins(&last);
+    last.layout = LayoutRead::Read;
+    if ours && before.is_between(&first, &last) {
+        last.set_pins(after);
+    } else if ours {
+        // The user's own pins are among them, so none of them count as ours.
+    } else if unseen && before.pins() != first.pins() {
+        last.layout = LayoutRead::Unseen;
+    } else {
+        first.set_pins(before);
+        last.set_pins(after);
+    }
+    (first, last)
 }
 
 impl Taskbar {
@@ -283,17 +431,33 @@ impl Taskbar {
         Ok(true)
     }
 
-    /// Restart Explorer so that it reads a changed layout. Gives why that still waits, if it does.
-    pub fn restart(pc: &Pc) -> Result<Option<String>> {
+    /// Restart Explorer so that it reads a changed layout, and make the record of the taskbar tell
+    /// the new pins. Gives why that still waits, if it does. Call it when `apply` asks for a
+    /// restart of Explorer, which it does at each switch until this has worked.
+    pub fn restart(&self, pc: &Pc, record: &mut Record) -> Result<Option<String>> {
         if !Self::policy_is_on(pc)? {
             return Ok(Some(
                 "the taskbar pins wait for the Start Layout policy, which isn't set".into(),
             ));
         }
-        let restarted = restart_explorer(pc)?;
-        if restarted == Restart::Done {
+        let mut typed = record.typed::<TaskbarState>()?;
+        self.check_record(&typed)?;
+        let process = pc.explorer.shell()?.taskbar_process;
+        let mut before = None;
+        // Explorer saves its pins as it exits, so only now they are all there.
+        let restarted = restart_around(pc, || {
+            before = Some(self.read(pc)?);
+            Ok(())
+        })?;
+        if restarted == Restart::Done
+            && let Some(before) = before
+        {
             wait_for_pins(pc)?;
+            typed.set(after_restart(&typed, process, &before, &self.read(pc)?));
+        } else if typed.applied.layout == LayoutRead::Read {
+            typed.applied.layout = LayoutRead::WaitsFor(process);
         }
+        *record = typed.to_json()?;
         Ok(restarted.pending())
     }
 
@@ -406,6 +570,7 @@ impl Kind for Taskbar {
             missing_folders: missing_folders(&*pc.files, &folder.join(LAYOUT))?,
             taskband: read_taskband(pc)?,
             pinned: files_in(&*pc.files, &pc.folders.pinned, &PINNED)?,
+            layout: LayoutRead::Read,
         })
     }
 
@@ -426,12 +591,50 @@ impl Kind for Taskbar {
         }
     }
 
+    fn merge(
+        &self,
+        record: &Record<TaskbarState>,
+        before: &TaskbarState,
+        after: &TaskbarState,
+    ) -> (TaskbarState, TaskbarState) {
+        let (first, last) = (&record.original, &record.applied);
+        let files = record.part(|state| state.files.clone());
+        let files = merge_files(&files, &before.files, &after.files);
+        let made = first.files != last.files
+            || first.missing_folders != last.missing_folders
+            || before.files != after.files;
+        let missing_folders = match made {
+            true if first.missing_folders.len() > before.missing_folders.len() => first,
+            _ => before,
+        };
+        let missing_folders = missing_folders.missing_folders.clone();
+        let pins = merge_pins(record, before, after);
+        let state = |now: &TaskbarState, files, missing_folders, pins: &TaskbarState| {
+            let mut state = TaskbarState {
+                files,
+                missing_folders,
+                ..now.clone()
+            };
+            state.set_pins(pins);
+            state
+        };
+        (
+            state(before, files.0, missing_folders, &pins.0),
+            state(after, files.1, after.missing_folders.clone(), &pins.1),
+        )
+    }
+
+    fn restart_due(&self, applied: &TaskbarState) -> bool {
+        matches!(applied.layout, LayoutRead::WaitsFor(_))
+    }
+
     fn compare(&self, live: &TaskbarState) -> Comparison {
         let layout = Contents(self.render(&live.folder).into_bytes());
         // The layout names only the shortcut, so it stays the same for a program that moved.
         let starts = |pin: &Pin| match link_for(&pin.target) {
-            Some(link) => live.programs.get(&link).is_some_and(|program| {
-                expand(&pin.target).is_ok_and(|wanted| same_path(program, &wanted))
+            Some(link) => live.programs.iter().any(|(path, program)| {
+                same_name(path, &link)
+                    && expand(&pin.target).is_ok_and(|wanted| same_path(program, &wanted))
             }),
             None => true,
         };
@@ -472,7 +675,7 @@ impl Kind for Taskbar {
             files.write_link(&root.join(link), says)?;
         }
         let old = live.files.keys().filter(|path| path.starts_with(LINKS));
-        for link in old.filter(|path| !wanted.iter().any(|(link, _)| link == *path)) {
+        for link in old.filter(|path| !wanted.iter().any(|(link, _)| same_name(link, path))) {
             files.remove(&root.join(link))?;
         }
         files.write(&root.join(LAYOUT), self.render(root).as_bytes())?;
@@ -482,44 +685,42 @@ impl Kind for Taskbar {
         })
     }
 
-    fn plan_undo(
-        &self,
-        live: &TaskbarState,
-        original: &TaskbarState,
-        applied: &TaskbarState,
-    ) -> Undo {
-        Undo::of_parts([
-            live.plan_files(original, applied),
-            live.plan_pins(original, applied),
-        ])
+    fn plan_undo(&self, live: &TaskbarState, record: &Record<TaskbarState>) -> Undo {
+        Undo::of_parts([live.plan_files(record), live.plan_pins(record)])
     }
 
     fn put_back(
         &self,
         pc: &Pc,
         live: &TaskbarState,
-        original: &TaskbarState,
-        applied: &TaskbarState,
+        record: &Record<TaskbarState>,
     ) -> Result<Outcome> {
+        let original = &record.original;
         if Self::policy_is_on(pc)? && !original.files.contains_key(Path::new(LAYOUT)) {
             return Ok(Outcome {
                 pending: Some("the Start Layout policy still names the taskbar's layout".into()),
                 ..Outcome::default()
             });
         }
-        if live.plan_pins(original, applied) == Undo::PutBack {
+        if live.plan_pins(record) == Undo::PutBack {
             let mut plan = Undo::PutBack;
             // While it runs, Explorer would write its own pins over these.
             let restarted = restart_around(pc, || {
                 let now = self.read(pc)?;
-                plan = now.plan_pins(original, applied);
+                plan = now.plan_pins(record);
                 if plan != Undo::PutBack {
                     return Ok(());
                 }
-                put_taskband(pc, &now.taskband, &original.taskband)?;
-                let (root, pinned) = (&pc.folders.pinned, &original.pinned);
-                put_files(&*pc.files, root, &now.pinned, pinned, &applied.pinned)
-            })?;
+                let band = record.part(|state| state.taskband.clone());
+                put_taskband(pc, &now.taskband, &band)?;
+                let pinned = record.part(|state| state.pinned.clone());
+                put_files(&*pc.files, &pc.folders.pinned, &now.pinned, &pinned)
+            });
+            if restarted.is_err() {
+                // The record is to tell the pins that the new Explorer ends up with.
+                wait_for_pins(pc)?;
+            }
+            let restarted = restarted?;
             if plan == Undo::ChangedByHand
                 && let Some(left) = self.nothing_to_undo(&plan)
             {
@@ -533,8 +734,8 @@ impl Kind for Taskbar {
             }
         }
         let folder = &pc.folders.taskbar;
-        let (now, first) = (&live.files, &original.files);
-        put_files(&*pc.files, folder, now, first, &applied.files)?;
+        let files = record.part(|state| state.files.clone());
+        put_files(&*pc.files, folder, &live.files, &files)?;
         pc.files.remove_folder_if_empty(&folder.join(LINKS))?;
         for folder in original.missing_folders.iter().rev() {
             pc.files.remove_folder_if_empty(folder)?;
@@ -546,8 +747,9 @@ impl Kind for Taskbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ValueState;
     use crate::explorer::Shell;
-    use crate::testing::FakePc;
+    use crate::testing::{FakePc, Random};
 
     fn taskbar(pins: &[&str]) -> Taskbar {
         Taskbar {
@@ -613,22 +815,110 @@ mod tests {
             .unwrap();
     }
 
-    fn set_policy(pc: &Pc) -> Vec<(RegistryValue, crate::ValueState)> {
+    fn set_policy(pc: &Pc) -> Vec<(RegistryValue, Record<ValueState>)> {
         let values = Taskbar::policy(pc).unwrap();
-        let originals = values
-            .iter()
-            .map(|value| (value.clone(), value.read(pc).unwrap()))
-            .collect();
+        let mut set = Vec::new();
         for value in values {
-            value.apply(pc).unwrap();
+            let mut record = value.record(pc, None).unwrap();
+            value.apply(pc, &mut record).unwrap();
+            set.push((value, record));
         }
-        originals
+        set
+    }
+
+    fn restart(wanted: &Taskbar, pc: &Pc, record: &mut Record<TaskbarState>) -> Option<String> {
+        let mut json = record.to_json().unwrap();
+        let waits = wanted.restart(pc, &mut json).unwrap();
+        *record = json.typed().unwrap();
+        waits
+    }
+
+    // An Explorer that pins what a changed layout names as it starts, and keeps the pins that the
+    // user made since the last one.
+    struct Pinning {
+        fake: FakePc,
+        read: std::sync::Mutex<Option<Vec<String>>>,
+    }
+
+    impl Pinning {
+        fn on(fake: &FakePc) -> Pc {
+            fake.world().shell.taskbar_process = 1;
+            let explorer = Pinning {
+                fake: fake.clone(),
+                read: Default::default(),
+            };
+            Pc {
+                explorer: Box::new(explorer),
+                ..fake.pc()
+            }
+        }
+    }
+
+    fn pins_of(pc: &Pc) -> Vec<String> {
+        let key = Key::parse(TASKBAND).unwrap();
+        let list = pc.registry.get(&key, "Favorites").unwrap();
+        list.map(|list| serde_json::from_slice(&list.bytes).unwrap())
+            .unwrap_or_default()
+    }
+
+    fn set_pins(pc: &Pc, pins: &[String]) {
+        band(pc, "", "Favorites", &serde_json::to_vec(pins).unwrap());
+        let folder = pc.folders.pinned.join(PINNED[0]);
+        for link in pc.files.list(&folder).unwrap().into_keys() {
+            pc.files.remove(&folder.join(link)).unwrap();
+        }
+        for pin in pins {
+            let link = folder.join(format!("{}.lnk", pin.replace(['\\', ':'], "_")));
+            pc.files.write(&link, pin.as_bytes()).unwrap();
+        }
+    }
+
+    impl crate::Explorer for Pinning {
+        fn shell(&self) -> Result<Shell> {
+            self.fake.shell()
+        }
+
+        fn exit(&self, process: u32) -> Result<()> {
+            self.fake.exit(process)
+        }
+
+        fn start(&self) -> Result<()> {
+            let pc = self.fake.pc();
+            self.fake.start()?;
+            self.fake.world().shell.taskbar_process += 1;
+            let layout = pc.files.read(&pc.folders.taskbar.join(LAYOUT))?;
+            let (true, Some(layout)) = (Taskbar::policy_is_on(&pc)?, layout) else {
+                return Ok(());
+            };
+            let layout = String::from_utf8(layout)?;
+            let named: Vec<String> = layout
+                .lines()
+                .filter(|line| line.contains("PinGeneration"))
+                .filter_map(|line| line.split('"').nth(1).map(str::to_string))
+                .collect();
+            let mut read = self.read.lock().unwrap();
+            if read.as_ref() == Some(&named) {
+                return Ok(());
+            }
+            let users = match read.replace(named.clone()) {
+                Some(last) => pins_of(&pc)
+                    .into_iter()
+                    .filter(|p| !last.contains(p))
+                    .collect(),
+                None => Vec::new(),
+            };
+            set_pins(&pc, &[named, users].concat());
+            band(&pc, "", "EnterprisePinData", &[1]);
+            Ok(())
+        }
+
+        fn wait(&self) {}
     }
 
     #[test]
     fn the_recorded_taskbar_comes_back() {
         let fake = FakePc::default();
-        let pc = fake.pc();
+        let pc = Pinning::on(&fake);
         let (folder, pinned) = (&pc.folders.taskbar, &pc.folders.pinned);
         let tool = Path::new("C:\\tool.exe");
         let write = |path: &Path, bytes: &[u8]| pc.files.write(path, bytes).unwrap();
@@ -637,55 +927,43 @@ mod tests {
         write(&pinned.join("ImplicitAppShortcuts\\abc\\Arke.lnk"), b"arke");
         band(&pc, "", "Favorites", &[1, 2]);
         band(&pc, "\\AuxilliaryPins", "MailPin", &[1]);
-        fake.world().shell = Shell {
-            taskbar_process: 42,
-            folder_windows: 0,
-        };
-
         let wanted = taskbar(&["308046B0AF4A39CB", "C:\\tool.exe"]);
+        let mut record = wanted.record(&pc, None).unwrap();
         let original = wanted.read(&pc).unwrap();
-        let recorded = serde_json::to_string(&original).unwrap();
-        let original: TaskbarState = serde_json::from_str(&recorded).unwrap();
         let world = fake.world().clone();
 
-        assert!(wanted.apply(&pc).unwrap().restart_explorer);
-        assert!(!wanted.apply(&pc).unwrap().changed);
+        assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
+        assert!(!wanted.apply(&pc, &mut record).unwrap().changed);
         assert!(pc.files.is_file(&folder.join("links\\tool.lnk")).unwrap());
-        assert!(Taskbar::restart(&pc).unwrap().unwrap().contains("policy"));
+        let waits = restart(&wanted, &pc, &mut record);
+        assert!(waits.unwrap().contains("policy"));
         assert!(fake.calls().is_empty());
-        let policy = set_policy(&pc);
-        assert_eq!(Taskbar::restart(&pc).unwrap(), None);
+        let mut policy = set_policy(&pc);
+        assert_eq!(restart(&wanted, &pc, &mut record), None);
         assert_eq!(fake.calls(), ["exit", "start"]);
-
-        band(&pc, "", "Favorites", &[3, 4]);
-        band(&pc, "", "EnterprisePinData", &[5]);
-        write(&pinned.join("TaskBar\\new\\tool.lnk"), b"t");
-        pc.files
-            .remove(&pinned.join("TaskBar\\Firefox.lnk"))
-            .unwrap();
+        assert_eq!(pins_of(&pc).len(), 2);
 
         let fewer = taskbar(&["308046B0AF4A39CB"]);
-        assert!(fewer.apply(&pc).unwrap().changed);
+        assert!(fewer.apply(&pc, &mut record).unwrap().changed);
         assert!(!pc.files.is_file(&folder.join("links\\tool.lnk")).unwrap());
 
-        let applied = fewer.read(&pc).unwrap();
-        let waits = fewer.undo(&pc, &original, &applied).unwrap();
+        let waits = fewer.undo(&pc, &mut record).unwrap();
         assert!(waits.pending.unwrap().contains("policy") && !waits.changed);
-        for (value, original) in policy.iter().rev() {
-            let applied = value.read(&pc).unwrap();
-            value.undo(&pc, original, &applied).unwrap();
+        for (value, record) in policy.iter_mut().rev() {
+            value.undo(&pc, record).unwrap();
         }
         fake.world().shell.folder_windows = 2;
-        let waits = fewer.undo(&pc, &original, &applied).unwrap();
+        let waits = fewer.undo(&pc, &mut record).unwrap();
         assert!(waits.pending.unwrap().contains("2 File Explorer windows"));
         assert!(pc.files.is_file(&folder.join(LAYOUT)).unwrap());
 
         fake.world().shell.folder_windows = 0;
         // Explorer counts on without a change of the pins.
         band(&pc, "", "FavoritesChanges", &[9]);
-        let done = fewer.undo(&pc, &original, &applied).unwrap();
+        let done = fewer.undo(&pc, &mut record).unwrap();
         assert!(done.changed && done.pending.is_none());
         assert_eq!(fewer.read(&pc).unwrap(), original);
+        fake.world().shell = world.shell;
         assert_eq!(*fake.world(), world);
         assert_eq!(fake.calls(), ["exit", "start", "exit", "start"]);
     }
@@ -701,40 +979,43 @@ mod tests {
         ];
         for add in added {
             let fake = FakePc::default();
-            let pc = fake.pc();
-            fake.world().shell.taskbar_process = 42;
-            band(&pc, "", "Favorites", &[1]);
+            let pc = Pinning::on(&fake);
+            set_policy(&pc);
+            set_pins(&pc, &["Firefox".into()]);
             let wanted = taskbar(&["MSEdge"]);
-            let original = wanted.read(&pc).unwrap();
-            wanted.apply(&pc).unwrap();
-            band(&pc, "", "Favorites", &[3, 4]);
-            let applied = wanted.read(&pc).unwrap();
+            let mut record = wanted.record(&pc, None).unwrap();
+            wanted.apply(&pc, &mut record).unwrap();
+            assert_eq!(restart(&wanted, &pc, &mut record), None);
             add(&pc);
             let before = fake.world().clone();
-            let undone = wanted.undo(&pc, &original, &applied).unwrap();
+            let undone = wanted.undo(&pc, &mut record).unwrap();
             assert!(undone.changed_by_hand.is_some() && !undone.changed);
             assert_eq!(*fake.world(), before);
-            assert!(fake.calls().is_empty());
         }
     }
 
     #[test]
     fn a_shortcut_that_its_program_made_anew_stays_that_way() {
         let fake = FakePc::default();
-        let pc = fake.pc();
-        fake.world().shell.taskbar_process = 42;
-        let link = pc.folders.pinned.join("TaskBar\\Firefox.lnk");
+        let pc = Pinning::on(&fake);
+        let policy = set_policy(&pc);
+        let link = pc
+            .folders
+            .pinned
+            .join("ImplicitAppShortcuts\\x\\Firefox.lnk");
         pc.files.write(&link, b"version 1").unwrap();
-        band(&pc, "", "Favorites", &[1]);
+        set_pins(&pc, &["Firefox".into()]);
         let wanted = taskbar(&["MSEdge"]);
-        let original = wanted.read(&pc).unwrap();
-        wanted.apply(&pc).unwrap();
-        band(&pc, "", "Favorites", &[2]);
-        let applied = wanted.read(&pc).unwrap();
+        let mut record = wanted.record(&pc, None).unwrap();
+        wanted.apply(&pc, &mut record).unwrap();
+        assert_eq!(restart(&wanted, &pc, &mut record), None);
         pc.files.write(&link, b"version 2").unwrap();
-        assert!(wanted.undo(&pc, &original, &applied).unwrap().changed);
+        for (value, mut record) in policy {
+            value.undo(&pc, &mut record).unwrap();
+        }
+        assert!(wanted.undo(&pc, &mut record).unwrap().changed);
         assert_eq!(pc.files.read(&link).unwrap().unwrap(), b"version 2");
-        assert_eq!(wanted.read(&pc).unwrap().taskband, original.taskband);
+        assert_eq!(pins_of(&pc), ["Firefox"]);
     }
 
     struct PinsOnExit(FakePc);
@@ -765,15 +1046,15 @@ mod tests {
         let mut pc = fake.pc();
         pc.explorer = Box::new(PinsOnExit(fake.clone()));
         let wanted = taskbar(&["MSEdge"]);
-        let original = wanted.read(&pc).unwrap();
-        wanted.apply(&pc).unwrap();
+        let mut record = wanted.record(&pc, None).unwrap();
+        wanted.apply(&pc, &mut record).unwrap();
         band(&pc, "", "Favorites", &[3]);
-        let applied = wanted.read(&pc).unwrap();
-        let undone = wanted.undo(&pc, &original, &applied).unwrap();
+        record.applied = wanted.read(&pc).unwrap();
+        let undone = wanted.undo(&pc, &mut record).unwrap();
         assert!(undone.changed_by_hand.is_some());
         let live = wanted.read(&pc).unwrap();
         assert_eq!(live.pins().0, Some(&RawValue::binary(&[9])));
-        assert_eq!(live.files, applied.files);
+        assert_eq!(live.files, record.applied.files);
     }
 
     #[test]
@@ -782,31 +1063,261 @@ mod tests {
         for program in ["C:\\a\\tool.exe", "C:\\b\\tool.exe"] {
             pc.files.write(Path::new(program), b"").unwrap();
         }
-        taskbar(&["C:\\a\\tool.exe"]).apply(&pc).unwrap();
+        taskbar(&["C:\\a\\tool.exe"]).apply_once(&pc).unwrap();
         let moved = taskbar(&["C:/b/tool.exe"]);
-        let done = moved.apply(&pc).unwrap();
+        let done = moved.apply_once(&pc).unwrap();
         assert!(done.changed && done.restart_explorer);
         let link = pc.folders.taskbar.join("links\\tool.lnk");
         let link = pc.files.read_link(&link).unwrap().unwrap();
         assert_eq!(link.target, "C:\\b\\tool.exe");
         assert_eq!(link.working_directory, "C:\\b");
-        assert!(!moved.apply(&pc).unwrap().changed);
+        assert!(!moved.apply_once(&pc).unwrap().changed);
     }
 
     #[test]
     fn a_layout_that_was_edited_is_written_again() {
         let pc = FakePc::default().pc();
         let wanted = taskbar(&["MSEdge"]);
-        wanted.apply(&pc).unwrap();
+        wanted.apply_once(&pc).unwrap();
         let layout = pc.folders.taskbar.join(LAYOUT);
         pc.files.write(&layout, b"edited").unwrap();
-        assert!(wanted.apply(&pc).unwrap().changed);
+        assert!(wanted.apply_once(&pc).unwrap().changed);
     }
 
     #[test]
     fn a_pinned_program_that_is_missing_changes_nothing() {
         let fake = FakePc::default();
-        assert!(taskbar(&["C:\\gone.exe"]).apply(&fake.pc()).is_err());
+        assert!(taskbar(&["C:\\gone.exe"]).apply_once(&fake.pc()).is_err());
         assert_eq!(*fake.world(), Default::default());
+    }
+
+    fn on_taskbar_with(pins: &[&str], pc: &Pc) {
+        let pins: Vec<String> = pins.iter().map(|pin| pin.to_string()).collect();
+        pc.files.write(Path::new("C:\\tool.exe"), b"").unwrap();
+        set_pins(pc, &pins);
+        band(pc, "\\AuxilliaryPins", "MailPin", &[1]);
+    }
+
+    // What the user sees, and what nix-win keeps for itself.
+    fn contents(wanted: &Taskbar, pc: &Pc) -> (Vec<String>, FileMap, FileMap) {
+        let live = wanted.read(pc).unwrap();
+        (pins_of(pc), live.pinned, live.files)
+    }
+
+    #[test]
+    fn pins_that_the_user_added_between_switches_survive_an_undo() {
+        for shown in [false, true] {
+            let fake = FakePc::default();
+            let pc = Pinning::on(&fake);
+            on_taskbar_with(&["Firefox"], &pc);
+            let mut policy = set_policy(&pc);
+            let wanted = taskbar(&["MSEdge"]);
+            let mut record = wanted.record(&pc, None).unwrap();
+            wanted.apply(&pc, &mut record).unwrap();
+            if shown {
+                assert_eq!(restart(&wanted, &pc, &mut record), None);
+            }
+            let pins = [pins_of(&pc), vec!["Mine".into()]].concat();
+            set_pins(&pc, &pins);
+            let mut record = wanted.record(&pc, Some(&record)).unwrap();
+            assert!(!wanted.apply(&pc, &mut record).unwrap().changed);
+            for (value, record) in policy.iter_mut().rev() {
+                value.undo(&pc, record).unwrap();
+            }
+            let undone = wanted.undo(&pc, &mut record).unwrap();
+            assert_eq!(pins_of(&pc), pins);
+            assert_eq!(undone.changed_by_hand.is_some(), shown);
+        }
+    }
+
+    #[test]
+    fn pins_that_explorer_reads_after_a_wait_go_back() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        on_taskbar_with(&["Firefox"], &pc);
+        let wanted = taskbar(&["MSEdge", "C:\\tool.exe"]);
+        let before = contents(&wanted, &pc);
+        let mut policy = set_policy(&pc);
+        let mut record = wanted.record(&pc, None).unwrap();
+        assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
+        fake.world().shell.folder_windows = 1;
+        let waits = restart(&wanted, &pc, &mut record);
+        assert!(waits.unwrap().contains("File Explorer window"));
+
+        let mut record = wanted.record(&pc, Some(&record)).unwrap();
+        let again = wanted.apply(&pc, &mut record).unwrap();
+        assert!(again.restart_explorer && !again.changed);
+        fake.world().shell.folder_windows = 0;
+        assert_eq!(restart(&wanted, &pc, &mut record), None);
+        assert!(!wanted.apply(&pc, &mut record).unwrap().restart_explorer);
+        assert_eq!(pins_of(&pc).len(), 2);
+        for (value, record) in policy.iter_mut().rev() {
+            value.undo(&pc, record).unwrap();
+        }
+        assert!(wanted.undo(&pc, &mut record).unwrap().changed);
+        assert_eq!(contents(&wanted, &pc), before);
+    }
+
+    #[test]
+    fn pins_that_a_sign_in_read_unseen_stay_and_are_reported() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        on_taskbar_with(&["Firefox"], &pc);
+        let policy = set_policy(&pc);
+        let wanted = taskbar(&["MSEdge"]);
+        let mut record = wanted.record(&pc, None).unwrap();
+        wanted.apply(&pc, &mut record).unwrap();
+        fake.world().shell.folder_windows = 1;
+        assert!(restart(&wanted, &pc, &mut record).is_some());
+        pc.explorer.start().unwrap();
+        fake.world().shell.folder_windows = 0;
+        for (value, mut record) in policy {
+            value.undo(&pc, &mut record).unwrap();
+        }
+        let undone = wanted.undo(&pc, &mut record).unwrap();
+        assert!(undone.changed_by_hand.is_some() && !undone.changed);
+        assert_eq!(pins_of(&pc), ["MSEdge"]);
+    }
+
+    #[test]
+    fn an_undo_of_the_taskbar_that_was_interrupted_finishes_when_it_runs_again() {
+        for (for_good, saved) in [(false, true), (true, true), (true, false)] {
+            for writes in 0.. {
+                let fake = FakePc::default();
+                let pc = Pinning::on(&fake);
+                on_taskbar_with(&["Firefox", "MSEdge"], &pc);
+                let wanted = taskbar(&["MSEdge", "Other", "C:\\tool.exe"]);
+                let before = contents(&wanted, &pc);
+                let policy = set_policy(&pc);
+                let mut record = wanted.record(&pc, None).unwrap();
+                wanted.apply(&pc, &mut record).unwrap();
+                assert_eq!(restart(&wanted, &pc, &mut record), None);
+                for (value, mut record) in policy {
+                    value.undo(&pc, &mut record).unwrap();
+                }
+                let earlier = record.clone();
+                fake.refuse_after(writes, for_good);
+                let first = wanted.undo(&pc, &mut record);
+                if !fake.refuse_none() {
+                    first.unwrap();
+                    assert!(writes > 6);
+                    break;
+                }
+                if !saved {
+                    record = earlier;
+                }
+                let again = wanted.undo(&pc, &mut record).unwrap();
+                assert_eq!(again.changed_by_hand, None, "after {writes} writes");
+                assert_eq!(contents(&wanted, &pc), before, "after {writes} writes");
+            }
+        }
+    }
+
+    #[test]
+    fn undoing_the_taskbar_never_loses_a_pin_of_the_user() {
+        for seed in 0..1000 {
+            let random = &mut Random::new(seed);
+            let edits = seed % 4 != 0;
+            let fake = FakePc::default();
+            let pc = Pinning::on(&fake);
+            on_taskbar_with(&["Firefox", "Notes"], &pc);
+            let mut wanted = taskbar(&[]);
+            let mut before = contents(&wanted, &pc);
+            let mut last: Option<Record<TaskbarState>> = None;
+            let (mut policy, mut shown, mut edited) = (Vec::new(), false, false);
+            let mut steps = Vec::new();
+            for _ in 0..2 + random.below(8) {
+                match random.below(4) {
+                    0 if edits => {
+                        let mut pins = pins_of(&pc);
+                        match random.below(3) {
+                            0 if !pins.is_empty() => {
+                                pins.remove(random.below(pins.len()));
+                            }
+                            1 => pins.reverse(),
+                            _ => pins.push(format!("Mine{}", steps.len())),
+                        }
+                        edited |= last.is_some() && pins != pins_of(&pc);
+                        set_pins(&pc, &pins);
+                        steps.push(format!("user: {pins:?}"));
+                        if !shown {
+                            (before.0, before.1, _) = contents(&wanted, &pc);
+                        }
+                    }
+                    1 => {
+                        let Some(mut record) = last.take() else {
+                            continue;
+                        };
+                        for (value, mut record) in std::mem::take(&mut policy) {
+                            RegistryValue::undo(&value, &pc, &mut record).unwrap();
+                        }
+                        let pins = pins_of(&pc);
+                        let undone = wanted.undo(&pc, &mut record).unwrap();
+                        steps.push(format!("undo: {:?}, {undone:?}", pins_of(&pc)));
+                        let after = contents(&wanted, &pc);
+                        if !edited {
+                            assert_eq!(after, before, "seed {seed}: {steps:#?}");
+                        } else if pins_of(&pc) != pins {
+                            assert_eq!(after, before, "seed {seed}: {steps:#?}");
+                            let lost = pins
+                                .iter()
+                                .any(|pin| pin.starts_with("Mine") && !pins_of(&pc).contains(pin));
+                            assert!(!lost, "seed {seed}: {steps:#?}");
+                        }
+                        (before, shown, edited) = (after, false, false);
+                        // What stays is the layout that Explorer has read already.
+                        if undone.changed_by_hand.is_some() {
+                            break;
+                        }
+                    }
+                    _ => {
+                        if last.is_none() {
+                            policy = set_policy(&pc);
+                        }
+                        let mut pins = vec!["MSEdge", "Notes", "C:\\tool.exe"];
+                        pins.retain(|_| random.chance());
+                        wanted = taskbar(&pins);
+                        let mut record = wanted.record(&pc, last.as_ref()).unwrap();
+                        let done = wanted.apply(&pc, &mut record).unwrap();
+                        let windows = random.below(3) / 2;
+                        fake.world().shell.folder_windows = windows as u32;
+                        if done.restart_explorer {
+                            let (first, band) = (!shown, read_taskband(&pc).unwrap());
+                            restart(&wanted, &pc, &mut record);
+                            shown |= band != read_taskband(&pc).unwrap();
+                            // Those edits came before the first pins of nix-win.
+                            edited &= !(first && shown);
+                        }
+                        fake.world().shell.folder_windows = 0;
+                        steps.push(format!("pin {pins:?}: {:?}", pins_of(&pc)));
+                        last = Some(record);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pinned_program_whose_name_changes_its_case_stays_pinned() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pc = FakePc::default().pc();
+        pc.files = Box::new(crate::files::LiveFiles);
+        pc.folders.taskbar = temp.path().join("taskbar");
+        pc.folders.pinned = temp.path().join("pinned");
+        let program = temp.path().join("Tool.exe");
+        std::fs::write(&program, "").unwrap();
+        let mut last = None;
+        for name in ["Tool.exe", "tool.exe", "TOOL.exe"] {
+            let wanted = taskbar(&[&temp.path().join(name).display().to_string()]);
+            let mut record = wanted.record(&pc, last.as_ref()).unwrap();
+            assert!(wanted.apply(&pc, &mut record).unwrap().changed);
+            let live = wanted.read(&pc).unwrap();
+            assert_eq!(live.programs.len(), 1, "{name}");
+            assert_eq!(wanted.compare(&live), Comparison::Same, "{name}");
+            last = Some(record);
+        }
+        let wanted = taskbar(&[&program.display().to_string()]);
+        wanted.undo(&pc, &mut last.unwrap()).unwrap();
+        assert!(!pc.folders.taskbar.exists());
     }
 }

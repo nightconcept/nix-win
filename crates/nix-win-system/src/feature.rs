@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::found::Found;
+use crate::record::Record;
 use crate::setting::{Comparison, Kind, Outcome};
 use crate::tools::{Tools, succeeded};
 
@@ -83,14 +84,8 @@ impl Kind for OptionalFeature {
         self.set(pc, self.enable)
     }
 
-    fn put_back(
-        &self,
-        pc: &Pc,
-        _: &Found<bool>,
-        original: &Found<bool>,
-        _: &Found<bool>,
-    ) -> Result<Outcome> {
-        match original.0 {
+    fn put_back(&self, pc: &Pc, _: &Found<bool>, record: &Record<Found<bool>>) -> Result<Outcome> {
+        match record.original.0 {
             Some(on) => self.set(pc, on),
             None => Ok(Outcome::note(format!(
                 "this Windows had no feature {} before; left as it is",
@@ -183,9 +178,9 @@ mod tests {
             name: "WSL".into(),
             enable: true,
         };
-        let done = wanted.apply(&fake.pc()).unwrap();
+        let done = wanted.apply_once(&fake.pc()).unwrap();
         assert!(done.changed && done.restart_windows);
-        assert!(!wanted.apply(&fake.pc()).unwrap().restart_windows);
+        assert!(!wanted.apply_once(&fake.pc()).unwrap().restart_windows);
     }
 
     #[test]
@@ -194,7 +189,7 @@ mod tests {
             name: "Nope".into(),
             enable: true,
         };
-        let done = wanted.apply(&FakePc::default().pc()).unwrap();
+        let done = wanted.apply_once(&FakePc::default().pc()).unwrap();
         assert!(!done.changed && done.notes.len() == 1);
     }
 

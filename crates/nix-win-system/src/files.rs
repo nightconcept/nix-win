@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::shortcut::{self, Link};
+use crate::shortcut::{self, Link, saved_form};
 
 pub trait Files: Send + Sync {
     /// The bytes of a file, or `None` when it isn't there.
@@ -37,9 +37,11 @@ pub(crate) fn missing_folders(files: &dyn Files, path: &Path) -> Result<Vec<Path
 }
 
 pub(crate) fn check_missing_folders(missing: &[PathBuf], file: &Path) -> Result<()> {
-    let id = |path: &Path| path.display().to_string().to_lowercase();
-    let above: Vec<String> = file.ancestors().skip(1).map(id).collect();
-    match missing.iter().find(|folder| !above.contains(&id(folder))) {
+    let id = |path: &Path| saved_form(&path.display().to_string()).to_lowercase();
+    let file_id = id(file);
+    let above: Vec<&Path> = Path::new(&file_id).ancestors().skip(1).collect();
+    let is_above = |folder: &PathBuf| above.contains(&Path::new(&id(folder)));
+    match missing.iter().find(|folder| !is_above(folder)) {
         Some(other) => bail!("{} isn't above {}", other.display(), file.display()),
         None => Ok(()),
     }

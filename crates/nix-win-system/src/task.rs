@@ -10,6 +10,7 @@ pub use live::LiveTasks;
 
 use crate::Pc;
 use crate::feature::on_off;
+use crate::record::{Placed, Record};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 /// A task as the Task Scheduler has it.
@@ -71,7 +72,40 @@ fn folders(path: &str) -> impl Iterator<Item = &str> {
         .filter(|folder| !folder.is_empty())
 }
 
+impl Placed for TaskState {
+    type Place = String;
+
+    fn same(&self, other: &Self) -> bool {
+        self.task == other.task
+    }
+
+    fn missing(&mut self) -> &mut Vec<String> {
+        &mut self.missing_folders
+    }
+}
+
+impl TaskFound {
+    // `last` where a write changed nothing: what is there then may be the work of someone else.
+    fn written(&self, before: &Self, last: &Self) -> Self {
+        let pick = |changed| if changed { self } else { last };
+        Self {
+            enabled: pick(self.enabled != before.enabled).enabled,
+            own_xml: pick(self.own_xml != before.own_xml).own_xml.clone(),
+        }
+    }
+}
+
 impl ScheduledTask {
+    fn refuse_theirs(&self, found: Option<&TaskFound>) -> Result<()> {
+        if self.create.is_some() && found.is_some_and(|found| found.own_xml.is_none()) {
+            bail!(
+                "a task that nix-win didn't make is at {}; rename yours or delete that one",
+                self.path
+            );
+        }
+        Ok(())
+    }
+
     fn register(&self, pc: &Pc, xml: &str, enabled: bool) -> Result<()> {
         for folder in folders(&self.path) {
             if !pc.tasks.folder_exists(folder)? {
@@ -134,20 +168,60 @@ impl Kind for ScheduledTask {
     }
 
     fn check_state(&self, recorded: &TaskState) -> Result<()> {
-        let folders: Vec<&str> = folders(&self.path).collect();
-        let own = recorded
-            .task
-            .as_ref()
-            .and_then(|task| task.own_xml.as_ref());
+        let path = self.path.to_lowercase();
+        let folders: Vec<&str> = folders(&path).collect();
         if !recorded
             .missing_folders
             .iter()
-            .all(|f| folders.contains(&f.as_str()))
-            || own.is_some_and(|xml| !is_ours(xml))
+            .all(|folder| folders.contains(&folder.to_lowercase().as_str()))
+            || recorded
+                .task
+                .as_ref()
+                .is_some_and(|task| task.own_xml.as_ref().is_some_and(|xml| !is_ours(xml)))
         {
             bail!("the recorded state isn't that of the task {}", self.path);
         }
         Ok(())
+    }
+
+    fn merge(
+        &self,
+        record: &Record<TaskState>,
+        before: &TaskState,
+        after: &TaskState,
+    ) -> (TaskState, TaskState) {
+        let state = |task| TaskState {
+            task: Some(task),
+            missing_folders: Vec::new(),
+        };
+        match (&record.original.task, &record.applied.task) {
+            (Some(first), Some(_)) => {
+                let (Some(was), Some(is)) = (&before.task, &after.task) else {
+                    // A task that someone else made can't be made again once it is gone.
+                    return match first.own_xml {
+                        None if before.task.is_none() => (before.clone(), after.clone()),
+                        _ => record.merged_placed(before, after),
+                    };
+                };
+                let part = record.part(|state| state.task.clone().unwrap_or_else(|| first.clone()));
+                let enabled = part.part(|task| task.enabled);
+                let enabled = enabled.merged(&was.enabled, &is.enabled);
+                let own_xml = part.part(|task| task.own_xml.clone());
+                let own_xml = own_xml.merged(&was.own_xml, &is.own_xml);
+                let both = |enabled, own_xml| state(TaskFound { enabled, own_xml });
+                (both(enabled.0, own_xml.0), both(enabled.1, own_xml.1))
+            }
+            (None, Some(last)) => {
+                let (first, applied) = record.merged_placed(before, after);
+                match (&before.task, &applied.task) {
+                    (Some(was), Some(is)) if before != after => {
+                        (first, state(is.written(was, last)))
+                    }
+                    _ => (first, applied),
+                }
+            }
+            _ => record.merged_placed(before, after),
+        }
     }
 
     fn compare(&self, live: &TaskState) -> Comparison {
@@ -178,22 +252,31 @@ impl Kind for ScheduledTask {
     }
 
     fn write(&self, pc: &Pc, live: &TaskState) -> Result<Outcome> {
-        match (&self.create, &live.task) {
-            (Some(_), Some(TaskFound { own_xml: None, .. })) => bail!(
-                "a task that nix-win didn't make is at {}; rename yours or delete that one",
-                self.path
-            ),
-            (Some(wanted), _) => self.register(pc, &wanted.to_xml(&pc.user_sid), self.enable)?,
-            (None, _) => pc.tasks.set_enabled(&self.path, self.enable)?,
+        self.refuse_theirs(live.task.as_ref())?;
+        match &self.create {
+            Some(wanted) => self.register(pc, &wanted.to_xml(&pc.user_sid), self.enable)?,
+            None => pc.tasks.set_enabled(&self.path, self.enable)?,
         }
         Ok(Outcome::changed())
     }
 
-    fn plan_undo(&self, live: &TaskState, original: &TaskState, applied: &TaskState) -> Undo {
+    fn plan_undo(&self, live: &TaskState, record: &Record<TaskState>) -> Undo {
+        let (original, applied) = (&record.original, &record.applied);
         let is_own = |found: &TaskFound| found.own_xml.is_some();
-        match Undo::of(&live.task, &original.task, &applied.task) {
+        let xml = |state: &TaskState| state.task.as_ref().and_then(|task| task.own_xml.clone());
+        match Undo::of(&live.task, &record.part(|state| state.task.clone())) {
             // There are still the empty folders that nix-win made.
-            Undo::Nothing if live != original && live.task.is_none() => Undo::PutBack,
+            Undo::Nothing if original != applied && live != original && live.task.is_none() => {
+                Undo::PutBack
+            }
+            // An undo that ended between its two writes: the task is back, but not yet turned off.
+            Undo::ChangedByHand
+                if xml(live).is_some()
+                    && xml(live) == xml(original)
+                    && xml(live) != xml(applied) =>
+            {
+                Undo::PutBack
+            }
             // A task that someone else made is never deleted, and can't be made again.
             Undo::PutBack
                 if live.task.as_ref().map(is_own) != original.task.as_ref().map(is_own)
@@ -205,13 +288,8 @@ impl Kind for ScheduledTask {
         }
     }
 
-    fn put_back(
-        &self,
-        pc: &Pc,
-        live: &TaskState,
-        original: &TaskState,
-        _: &TaskState,
-    ) -> Result<Outcome> {
+    fn put_back(&self, pc: &Pc, live: &TaskState, record: &Record<TaskState>) -> Result<Outcome> {
+        let original = &record.original;
         match &original.task {
             Some(TaskFound {
                 enabled,
@@ -253,19 +331,18 @@ mod tests {
         let fake = FakePc::default();
         let pc = fake.pc();
         let first = owned("C:\\a.exe");
-        let original = first.read(&pc).unwrap();
-        assert_eq!(original.missing_folders, ["\\nix-win"]);
-        first.apply(&pc).unwrap();
-        assert!(!first.apply(&pc).unwrap().changed);
+        let mut record = first.record(&pc, None).unwrap();
+        assert_eq!(record.original.missing_folders, ["\\nix-win"]);
+        first.apply(&pc, &mut record).unwrap();
+        assert!(!first.apply(&pc, &mut record).unwrap().changed);
         let second = owned("C:\\b.exe");
-        assert!(second.apply(&pc).unwrap().changed);
-        assert!(!second.apply(&pc).unwrap().changed);
+        assert!(second.apply(&pc, &mut record).unwrap().changed);
+        assert!(!second.apply(&pc, &mut record).unwrap().changed);
         assert!(matches!(
             first.compare(&first.read(&pc).unwrap()),
             Comparison::Differs(_)
         ));
-        let applied = second.read(&pc).unwrap();
-        second.undo(&pc, &original, &applied).unwrap();
+        second.undo(&pc, &mut record).unwrap();
         assert_eq!(*fake.world(), Default::default());
     }
 
@@ -278,15 +355,17 @@ mod tests {
             xml: "<Task><RegistrationInfo><Author>AMD</Author></RegistrationInfo></Task>".into(),
         };
         let wanted = owned("C:\\a.exe");
-        let absent = wanted.read(&pc).unwrap();
+        let mut from_absent = wanted.record(&pc, None).unwrap();
         fake.world()
             .tasks
             .insert(wanted.path.to_lowercase(), theirs);
         let before = fake.world().clone();
-        assert!(wanted.apply(&pc).is_err());
-        let theirs = wanted.read(&pc).unwrap();
-        for applied in [&absent, &theirs] {
-            let undone = wanted.undo(&pc, &absent, applied).unwrap();
+        let mut from_theirs = wanted.record(&pc, None).unwrap();
+        assert!(wanted.apply(&pc, &mut from_theirs).is_err());
+        let mut as_if_ours = from_absent.clone();
+        as_if_ours.applied = from_theirs.applied;
+        for record in [&mut from_absent, &mut as_if_ours] {
+            let undone = wanted.undo(&pc, record).unwrap();
             assert!(undone.changed_by_hand.is_some() && !undone.changed);
         }
         assert_eq!(*fake.world(), before);
@@ -296,10 +375,9 @@ mod tests {
             create: None,
             ..wanted
         };
-        let original = switched_off.read(&pc).unwrap();
-        assert!(switched_off.apply(&pc).unwrap().changed);
-        let applied = switched_off.read(&pc).unwrap();
-        switched_off.undo(&pc, &original, &applied).unwrap();
+        let mut record = switched_off.record(&pc, None).unwrap();
+        assert!(switched_off.apply(&pc, &mut record).unwrap().changed);
+        switched_off.undo(&pc, &mut record).unwrap();
         assert_eq!(*fake.world(), before);
     }
 

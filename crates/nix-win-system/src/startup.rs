@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::feature::on_off;
+use crate::record::Record;
 use crate::registry::{Data, Key, RawValue, RegistryValue, ValueState, shown};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
@@ -110,6 +111,17 @@ impl StartupState {
         }
     }
 
+    // A file has nothing in a `Run` key.
+    fn run(&self) -> ValueState {
+        match &self.entry {
+            StartupEntry::Run(run) => run.clone(),
+            StartupEntry::File(_) => ValueState {
+                value: None,
+                missing_keys: Vec::new(),
+            },
+        }
+    }
+
     fn is_on(&self) -> bool {
         let first = self.approved.value.as_ref().and_then(|v| v.bytes.first());
         first.is_none_or(|byte| byte % 2 == 0)
@@ -123,6 +135,18 @@ impl Startup {
             return Ok(None);
         };
         RegistryValue::new(key, &self.name, Data::text(command)).map(Some)
+    }
+
+    // Only an entry with a `command` is written, and that goes in the user's `Run` key.
+    fn plan_entry(&self, live: &StartupState, record: &Record<StartupState>) -> Undo {
+        let record = record.part(StartupState::run);
+        match self.from {
+            StartupSource::Hkcu => live
+                .run()
+                .plan_undo(&record)
+                .unless_untouched(&record.part(|run| run.value.clone())),
+            _ => Undo::Nothing,
+        }
     }
 
     fn read_entry(&self, pc: &Pc) -> Result<StartupEntry> {
@@ -191,6 +215,33 @@ impl Kind for Startup {
         }
     }
 
+    fn merge(
+        &self,
+        record: &Record<StartupState>,
+        before: &StartupState,
+        after: &StartupState,
+    ) -> (StartupState, StartupState) {
+        let run = record.part(StartupState::run);
+        let (run_first, run_last) = run.merged_placed(&before.run(), &after.run());
+        let entry = |now: &StartupState, run| match now.entry {
+            StartupEntry::Run(_) => StartupEntry::Run(run),
+            StartupEntry::File(exists) => StartupEntry::File(exists),
+        };
+        let approved = record.part(|state| state.approved.clone());
+        let (approved_first, approved_last) =
+            approved.merged_placed(&before.approved, &after.approved);
+        (
+            StartupState {
+                entry: entry(before, run_first),
+                approved: approved_first,
+            },
+            StartupState {
+                entry: entry(after, run_last),
+                approved: approved_last,
+            },
+        )
+    }
+
     fn compare(&self, live: &StartupState) -> Comparison {
         if let (Some(command), StartupEntry::Run(run)) = (&self.command, &live.entry) {
             let wanted = Data::text(command).to_raw();
@@ -245,31 +296,22 @@ impl Kind for Startup {
         Ok(Outcome::changed())
     }
 
-    fn plan_undo(
-        &self,
-        live: &StartupState,
-        original: &StartupState,
-        applied: &StartupState,
-    ) -> Undo {
-        Undo::of_parts([
-            plan_entry(live, original, applied),
-            plan_approved(live, original, applied),
-        ])
+    fn plan_undo(&self, live: &StartupState, record: &Record<StartupState>) -> Undo {
+        Undo::of_parts([self.plan_entry(live, record), plan_approved(live, record)])
     }
 
     fn put_back(
         &self,
         pc: &Pc,
         live: &StartupState,
-        original: &StartupState,
-        applied: &StartupState,
+        record: &Record<StartupState>,
     ) -> Result<Outcome> {
-        let registry = &*pc.registry;
-        if plan_approved(live, original, applied) == Undo::PutBack {
+        let (registry, original) = (&*pc.registry, &record.original);
+        if plan_approved(live, record) == Undo::PutBack {
             let key = self.from.approved_key()?;
             original.approved.put_back(registry, &key, &self.name)?;
         }
-        if plan_entry(live, original, applied) == Undo::PutBack
+        if self.plan_entry(live, record) == Undo::PutBack
             && let (Some(key), StartupEntry::Run(run)) = (self.from.run_key(), &original.entry)
         {
             run.put_back(registry, &Key::parse(key)?, &self.name)?;
@@ -278,30 +320,21 @@ impl Kind for Startup {
     }
 }
 
-fn plan_entry(live: &StartupState, original: &StartupState, applied: &StartupState) -> Undo {
-    match (&live.entry, &original.entry, &applied.entry) {
-        // An entry that nix-win never changed belongs to a program, which may change it.
-        (StartupEntry::Run(live), StartupEntry::Run(original), StartupEntry::Run(applied))
-            if live.value.is_some() && original.value == applied.value =>
-        {
-            Undo::Nothing
-        }
-        (StartupEntry::Run(live), StartupEntry::Run(original), StartupEntry::Run(applied)) => {
-            live.plan_undo(original, applied)
-        }
-        _ => Undo::Nothing,
-    }
-}
-
 // Windows writes a time into its value and makes one for a new entry, so what counts as a hand
 // edit is that the entry was turned on or off.
-fn plan_approved(live: &StartupState, original: &StartupState, applied: &StartupState) -> Undo {
+fn plan_approved(live: &StartupState, record: &Record<StartupState>) -> Undo {
+    let (original, applied) = (&record.original, &record.applied);
+    let approved = record.part(|state| state.approved.clone());
+    let made_by_us = original.run().value.is_none() && applied.run().value.is_some();
     match live
         .approved
-        .plan_undo(&original.approved, &applied.approved)
+        .plan_undo(&approved)
+        .unless_untouched(&approved.part(|state| state.value.clone()))
     {
         Undo::ChangedByHand if live.is_on() == original.is_on() => Undo::Nothing,
         Undo::ChangedByHand if live.is_on() == applied.is_on() => Undo::PutBack,
+        // An entry of ours that the user turned off is still ours to take away.
+        Undo::ChangedByHand if made_by_us => Undo::Nothing,
         plan => plan,
     }
 }
@@ -337,7 +370,7 @@ mod tests {
         ] {
             let fake = FakePc::default();
             let entry = off("App.lnk", from);
-            let done = entry.apply(&fake.pc()).unwrap();
+            let done = entry.apply_once(&fake.pc()).unwrap();
             assert!(done.changed);
             assert_eq!(done.notes.len(), 1, "an entry that isn't there is reported");
             let key = format!(
@@ -369,7 +402,7 @@ mod tests {
             "Steam",
             RawValue::binary(&[3, 0, 0, 0, 9, 8, 7, 6, 5, 4, 3, 2]),
         );
-        let done = entry.apply(&pc).unwrap();
+        let done = entry.apply_once(&pc).unwrap();
         assert_eq!(done, Outcome::default());
     }
 
@@ -386,12 +419,11 @@ mod tests {
         let key = entry.from.approved_key().unwrap().to_string();
         put(&pc, &key, "Arke", RawValue::binary(&TURNED_OFF));
         let before = fake.world().clone();
-        let original = entry.read(&pc).unwrap();
-        entry.apply(&pc).unwrap();
+        let mut record = entry.record(&pc, None).unwrap();
+        entry.apply(&pc, &mut record).unwrap();
         assert!(entry.read(&pc).unwrap().is_on());
-        assert!(!entry.apply(&pc).unwrap().changed);
-        let applied = entry.read(&pc).unwrap();
-        entry.undo(&pc, &original, &applied).unwrap();
+        assert!(!entry.apply(&pc, &mut record).unwrap().changed);
+        entry.undo(&pc, &mut record).unwrap();
         assert_eq!(*fake.world(), before);
     }
 
@@ -409,15 +441,15 @@ mod tests {
         let approved = ours.from.approved_key().unwrap().to_string();
         let mut undone = Vec::new();
         for entry in [&ours, &theirs] {
-            let original = entry.read(&pc).unwrap();
-            entry.apply(&pc).unwrap();
-            undone.push((entry, original, entry.read(&pc).unwrap()));
+            let mut record = entry.record(&pc, None).unwrap();
+            entry.apply(&pc, &mut record).unwrap();
+            undone.push((entry, record));
         }
         put(&pc, &approved, "Arke", RawValue::binary(&TURNED_ON));
         put(&pc, USER_RUN, "Steam", RawValue::text("steam 2"));
         put(&pc, &approved, "Steam", RawValue::binary(&[3, 0, 0, 0, 7]));
-        for (entry, original, applied) in &undone {
-            let done = entry.undo(&pc, original, applied).unwrap();
+        for (entry, record) in &mut undone {
+            let done = entry.undo(&pc, record).unwrap();
             assert!(done.changed && done.changed_by_hand.is_none());
         }
         assert!(!ours.read(&pc).unwrap().exists());

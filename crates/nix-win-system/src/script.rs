@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
+use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, Registry};
 use crate::setting::{Comparison, Kind, Outcome};
 use crate::tools::{Tools, system32};
@@ -89,7 +90,7 @@ impl Kind for ActivationScript {
         })
     }
 
-    fn put_back(&self, _: &Pc, _: &(), _: &(), _: &()) -> Result<Outcome> {
+    fn put_back(&self, _: &Pc, _: &(), _: &Record<()>) -> Result<Outcome> {
         Ok(Outcome::default())
     }
 }
@@ -282,9 +283,12 @@ mod tests {
             text: text.into(),
             admin: false,
         };
-        let done = script("fine").apply(&fake.pc()).unwrap();
+        let done = script("fine").apply_once(&fake.pc()).unwrap();
         assert_eq!(done.output.as_deref(), Some("ran: fine"));
-        let failed = script("exit 5").apply(&fake.pc()).unwrap_err().to_string();
+        let failed = script("exit 5")
+            .apply_once(&fake.pc())
+            .unwrap_err()
+            .to_string();
         assert!(failed.contains("exit code 5") && failed.contains("ran: exit 5"));
         assert_eq!(fake.world().scripts, ["fine", "exit 5"]);
     }

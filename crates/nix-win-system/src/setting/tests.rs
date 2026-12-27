@@ -117,7 +117,7 @@ fn random_pc(random: &mut Random) -> FakePc {
             "enable": random.chance(),
             "create": { "program": "a.exe", "triggers": [{ "type": "every", "minutes": 5 }] },
         });
-        setting("scheduledTask", task).apply(&pc).unwrap();
+        setting("scheduledTask", task).apply_once(&pc).unwrap();
     }
     for _ in 0..random.below(4) {
         let earlier = random_setting(random);
@@ -129,7 +129,7 @@ fn random_pc(random: &mut Random) -> FakePc {
                 | Setting::FileManager(_)
                 | Setting::Shortcut(_)
         ) {
-            earlier.apply(&pc).unwrap();
+            earlier.apply_once(&pc).unwrap();
         }
     }
     fake
@@ -156,8 +156,12 @@ fn applying_and_undoing_any_settings_leaves_the_pc_as_it_was() {
             }
         }
         let originals: Vec<Value> = settings.iter().map(|s| s.read(&pc).unwrap()).collect();
-        for setting in &settings {
-            let done = setting.apply(&pc).unwrap();
+        let mut records: Vec<Record> = settings
+            .iter()
+            .map(|setting| setting.record(&pc, None).unwrap())
+            .collect();
+        for (setting, record) in settings.iter().zip(&mut records) {
+            let done = setting.apply(&pc, record).unwrap();
             let after = setting.read(&pc).unwrap();
             match setting.compare(&after).unwrap() {
                 Comparison::Same => {}
@@ -166,22 +170,22 @@ fn applying_and_undoing_any_settings_leaves_the_pc_as_it_was() {
             }
         }
         let applied = fake.world().clone();
-        for setting in &settings {
+        for (setting, record) in settings.iter().zip(&mut records) {
             assert!(
-                !setting.apply(&pc).unwrap().changed,
+                !setting.apply(&pc, record).unwrap().changed,
                 "seed {seed}: {setting:?}"
             );
         }
         assert_eq!(*fake.world(), applied, "seed {seed}");
         if random.chance() {
-            for setting in &mut settings {
+            for (setting, record) in settings.iter_mut().zip(&mut records) {
                 *setting = another_form(random, setting);
-                setting.apply(&pc).unwrap();
+                *record = setting.record(&pc, Some(record)).unwrap();
+                setting.apply(&pc, record).unwrap();
             }
         }
-        let applied: Vec<Value> = settings.iter().map(|s| s.read(&pc).unwrap()).collect();
-        for ((setting, original), applied) in settings.iter().zip(&originals).zip(&applied).rev() {
-            let undone = setting.undo(&pc, original, applied).unwrap();
+        for (setting, record) in settings.iter().zip(&mut records).rev() {
+            let undone = setting.undo(&pc, record).unwrap();
             assert_eq!(undone.changed_by_hand, None, "seed {seed}: {setting:?}");
         }
         for (setting, original) in settings.iter().zip(&originals) {
@@ -244,16 +248,14 @@ fn the_first_original_does_for_any_later_form_of_a_setting() {
             fake.world().services.insert("a".into(), running);
             if theirs {
                 let entry = json!({ "key": run, "name": "App", "value": "theirs.exe" });
-                setting("registry", entry).apply(&pc).unwrap();
+                setting("registry", entry).apply_once(&pc).unwrap();
             }
             let before = fake.world().clone();
             assert_eq!(first.target(), later.target());
-            let original = first.read(&pc).unwrap();
-            assert_eq!(later.read(&pc).unwrap(), original, "{later:?}");
-            first.apply(&pc).unwrap();
-            later.apply(&pc).unwrap();
-            let applied = later.read(&pc).unwrap();
-            later.undo(&pc, &original, &applied).unwrap();
+            let mut record = first.record(&pc, None).unwrap();
+            first.apply(&pc, &mut record).unwrap();
+            later.apply(&pc, &mut record).unwrap();
+            later.undo(&pc, &mut record).unwrap();
             assert_eq!(*fake.world(), before, "{first:?}, then {later:?}");
         }
     }
@@ -293,12 +295,11 @@ fn an_edit_by_hand_of_any_kind_survives_an_undo() {
         };
         fake.world().services.insert("a".into(), running);
         let (ours, by_hand) = (setting(kind, ours), setting(kind, by_hand));
-        let original = ours.read(&pc).unwrap();
-        ours.apply(&pc).unwrap();
-        let applied = ours.read(&pc).unwrap();
-        by_hand.apply(&pc).unwrap();
+        let mut record = ours.record(&pc, None).unwrap();
+        ours.apply(&pc, &mut record).unwrap();
+        by_hand.apply_once(&pc).unwrap();
         let before = fake.world().clone();
-        let undone = ours.undo(&pc, &original, &applied).unwrap();
+        let undone = ours.undo(&pc, &mut record).unwrap();
         assert!(!undone.changed, "{kind}");
         let why = undone.changed_by_hand.unwrap();
         assert!(why.contains(&ours.target()), "{why}");
@@ -322,10 +323,11 @@ fn an_edit_by_hand_of_any_kind_survives_an_undo() {
         fake.world().hibernate = true;
         fake.world().features.insert("wsl".into(), true);
         let on = setting(kind, on);
-        let same = on.read(&pc).unwrap();
-        setting(kind, off).apply(&pc).unwrap();
+        let mut record = on.record(&pc, None).unwrap();
+        on.apply(&pc, &mut record).unwrap();
+        setting(kind, off).apply_once(&pc).unwrap();
         let before = fake.world().clone();
-        let undone = on.undo(&pc, &same, &same).unwrap();
+        let undone = on.undo(&pc, &mut record).unwrap();
         assert!(undone.changed_by_hand.is_some(), "{kind}");
         assert_eq!(*fake.world(), before, "{kind}");
     }
@@ -421,7 +423,9 @@ fn a_state_of_another_kind_is_refused() {
     let fake = FakePc::default();
     let wanted = setting("hibernate", json!({ "enable": true }));
     for (original, applied) in [(json!(null), json!(false)), (json!(true), json!({}))] {
-        assert!(wanted.undo(&fake.pc(), &original, &applied).is_err());
+        let record = json!({ "original": original, "applied": applied, "stage": "closed" });
+        let mut record: Record = serde_json::from_value(record).unwrap();
+        assert!(wanted.undo(&fake.pc(), &mut record).is_err());
     }
     assert!(!fake.world().hibernate);
 }

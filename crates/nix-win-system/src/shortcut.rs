@@ -16,6 +16,7 @@ use windows::core::{HSTRING, Interface};
 
 use crate::Pc;
 use crate::files::{check_missing_folders, missing_folders};
+use crate::record::{Placed, Record};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::win::Com;
 
@@ -147,7 +148,24 @@ pub(crate) fn load(path: &Path) -> Result<Link> {
     }
 }
 
+impl Placed for ShortcutState {
+    type Place = PathBuf;
+
+    fn same(&self, other: &Self) -> bool {
+        self.file == other.file
+    }
+
+    fn missing(&mut self) -> &mut Vec<PathBuf> {
+        &mut self.missing_folders
+    }
+}
+
 impl Shortcut {
+    // In one spelling, so that a record fits every spelling with the same key.
+    fn file(&self) -> PathBuf {
+        saved_form(&self.path.display().to_string()).into()
+    }
+
     fn wanted(&self) -> Link {
         let mut link = Link {
             target: saved_form(&self.link.target),
@@ -188,8 +206,7 @@ impl Kind for Shortcut {
     }
 
     fn key(&self) -> String {
-        let path = saved_form(&self.path.display().to_string());
-        format!("shortcut {path}").to_lowercase()
+        format!("shortcut {}", self.file().display()).to_lowercase()
     }
 
     fn validate(&self) -> Result<()> {
@@ -230,16 +247,26 @@ impl Kind for Shortcut {
     }
 
     fn read(&self, pc: &Pc) -> Result<ShortcutState> {
-        let file = pc.files.read(&self.path)?.map(Contents);
+        let path = self.file();
+        let file = pc.files.read(&path)?.map(Contents);
         let link = match file {
-            Some(_) => pc.files.read_link(&self.path)?,
+            Some(_) => pc.files.read_link(&path)?,
             None => None,
         };
         Ok(ShortcutState {
             file,
             link,
-            missing_folders: missing_folders(&*pc.files, &self.path)?,
+            missing_folders: missing_folders(&*pc.files, &path)?,
         })
+    }
+
+    fn merge(
+        &self,
+        record: &Record<ShortcutState>,
+        before: &ShortcutState,
+        after: &ShortcutState,
+    ) -> (ShortcutState, ShortcutState) {
+        record.merged_placed(before, after)
     }
 
     fn check_state(&self, recorded: &ShortcutState) -> Result<()> {
@@ -267,19 +294,17 @@ impl Kind for Shortcut {
     }
 
     fn write(&self, pc: &Pc, _: &ShortcutState) -> Result<Outcome> {
-        pc.files.write_link(&self.path, &self.wanted())?;
+        pc.files.write_link(&self.file(), &self.wanted())?;
         Ok(Outcome::changed())
     }
 
-    fn plan_undo(
-        &self,
-        live: &ShortcutState,
-        original: &ShortcutState,
-        applied: &ShortcutState,
-    ) -> Undo {
-        match Undo::of(&live.file, &original.file, &applied.file) {
+    fn plan_undo(&self, live: &ShortcutState, record: &Record<ShortcutState>) -> Undo {
+        let ours = record.original != record.applied;
+        match Undo::of(&live.file, &record.part(|state| state.file.clone())) {
             // There are still the empty folders that nix-win made.
-            Undo::Nothing if live != original && live.file.is_none() => Undo::PutBack,
+            Undo::Nothing if ours && *live != record.original && live.file.is_none() => {
+                Undo::PutBack
+            }
             undo => undo,
         }
     }
@@ -288,14 +313,13 @@ impl Kind for Shortcut {
         &self,
         pc: &Pc,
         _: &ShortcutState,
-        original: &ShortcutState,
-        _: &ShortcutState,
+        record: &Record<ShortcutState>,
     ) -> Result<Outcome> {
-        match &original.file {
-            Some(Contents(bytes)) => pc.files.write(&self.path, bytes)?,
-            None => pc.files.remove(&self.path)?,
+        match &record.original.file {
+            Some(Contents(bytes)) => pc.files.write(&self.file(), bytes)?,
+            None => pc.files.remove(&self.file())?,
         }
-        for folder in original.missing_folders.iter().rev() {
+        for folder in record.original.missing_folders.iter().rev() {
             pc.files.remove_folder_if_empty(folder)?;
         }
         Ok(Outcome::changed())
@@ -330,11 +354,11 @@ mod tests {
         let before = fake.world().clone();
         for pc in [fake.pc(), real] {
             let original = shortcut.read(&pc).unwrap();
-            assert!(shortcut.apply(&pc).unwrap().changed);
-            assert!(!shortcut.apply(&pc).unwrap().changed);
+            let mut record = shortcut.record(&pc, None).unwrap();
+            assert!(shortcut.apply(&pc, &mut record).unwrap().changed);
+            assert!(!shortcut.apply(&pc, &mut record).unwrap().changed);
             assert_eq!(shortcut.path.exists(), fake.world().files.is_empty());
-            let applied = shortcut.read(&pc).unwrap();
-            shortcut.undo(&pc, &original, &applied).unwrap();
+            shortcut.undo(&pc, &mut record).unwrap();
             assert_eq!(shortcut.read(&pc).unwrap(), original);
             assert!(!temp.path().join("a").exists());
         }
@@ -359,26 +383,28 @@ mod tests {
         let absent = shortcut.read(&pc).unwrap();
         assert!(absent.file.is_none());
         assert_eq!(absent.missing_folders, [temp.path().join("Menu")]);
-        assert!(shortcut.apply(&pc).unwrap().changed);
-        assert!(!shortcut.apply(&pc).unwrap().changed);
+        let mut from_absent = shortcut.record(&pc, None).unwrap();
+        assert!(shortcut.apply(&pc, &mut from_absent).unwrap().changed);
+        assert!(!shortcut.apply(&pc, &mut from_absent).unwrap().changed);
         let first = shortcut.read(&pc).unwrap();
         assert_eq!(first.link.as_ref().unwrap().app_id, "NixWin.Test.App");
 
         shortcut.link.icon = program.display().to_string();
-        let own_icon = shortcut.apply(&pc).unwrap();
+        let mut from_first = shortcut.record(&pc, None).unwrap();
+        let own_icon = shortcut.apply(&pc, &mut from_first).unwrap();
         assert!(!own_icon.changed, "the program is its own icon");
         shortcut.link.app_id = String::new();
-        assert!(shortcut.apply(&pc).unwrap().changed);
+        assert!(shortcut.apply(&pc, &mut from_first).unwrap().changed);
         let second = shortcut.read(&pc).unwrap();
         let link = second.link.as_ref().unwrap();
         assert_eq!(link.app_id, "");
         assert_eq!(link.working_directory, temp.path().display().to_string());
 
-        let recorded = serde_json::to_string(&first).unwrap();
-        let recorded = serde_json::from_str(&recorded).unwrap();
-        shortcut.undo(&pc, &recorded, &second).unwrap();
+        let saved = serde_json::to_string(&from_first).unwrap();
+        let mut from_first = serde_json::from_str(&saved).unwrap();
+        shortcut.undo(&pc, &mut from_first).unwrap();
         assert_eq!(shortcut.read(&pc).unwrap(), first);
-        shortcut.undo(&pc, &absent, &first).unwrap();
+        shortcut.undo(&pc, &mut from_absent).unwrap();
         assert_eq!(shortcut.read(&pc).unwrap(), absent);
     }
 
@@ -408,12 +434,12 @@ mod tests {
                     ..Link::default()
                 },
             };
-            assert!(shortcut.apply(&pc).unwrap().changed, "{target}");
-            assert!(!shortcut.apply(&pc).unwrap().changed, "{target}");
+            assert!(shortcut.apply_once(&pc).unwrap().changed, "{target}");
+            assert!(!shortcut.apply_once(&pc).unwrap().changed, "{target}");
             shortcut.link.working_directory = target.into();
             shortcut.link.icon = target.into();
-            shortcut.apply(&pc).unwrap();
-            assert!(!shortcut.apply(&pc).unwrap().changed, "{target}");
+            shortcut.apply_once(&pc).unwrap();
+            assert!(!shortcut.apply_once(&pc).unwrap().changed, "{target}");
         }
     }
 
@@ -430,11 +456,10 @@ mod tests {
                 ..Link::default()
             },
         };
-        let original = shortcut.read(&pc).unwrap();
-        assert!(original.link.is_none());
-        shortcut.apply(&pc).unwrap();
-        let applied = shortcut.read(&pc).unwrap();
-        shortcut.undo(&pc, &original, &applied).unwrap();
+        let mut record = shortcut.record(&pc, None).unwrap();
+        assert!(record.original.link.is_none());
+        shortcut.apply(&pc, &mut record).unwrap();
+        shortcut.undo(&pc, &mut record).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"not a link");
     }
 

@@ -4,6 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
+use crate::record::Record;
 use crate::registry::{Data, RegistryValue, ValueState};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
@@ -65,17 +66,12 @@ impl FileManager {
     }
 }
 
-fn plan_values(
-    live: &[ValueState; 7],
-    original: &[ValueState; 7],
-    applied: &[ValueState; 7],
-) -> [Undo; 7] {
+// Not every program has every value, and one that nix-win didn't write is that of another program.
+fn plan_values(live: &[ValueState; 7], record: &Record<[ValueState; 7]>) -> [Undo; 7] {
     std::array::from_fn(|at| {
-        // Not every program has every value. Another program may have made this one since.
-        if original[at].value.is_none() && applied[at].value.is_none() && live[at].value.is_some() {
-            return Undo::Nothing;
-        }
-        live[at].plan_undo(&original[at], &applied[at])
+        let record = record.part(|values| values[at].clone());
+        let value = record.part(|state| state.value.clone());
+        live[at].plan_undo(&record).unless_untouched(&value)
     })
 }
 
@@ -126,6 +122,20 @@ impl Kind for FileManager {
         states.try_for_each(|(place, state)| place.check_state(state))
     }
 
+    fn merge(
+        &self,
+        record: &Record<Self::State>,
+        before: &Self::State,
+        after: &Self::State,
+    ) -> (Self::State, Self::State) {
+        let merged: [_; 7] = std::array::from_fn(|at| {
+            let record = record.part(|values| values[at].clone());
+            record.merged_placed(&before[at], &after[at])
+        });
+        let first = std::array::from_fn(|at| merged[at].0.clone());
+        (first, merged.map(|(_, last)| last))
+    }
+
     fn compare(&self, live: &Self::State) -> Comparison {
         let same = || -> Result<bool> {
             let places = Self::places()?;
@@ -148,24 +158,24 @@ impl Kind for FileManager {
             bail!("{program} isn't there, so folders keep opening as they do now");
         }
         for value in self.values()? {
-            value.apply(pc)?;
+            value.write(pc, &value.read(pc)?)?;
         }
         Ok(Outcome::changed())
     }
 
-    fn plan_undo(&self, live: &Self::State, original: &Self::State, applied: &Self::State) -> Undo {
-        Undo::of_parts(plan_values(live, original, applied))
+    fn plan_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Undo {
+        Undo::of_parts(plan_values(live, record))
     }
 
     fn put_back(
         &self,
         pc: &Pc,
         live: &Self::State,
-        original: &Self::State,
-        applied: &Self::State,
+        record: &Record<Self::State>,
     ) -> Result<Outcome> {
-        let plans = plan_values(live, original, applied);
-        for ((place, original), plan) in Self::places()?.iter().zip(original).zip(plans).rev() {
+        let plans = plan_values(live, record);
+        let places = Self::places()?;
+        for ((place, original), plan) in places.iter().zip(&record.original).zip(plans).rev() {
             if plan == Undo::PutBack {
                 original.put_back(&*pc.registry, &place.key, &place.name)?;
             }
@@ -249,14 +259,16 @@ mod tests {
         let manager = FileManager {
             program: "C:\\Arke\\arke.exe".into(),
         };
-        let original = manager.read(&pc).unwrap();
-        assert!(manager.apply(&pc).is_err(), "the program isn't there yet");
+        let mut record = manager.record(&pc, None).unwrap();
+        assert!(
+            manager.apply(&pc, &mut record).is_err(),
+            "the program isn't there yet"
+        );
         assert!(fake.world().registry.is_empty());
         pc.files.write(Path::new(&manager.program), b"").unwrap();
-        assert!(manager.apply(&pc).unwrap().changed);
-        assert!(!manager.apply(&pc).unwrap().changed);
-        let applied = manager.read(&pc).unwrap();
-        manager.undo(&pc, &original, &applied).unwrap();
+        assert!(manager.apply(&pc, &mut record).unwrap().changed);
+        assert!(!manager.apply(&pc, &mut record).unwrap().changed);
+        manager.undo(&pc, &mut record).unwrap();
         assert!(fake.world().registry.is_empty());
     }
 

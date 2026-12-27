@@ -3,10 +3,10 @@ use serde_json::{Value, json};
 use super::*;
 use crate::testing::{FakePc, Random};
 
-struct TestKey(String);
+pub(crate) struct TestKey(pub String);
 
 impl TestKey {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let name = tempfile::Builder::new().rand_bytes(12).tempfile().unwrap();
         let name = name.path().file_name().unwrap().to_string_lossy();
         Self(format!("Software\\nix-win-test\\{}", &name[4..]))
@@ -25,7 +25,9 @@ impl Drop for TestKey {
         use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW, RegDeleteTreeW};
         use windows::core::{HSTRING, w};
         assert!(self.0.starts_with("Software\\nix-win-test\\"));
-        links::delete(&format!("{}\\HKCU\\Software\\Link", self.0));
+        for link in ["Link", "Policies\\Link"] {
+            links::delete(&format!("{}\\HKCU\\Software\\{link}", self.0));
+        }
         // SAFETY: the strings outlive the calls, which only delete below the test key.
         unsafe {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(self.0.as_str()));
@@ -34,7 +36,7 @@ impl Drop for TestKey {
     }
 }
 
-mod links {
+pub(crate) mod links {
     use windows::Wdk::System::Registry::NtDeleteKey;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Registry::{
@@ -134,25 +136,29 @@ fn apply_and_undo(pc: &Pc, seed: u64) {
             .unwrap();
     }
     let original = wanted.read(pc).unwrap();
-    let recorded = serde_json::to_string(&original).unwrap();
-    let original: ValueState = serde_json::from_str(&recorded).unwrap();
-
-    wanted.apply(pc).unwrap();
+    let mut record = wanted.record(pc, None).unwrap();
+    wanted.apply(pc, &mut record).unwrap();
     let applied = wanted.read(pc).unwrap();
     assert_eq!(wanted.compare(&applied), Comparison::Same, "seed {seed}");
-    assert!(!wanted.apply(pc).unwrap().changed, "seed {seed}");
+    assert!(
+        !wanted.apply(pc, &mut record).unwrap().changed,
+        "seed {seed}"
+    );
     assert_eq!(wanted.read(pc).unwrap(), applied, "seed {seed}");
 
-    wanted.undo(pc, &original, &applied).unwrap();
+    let saved = serde_json::to_string(&record).unwrap();
+    let mut record: Record<ValueState> = serde_json::from_str(&saved).unwrap();
+    wanted.undo(pc, &mut record).unwrap();
     assert_eq!(wanted.read(pc).unwrap(), original, "seed {seed}");
-    let again = wanted.undo(pc, &original, &applied).unwrap();
+    let mut record: Record<ValueState> = serde_json::from_str(&saved).unwrap();
+    let again = wanted.undo(pc, &mut record).unwrap();
     assert_eq!(again, Outcome::default(), "seed {seed}");
 
     let by_hand = RawValue::text("by hand");
     pc.registry
         .set(&wanted.key, &wanted.name, &by_hand)
         .unwrap();
-    let left = wanted.undo(pc, &original, &applied).unwrap();
+    let left = wanted.undo(pc, &mut record).unwrap();
     assert!(
         !left.changed && left.changed_by_hand.is_some(),
         "seed {seed}"
@@ -183,7 +189,7 @@ fn undoing_in_any_order_removes_the_keys_that_were_made_and_no_others() {
         let pc = fake.pc();
         let old = value("HKLM\\SOFTWARE\\Deep", "Old", Data::Dword(1));
         if random.chance() {
-            old.apply(&pc).unwrap();
+            old.apply_once(&pc).unwrap();
         }
         let before = fake.world().clone();
         let mut wanted: Vec<RegistryValue> = Vec::new();
@@ -193,14 +199,14 @@ fn undoing_in_any_order_removes_the_keys_that_were_made_and_no_others() {
                 wanted.push(next);
             }
         }
-        let mut originals: Vec<_> = wanted.iter().map(|w| (w, w.read(&pc).unwrap())).collect();
-        for w in &wanted {
-            w.apply(&pc).unwrap();
+        let begin = |w| (w, RegistryValue::record(w, &pc, None).unwrap());
+        let mut records: Vec<_> = wanted.iter().map(begin).collect();
+        for (w, record) in &mut records {
+            w.apply(&pc, record).unwrap();
         }
-        while !originals.is_empty() {
-            let (w, original) = originals.swap_remove(random.below(originals.len()));
-            let applied = w.read(&pc).unwrap();
-            w.undo(&pc, &original, &applied).unwrap();
+        while !records.is_empty() {
+            let (w, mut record) = records.swap_remove(random.below(records.len()));
+            w.undo(&pc, &mut record).unwrap();
         }
         assert_eq!(*fake.world(), before, "seed {seed}");
     }
@@ -211,12 +217,11 @@ fn a_key_that_holds_something_else_stays() {
     let key = TestKey::new();
     let pc = key.pc();
     let wanted = value("HKLM\\SOFTWARE\\New\\Sub", "A", Data::Dword(1));
-    let original = wanted.read(&pc).unwrap();
-    wanted.apply(&pc).unwrap();
+    let mut record = wanted.record(&pc, None).unwrap();
+    wanted.apply(&pc, &mut record).unwrap();
     let new = Key::parse("HKLM\\SOFTWARE\\New").unwrap();
     pc.registry.set(&new, "Other", &RawValue::dword(2)).unwrap();
-    let applied = wanted.read(&pc).unwrap();
-    wanted.undo(&pc, &original, &applied).unwrap();
+    wanted.undo(&pc, &mut record).unwrap();
     assert!(!pc.registry.key_exists(&new.below("Sub")).unwrap());
     assert_eq!(
         pc.registry.get(&new, "Other").unwrap(),
@@ -230,16 +235,14 @@ fn a_value_added_in_a_later_generation_still_removes_the_key() {
     let pc = fake.pc();
     let first = value("HKCU\\Software\\New", "A", Data::Dword(1));
     let second = value("HKCU\\Software\\New", "B", Data::Dword(1));
-    let first_original = first.read(&pc).unwrap();
-    first.apply(&pc).unwrap();
-    let mut second_original = second.read(&pc).unwrap();
-    second_original.inherit_missing_keys(&second.key, &first_original);
-    second.apply(&pc).unwrap();
-    let applied = first.read(&pc).unwrap();
-    first.undo(&pc, &first_original, &applied).unwrap();
+    let mut first_record = first.record(&pc, None).unwrap();
+    first.apply(&pc, &mut first_record).unwrap();
+    let mut second_record = second.record(&pc, None).unwrap();
+    second.inherit_missing_keys(&mut second_record, &first_record);
+    second.apply(&pc, &mut second_record).unwrap();
+    first.undo(&pc, &mut first_record).unwrap();
     assert!(pc.registry.key_exists(&second.key).unwrap());
-    let applied = second.read(&pc).unwrap();
-    second.undo(&pc, &second_original, &applied).unwrap();
+    second.undo(&pc, &mut second_record).unwrap();
     assert!(fake.world().registry.is_empty());
 }
 

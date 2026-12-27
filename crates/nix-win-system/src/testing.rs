@@ -53,11 +53,54 @@ pub struct World {
 
 /// A handle to a [`World`]. Its copies share the world.
 #[derive(Debug, Clone, Default)]
-pub struct FakePc(Arc<Mutex<World>>, Arc<Mutex<Vec<&'static str>>>);
+pub struct FakePc(
+    Arc<Mutex<World>>,
+    Arc<Mutex<Vec<&'static str>>>,
+    Arc<Mutex<Refusal>>,
+);
+
+#[derive(Debug, Default)]
+struct Refusal {
+    after: Option<usize>,
+    for_good: bool,
+    refused: bool,
+}
 
 impl FakePc {
     pub fn world(&self) -> MutexGuard<'_, World> {
         self.0.lock().unwrap()
+    }
+
+    /// Let `writes` more writes through and refuse the one after them, and with `for_good` every
+    /// later one too, as when the process ends there.
+    pub fn refuse_after(&self, writes: usize, for_good: bool) {
+        *self.2.lock().unwrap() = Refusal {
+            after: Some(writes),
+            for_good,
+            refused: false,
+        };
+    }
+
+    /// Let every write through again. Tells whether one was refused.
+    pub fn refuse_none(&self) -> bool {
+        std::mem::take(&mut *self.2.lock().unwrap()).refused
+    }
+
+    fn wrote(&self) -> Result<()> {
+        let mut refusal = self.2.lock().unwrap();
+        match refusal.after {
+            None => return Ok(()),
+            Some(0) => {}
+            Some(left) => {
+                refusal.after = Some(left - 1);
+                return Ok(());
+            }
+        }
+        refusal.refused = true;
+        if !refusal.for_good {
+            refusal.after = None;
+        }
+        anyhow::bail!("this write was refused")
     }
 
     /// The PC to hand to the settings.
@@ -99,6 +142,7 @@ impl Registry for FakePc {
     }
 
     fn set(&self, key: &Key, name: &str, value: &RawValue) -> Result<()> {
+        self.wrote()?;
         let mut world = self.world();
         for made in key.chain() {
             world.registry.entry(id(&made)).or_default();
@@ -112,6 +156,7 @@ impl Registry for FakePc {
     }
 
     fn delete_value(&self, key: &Key, name: &str) -> Result<()> {
+        self.wrote()?;
         if let Some(values) = self.world().registry.get_mut(&id(key)) {
             values.remove(&name.to_lowercase());
         }
@@ -123,6 +168,7 @@ impl Registry for FakePc {
     }
 
     fn delete_key_if_empty(&self, key: &Key) -> Result<()> {
+        self.wrote()?;
         let mut world = self.world();
         let below = format!("{}\\", id(key));
         let has_keys = world.registry.keys().any(|other| other.starts_with(&below));
@@ -177,6 +223,7 @@ impl Files for FakePc {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.wrote()?;
         self.add_folder(path.parent().context("not a file")?);
         let file = (path.to_path_buf(), bytes.to_vec());
         self.world().files.insert(path_id(path), file);
@@ -184,6 +231,7 @@ impl Files for FakePc {
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
+        self.wrote()?;
         self.world().files.remove(&path_id(path));
         Ok(())
     }
@@ -207,6 +255,7 @@ impl Files for FakePc {
     }
 
     fn remove_folder_if_empty(&self, folder: &Path) -> Result<()> {
+        self.wrote()?;
         let mut world = self.world();
         let below = format!("{}\\", path_id(folder));
         let used = world.files.keys().any(|file| file.starts_with(&below))
@@ -253,10 +302,12 @@ impl Services for FakePc {
     }
 
     fn set_start_type(&self, name: &str, start: StartType) -> Result<()> {
+        self.wrote()?;
         self.service(name, |service| service.startup_type = start)
     }
 
     fn set_running(&self, name: &str, running: bool) -> Result<()> {
+        self.wrote()?;
         self.service(name, |service| {
             anyhow::ensure!(
                 !running || service.startup_type != StartType::Disabled,
@@ -274,6 +325,7 @@ impl Features for FakePc {
     }
 
     fn set(&self, name: &str, on: bool) -> Result<bool> {
+        self.wrote()?;
         self.world().features.insert(name.to_lowercase(), on);
         Ok(true)
     }
@@ -285,6 +337,7 @@ impl Tasks for FakePc {
     }
 
     fn register(&self, path: &str, xml: &str) -> Result<()> {
+        self.wrote()?;
         let task = FoundTask {
             enabled: true,
             xml: xml.to_string(),
@@ -294,6 +347,7 @@ impl Tasks for FakePc {
     }
 
     fn set_enabled(&self, path: &str, enabled: bool) -> Result<()> {
+        self.wrote()?;
         let mut world = self.world();
         let task = world.tasks.get_mut(&path.to_lowercase());
         task.context("no such task")?.enabled = enabled;
@@ -301,6 +355,7 @@ impl Tasks for FakePc {
     }
 
     fn delete(&self, path: &str) -> Result<()> {
+        self.wrote()?;
         self.world().tasks.remove(&path.to_lowercase());
         Ok(())
     }
@@ -310,11 +365,13 @@ impl Tasks for FakePc {
     }
 
     fn create_folder(&self, path: &str) -> Result<()> {
+        self.wrote()?;
         self.world().task_folders.insert(path.to_lowercase());
         Ok(())
     }
 
     fn delete_folder_if_empty(&self, path: &str) -> Result<()> {
+        self.wrote()?;
         let mut world = self.world();
         let below = format!("{}\\", path.to_lowercase());
         let used = world.tasks.keys().any(|task| task.starts_with(&below))
@@ -340,6 +397,7 @@ impl Apps for FakePc {
     }
 
     fn remove(&self, full_name: &str) -> Result<()> {
+        self.wrote()?;
         self.world().installed.remove(full_name);
         Ok(())
     }
@@ -349,6 +407,7 @@ impl Apps for FakePc {
     }
 
     fn deprovision(&self, full_name: &str) -> Result<()> {
+        self.wrote()?;
         self.world().provisioned.remove(full_name);
         Ok(())
     }
@@ -360,6 +419,7 @@ impl Power for FakePc {
     }
 
     fn set_hibernate(&self, on: bool) -> Result<()> {
+        self.wrote()?;
         self.world().hibernate = on;
         Ok(())
     }

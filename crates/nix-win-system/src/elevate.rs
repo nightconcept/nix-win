@@ -6,8 +6,8 @@
 //!
 //! 1. It makes a folder that only administrators can write, below Program Files, and copies the
 //!    plan there. The copy has to have the SHA-256 of the command line.
-//! 2. It reads the copy. One operation it doesn't know, or one that `guard` refuses, refuses the
-//!    whole plan before anything has changed.
+//! 2. It reads the copy. One operation it doesn't know, one that `guard` refuses, or one that this
+//!    PC is known to refuse, refuses the whole plan before anything has changed.
 //! 3. It refuses a plan that writes the user's own registry when it runs as someone else.
 //! 4. It runs each operation, goes on after one that fails, and writes each result at once to a
 //!    file in that folder. The program that started it takes only a file that an administrator made.
@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{
@@ -34,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::Pc;
+use crate::record::Record;
 use crate::registry::Hive;
 use crate::setting::{Outcome, Setting};
 use crate::tools::system32;
@@ -45,26 +45,24 @@ pub use guard::check;
 const VERSION: u32 = 1;
 const LARGEST_PLAN: u64 = 64 << 20;
 
-/// Something for the administrator process to do.
+/// Something for the administrator process to do, with the record of the setting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Operation {
-    Apply {
-        setting: Setting,
-    },
-    /// Put back the state that `read` gave before the setting was first applied, if the PC still
-    /// has the one it gave after the last time.
-    Undo {
-        setting: Setting,
-        original: Value,
-        applied: Value,
-    },
+    Apply { setting: Setting, record: Record },
+    Undo { setting: Setting, record: Record },
 }
 
 impl Operation {
     pub fn setting(&self) -> &Setting {
         match self {
-            Self::Apply { setting } | Self::Undo { setting, .. } => setting,
+            Self::Apply { setting, .. } | Self::Undo { setting, .. } => setting,
+        }
+    }
+
+    pub fn record(&self) -> &Record {
+        match self {
+            Self::Apply { record, .. } | Self::Undo { record, .. } => record,
         }
     }
 }
@@ -76,40 +74,22 @@ struct Plan {
     operations: Vec<Operation>,
 }
 
-/// How one operation ended.
+/// How one operation ended, with the record to save.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "camelCase", deny_unknown_fields)]
 pub enum OperationResult {
     Done {
         outcome: Outcome,
-        after: After,
+        record: Record,
     },
-    /// It may have changed a part before it failed, which `after` then shows.
+    /// It may have changed a part before it failed, which the record then tells.
     Failed {
         error: String,
-        after: After,
+        record: Record,
     },
-    /// The administrator process ended before it reported on this one. It may have begun it, so
-    /// read the setting again.
+    /// The administrator process ended before it reported on this one. It may have begun it. Keep
+    /// the record that the operation had: it copes with that.
     Unknown,
-}
-
-/// The state after an operation, to record as the applied one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum After {
-    State(Value),
-    /// It couldn't be read, for this reason.
-    Unreadable(String),
-}
-
-impl After {
-    fn read(setting: &Setting, pc: &Pc) -> Self {
-        match setting.read(pc) {
-            Ok(state) => Self::State(state),
-            Err(error) => Self::Unreadable(format!("{error:#}")),
-        }
-    }
 }
 
 /// How the elevated step ended.
@@ -132,7 +112,7 @@ enum Line {
     },
     Operation {
         index: usize,
-        result: OperationResult,
+        result: Box<OperationResult>,
     },
 }
 
@@ -157,21 +137,15 @@ pub fn run(pc: &Pc, operations: Vec<Operation>, arguments: &[&str]) -> Result<El
 // administrator rights if the PC changed in between.
 fn settled(pc: &Pc, operation: &Operation) -> Option<OperationResult> {
     let live = operation.setting().read(pc).ok()?;
+    let mut record = operation.record().clone();
     let outcome = match operation {
-        Operation::Apply { setting } => setting.nothing_to_apply(&live).ok()??,
-        Operation::Undo {
-            setting,
-            original,
-            applied,
-        } => {
-            let undo = setting.plan_undo(&live, original, applied).ok()?;
+        Operation::Apply { setting, .. } => setting.keep(&live, &mut record).ok()??,
+        Operation::Undo { setting, .. } => {
+            let undo = setting.plan_undo(&live, &record).ok()?;
             setting.nothing_to_undo(&undo)?
         }
     };
-    Some(OperationResult::Done {
-        outcome,
-        after: After::State(live),
-    })
+    Some(OperationResult::Done { outcome, record })
 }
 
 fn run_with(
@@ -238,7 +212,7 @@ fn parse_results(text: &str, sha256: &str, count: usize) -> Result<Vec<Operation
         if let Line::Operation { index, result } = line
             && let Some(slot) = results.get_mut(index)
         {
-            *slot = result;
+            *slot = *result;
         }
     }
     Ok(results)
@@ -334,7 +308,8 @@ fn serve_with(
     };
     let accepted = (|| {
         let plan = accept(job, &run, me)?;
-        Ok((plan, pc(run.folder())?))
+        let pc = pc(run.folder())?;
+        Ok((plan, pc))
     })();
     let (plan, pc) = match accepted {
         Ok(accepted) => accepted,
@@ -351,28 +326,25 @@ fn serve_with(
     })?;
     let (mut all_worked, mut environment_changed) = (true, false);
     for (index, operation) in plan.operations.iter().enumerate() {
-        let (setting, done) = match operation {
-            Operation::Apply { setting } => (setting, setting.apply(&pc)),
-            Operation::Undo {
-                setting,
-                original,
-                applied,
-            } => (setting, setting.undo(&pc, original, applied)),
+        let mut record = operation.record().clone();
+        let done = match operation {
+            Operation::Apply { setting, .. } => setting.apply(&pc, &mut record),
+            Operation::Undo { setting, .. } => setting.undo(&pc, &mut record),
         };
-        let after = After::read(setting, &pc);
         let result = match done {
             Ok(outcome) => {
                 environment_changed |= outcome.environment_changed;
-                OperationResult::Done { outcome, after }
+                OperationResult::Done { outcome, record }
             }
             Err(error) => {
                 all_worked = false;
                 OperationResult::Failed {
                     error: format!("{error:#}"),
-                    after,
+                    record,
                 }
             }
         };
+        let result = Box::new(result);
         report(Line::Operation { index, result })?;
     }
     if environment_changed {

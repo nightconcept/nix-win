@@ -11,6 +11,7 @@ pub(crate) use value::wide_bytes;
 pub use value::{Data, RawValue};
 
 use crate::Pc;
+use crate::record::{Placed, Record};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -140,10 +141,7 @@ pub struct ValueState {
 }
 
 impl ValueState {
-    /// Take over the keys that nix-win made earlier for another value, whose state is `earlier`.
-    /// Use it for a value first applied in a later generation, so that the last one undone removes
-    /// the key, whichever that is.
-    pub fn inherit_missing_keys(&mut self, key: &Key, earlier: &ValueState) {
+    fn inherit_missing_keys(&mut self, key: &Key, earlier: &ValueState) {
         for candidate in key.chain() {
             if earlier.missing_keys.contains(&candidate) && !self.missing_keys.contains(&candidate)
             {
@@ -169,14 +167,16 @@ impl ValueState {
         })
     }
 
-    pub(crate) fn plan_undo(&self, original: &Self, applied: &Self) -> Undo {
+    pub(crate) fn plan_undo(&self, record: &Record<Self>) -> Undo {
+        let (original, applied) = (&record.original, &record.applied);
+        let ours = original != applied;
         let reads_as = |other: &Self| match (&self.value, &other.value) {
             (Some(live), Some(other)) => live.reads_as(other),
             (live, other) => live.is_none() && other.is_none(),
         };
         if self == original || (self.value.is_some() && self.value == original.value) {
             Undo::Nothing
-        } else if self.value == original.value || reads_as(applied) {
+        } else if ours && (self.value == original.value || reads_as(applied)) {
             // With no value in either, there are still the empty keys that nix-win made.
             Undo::PutBack
         } else if reads_as(original) {
@@ -206,6 +206,18 @@ impl ValueState {
     }
 }
 
+impl Placed for ValueState {
+    type Place = Key;
+
+    fn same(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+
+    fn missing(&mut self) -> &mut Vec<Key> {
+        &mut self.missing_keys
+    }
+}
+
 /// A wanted registry value. An empty `name` is the key's default value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -231,6 +243,15 @@ impl RegistryValue {
             &self.name
         };
         format!("{}\\{name}", self.key)
+    }
+
+    pub(crate) fn inherit_missing_keys(
+        &self,
+        record: &mut Record<ValueState>,
+        earlier: &Record<ValueState>,
+    ) {
+        let first = &mut record.original;
+        first.inherit_missing_keys(&self.key, &earlier.original);
     }
 }
 
@@ -299,6 +320,15 @@ impl Kind for RegistryValue {
         recorded.check(&self.key)
     }
 
+    fn merge(
+        &self,
+        record: &Record<ValueState>,
+        before: &ValueState,
+        after: &ValueState,
+    ) -> (ValueState, ValueState) {
+        record.merged_placed(before, after)
+    }
+
     fn compare(&self, live: &ValueState) -> Comparison {
         let wanted = self.value.to_raw();
         let same = match (&live.value, &wanted) {
@@ -324,17 +354,12 @@ impl Kind for RegistryValue {
         Ok(self.done())
     }
 
-    fn plan_undo(&self, live: &ValueState, original: &ValueState, applied: &ValueState) -> Undo {
-        live.plan_undo(original, applied)
+    fn plan_undo(&self, live: &ValueState, record: &Record<ValueState>) -> Undo {
+        live.plan_undo(record)
     }
 
-    fn put_back(
-        &self,
-        pc: &Pc,
-        _: &ValueState,
-        original: &ValueState,
-        _: &ValueState,
-    ) -> Result<Outcome> {
+    fn put_back(&self, pc: &Pc, _: &ValueState, record: &Record<ValueState>) -> Result<Outcome> {
+        let original = &record.original;
         original.put_back(&*pc.registry, &self.key, &self.name)?;
         Ok(self.done())
     }
@@ -350,4 +375,4 @@ impl RegistryValue {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

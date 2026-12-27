@@ -152,14 +152,7 @@ pub fn check(operation: &Operation) -> Result<()> {
         if let Setting::Registry(value) = setting {
             check_registry(value)?;
         }
-        match operation {
-            Operation::Apply { .. } => Ok(()),
-            Operation::Undo {
-                original, applied, ..
-            } => setting
-                .check_state(original)
-                .and_then(|()| setting.check_state(applied)),
-        }
+        setting.check_record(operation.record())
     })()
     .with_context(|| format!("{} can't be done as administrator", setting.target()))
 }

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::feature::on_off;
+use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, Registry};
 use crate::setting::{Comparison, Kind, Outcome};
 use crate::tools::{Tools, succeeded};
@@ -54,8 +55,8 @@ impl Kind for Hibernate {
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, pc: &Pc, _: &bool, original: &bool, _: &bool) -> Result<Outcome> {
-        pc.power.set_hibernate(*original)?;
+    fn put_back(&self, pc: &Pc, _: &bool, record: &Record<bool>) -> Result<Outcome> {
+        pc.power.set_hibernate(record.original)?;
         Ok(Outcome::changed())
     }
 }

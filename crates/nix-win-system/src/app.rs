@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::feature::check_plain_name;
+use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, Registry};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::tools::{Tools, succeeded};
@@ -42,8 +43,8 @@ fn compare(what: &str, live: &[String]) -> Comparison {
     }
 }
 
-fn plan_undo(live: &[String], original: &[String], why: impl FnOnce() -> String) -> Undo {
-    match (live.is_empty(), original.is_empty()) {
+fn plan_undo(live: &[String], record: &Record<Vec<String>>, why: impl FnOnce() -> String) -> Undo {
+    match (live.is_empty(), record.original.is_empty()) {
         (true, false) => Undo::Impossible(why()),
         (false, true) => Undo::ChangedByHand,
         // An app that is back may have another version, and so another full name.
@@ -86,8 +87,8 @@ impl Kind for RemoveApp {
         Ok(Outcome::changed())
     }
 
-    fn plan_undo(&self, live: &Vec<String>, original: &Vec<String>, _: &Vec<String>) -> Undo {
-        plan_undo(live, original, || {
+    fn plan_undo(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> Undo {
+        plan_undo(live, record, || {
             format!(
                 "{} can't be installed again from here; get it from the Store if you want it",
                 self.name
@@ -95,13 +96,7 @@ impl Kind for RemoveApp {
         })
     }
 
-    fn put_back(
-        &self,
-        _: &Pc,
-        _: &Vec<String>,
-        _: &Vec<String>,
-        _: &Vec<String>,
-    ) -> Result<Outcome> {
+    fn put_back(&self, _: &Pc, _: &Vec<String>, _: &Record<Vec<String>>) -> Result<Outcome> {
         Ok(Outcome::default())
     }
 }
@@ -143,19 +138,13 @@ impl Kind for DeprovisionApp {
         Ok(Outcome::changed())
     }
 
-    fn plan_undo(&self, live: &Vec<String>, original: &Vec<String>, _: &Vec<String>) -> Undo {
-        plan_undo(live, original, || {
+    fn plan_undo(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> Undo {
+        plan_undo(live, record, || {
             format!("new users of this PC still won't get {}", self.name)
         })
     }
 
-    fn put_back(
-        &self,
-        _: &Pc,
-        _: &Vec<String>,
-        _: &Vec<String>,
-        _: &Vec<String>,
-    ) -> Result<Outcome> {
+    fn put_back(&self, _: &Pc, _: &Vec<String>, _: &Record<Vec<String>>) -> Result<Outcome> {
         Ok(Outcome::default())
     }
 }
@@ -261,24 +250,23 @@ mod tests {
         let name = "app.a".to_string();
         let (user, new_users) = (RemoveApp { name: name.clone() }, DeprovisionApp { name });
         let pc = fake.pc();
-        let original = user.read(&pc).unwrap();
-        let original_new = new_users.read(&pc).unwrap();
-        assert!(user.apply(&pc).unwrap().changed);
-        assert!(new_users.apply(&pc).unwrap().changed);
-        assert!(!user.apply(&pc).unwrap().changed);
+        let mut record = user.record(&pc, None).unwrap();
+        let mut record_new = new_users.record(&pc, None).unwrap();
+        assert!(user.apply(&pc, &mut record).unwrap().changed);
+        assert!(new_users.apply(&pc, &mut record_new).unwrap().changed);
+        assert!(!user.apply(&pc, &mut record).unwrap().changed);
         assert_eq!(fake.world().installed.len(), 1);
         assert!(fake.world().provisioned.is_empty());
 
-        let none = Vec::new();
-        let undone = user.undo(&pc, &original, &none).unwrap();
+        let undone = user.undo(&pc, &mut record).unwrap();
         assert!(!undone.changed && undone.notes[0].contains("from the Store"));
-        let undone = new_users.undo(&pc, &original_new, &none).unwrap();
+        let undone = new_users.undo(&pc, &mut record_new).unwrap();
         assert!(!undone.changed && undone.notes.len() == 1);
-        assert_eq!(user.undo(&pc, &none, &none).unwrap(), Outcome::default());
+        let mut never_there = user.record(&pc, None).unwrap();
+        let undone = user.undo(&pc, &mut never_there).unwrap();
+        assert_eq!(undone, Outcome::default());
         fake.world().installed.insert("App.A_2_x64__h".into());
-        assert_eq!(
-            user.undo(&pc, &original, &none).unwrap(),
-            Outcome::default()
-        );
+        let undone = user.undo(&pc, &mut record).unwrap();
+        assert_eq!(undone, Outcome::default());
     }
 }
