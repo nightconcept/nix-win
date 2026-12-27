@@ -203,6 +203,8 @@ fn git(folder: &Path, args: &[&str]) -> String {
 struct Pc {
     temp: tempfile::TempDir,
     installed: Vec<(&'static str, &'static str)>,
+    /// The ids winget lists, or none when it fails.
+    winget: Vec<&'static str>,
     ran: RefCell<Vec<String>>,
 }
 
@@ -233,8 +235,20 @@ impl Runner for Pc {
             "winget.exe" if line.contains("--versions") => {
                 answer(0, "Version\n-------\n2.0\n1.0\n".into())
             }
+            "winget.exe" if line.starts_with("export") && !self.winget.is_empty() => {
+                let ids = self.winget.iter();
+                let package = |id| json!({ "PackageIdentifier": id, "Version": "1.0" });
+                let packages: Vec<_> = ids.map(package).collect();
+                let source = json!({ "Packages": packages, "SourceDetails": { "Name": "winget" } });
+                std::fs::write(&cmd.args[2], json!({ "Sources": [source] }).to_string())?;
+                answer(0, String::new())
+            }
+            "winget.exe" if line.starts_with("list") && !self.winget.is_empty() => {
+                answer(0x8A15_0014_u32 as i32, String::new())
+            }
             "npm.cmd" if line.starts_with("ls") => {
-                let packages = json!({ "t3": { "version": "1.0.0" } });
+                let packages =
+                    json!({ "t3": { "version": "1.0.0" }, "since": { "version": "1.0.0" } });
                 answer(0, json!({ "dependencies": packages }).to_string())
             }
             "npm.cmd" if line.contains("tagged") => answer(0, "\"next\"".into()),
@@ -249,6 +263,7 @@ impl Pc {
         let pc = Self {
             temp: tempfile::tempdir().unwrap(),
             installed: installed.to_vec(),
+            winget: Vec::new(),
             ran: RefCell::default(),
         };
         pc.write("scoop/apps/scoop/current/bin/scoop.ps1", "");
@@ -346,16 +361,17 @@ fn a_manager_that_cannot_be_read_does_not_stop_the_others() {
 
     // Everything fails on this PC, and each app is named.
     let said = RefCell::new(Vec::new());
-    let report = pc.with(|packages| {
+    let (record, result) = pc.with(|packages| {
         packages.apply(&changes, &|step| said.borrow_mut().push(step.to_string()))
     });
+    assert_eq!(record, AppRecord::default());
     let said = said.into_inner();
     assert!(
         said.contains(&"scoop: download one 2.0".to_string()),
         "{said:?}"
     );
     assert_eq!(said.last().unwrap(), "npm: update t3 1.0.0 -> 2.0.0");
-    let error = report.into_result().unwrap_err().to_string();
+    let error = result.unwrap_err().to_string();
     for part in [told[0], "scoop: one: ", "scoop: old: ", "npm: t3: "] {
         assert!(error.contains(part), "{part} in {error}");
     }
@@ -386,50 +402,82 @@ fn a_dry_run_reports_what_a_stopped_run_left_and_apply_undoes_it() {
     assert_eq!(read("home/.config/scoop/config.json"), config);
     assert!(pc.path(backup).exists());
 
-    let report = pc.with(|packages| packages.apply(&changes, &|_| {}));
-    assert_eq!(report.problems, []);
+    let (record, result) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+    result.unwrap();
+    assert_eq!(record, AppRecord::default());
     assert_eq!(read("home/.config/scoop/config.json"), r#"{"proxy":"p"}"#);
     assert!(!pc.path(backup).exists());
 }
 
+fn added(apps: &[(&str, &str)]) -> AppRecord {
+    serde_json::from_value(json!({ "added": apps, "removed": [] })).unwrap()
+}
+
 #[test]
-fn a_rollback_removes_only_what_was_added_since() {
-    let pc = Pc::new(&[("one", "2.0"), ("added", "1.0"), ("by-hand", "1.0")]).with_npm();
-    let older = pc.scoop("none", &["main/one"]);
-    let mut newer = pc.scoop("zap", &["main/one", "main/added"]);
-    newer.push(npm_settings(None));
-    newer.push(npm_app("t3", Some("1.0.0")));
-    newer.push(npm_app("never-installed", Some("1.0.0")));
-    let lines = |goal| {
-        let mut lines = pc.compare(&older, goal).lines();
-        lines.remove(0);
+fn a_rollback_removes_only_what_nix_win_installed_since() {
+    let mut pc = Pc::new(&[
+        ("one", "2.0"),
+        ("adopted", "1.0"),
+        ("since", "1.0"),
+        ("need", "1.0"),
+        ("by-hand", "1.0"),
+    ])
+    .with_npm();
+    pc.winget = vec!["A.Adopted", "A.Since", "A.ByHand", "A.Unwanted"];
+    let since = [
+        added(&[("scoop", "one"), ("scoop", "since"), ("scoop", "need")]),
+        added(&[("winget", "a.since"), ("npm", "since"), ("npm", "gone")]),
+    ];
+    let goal = Goal::Rollback { since: &since };
+    let gone = [
+        "scoop: uninstall need",
+        "scoop: uninstall since",
+        "winget: uninstall A.Since",
+        "npm: uninstall since",
+    ];
+
+    // The strictest cleanup there is, and an app that has to be absent.
+    let mut older = pc.scoop("zap", &["main/one"]);
+    let mut settings = winget_settings(&["A.Unwanted"]);
+    settings.value["settings"]["cleanup"] = "uninstall".into();
+    older.extend([settings, winget_app("A.Kept", "msstore", None, false)]);
+    let mut settings = npm_settings(None);
+    settings.value["settings"]["cleanup"] = "uninstall".into();
+    older.extend([settings, npm_app("kept", Some("2.0.0"))]);
+    let changes = pc.compare(&older, goal);
+    let removals = |changes: &Changes| {
+        let mut lines = changes.lines();
+        lines.retain(|line| line.contains("uninstall") || line.contains("delete"));
         lines
     };
-    assert_eq!(lines(Goal::Switch), [""; 0]);
-    let from = &wanted(&newer);
-    let gone = ["scoop: uninstall added", "npm: uninstall t3"];
-    assert_eq!(lines(Goal::Rollback { from }), gone);
+    assert_eq!(removals(&changes), gone);
 
-    // A generation without any manager still loses what came after it.
-    let changes = pc.compare(&[], Goal::Rollback { from });
-    let lines = changes.lines();
-    assert!(
-        lines.contains(&"scoop: uninstall one".to_string()),
-        "{lines:?}"
+    // Older generations that enable no manager, or none of what is there.
+    let mut all = gone.to_vec();
+    all.insert(1, "scoop: uninstall one");
+    let changes = pc.compare(&[], goal);
+    assert_eq!(removals(&changes), all);
+    assert_eq!(changes.lines().len(), 5);
+    assert_eq!(problems(&changes), [""; 0]);
+    let changes = pc.compare(&[], Goal::Rollback { since: &[] });
+    assert_eq!(changes.lines(), [""; 0]);
+    let changes = pc.compare(&older, Goal::Rollback { since: &[] });
+    assert_eq!(removals(&changes), [""; 0]);
+}
+
+#[test]
+fn npm_packages_go_before_the_node_that_brought_npm() {
+    let pc = Pc::new(&[("nodejs", "2.0")]);
+    pc.write("scoop/apps/nodejs/current/npm.cmd", "");
+    let since = [added(&[("scoop", "nodejs"), ("npm", "since")])];
+    let changes = pc.compare(&[], Goal::Rollback { since: &since });
+    let said = RefCell::new(Vec::new());
+    let say = |step: &str| said.borrow_mut().push(step.to_string());
+    let _ = pc.with(|packages| packages.apply(&changes, &say));
+    assert_eq!(
+        said.into_inner(),
+        ["npm: uninstall since", "scoop: uninstall nodejs"]
     );
-    assert!(!lines.iter().any(|line| line.contains("by-hand")));
-
-    let winget = [
-        winget_settings(&["A.Bad"]),
-        winget_app("A.Kept", "winget", Some("1.0"), false),
-    ];
-    let more = [
-        &winget[..],
-        &[winget_app("A.New", "winget", Some("1.0"), false)],
-    ]
-    .concat();
-    let back = wanted(&winget).after(&wanted(&more));
-    assert_eq!(back.winget.unwrap().absent, ["A.Bad", "A.New"]);
 }
 
 #[test]
@@ -448,7 +496,11 @@ fn npm_can_come_with_the_same_switch() {
 
     // What Scoop's install would leave.
     pc.write("scoop/apps/nodejs/current/npm.cmd", "");
-    pc.with(|packages| packages.apply(&changes, &|_| {}));
+    assert_eq!(changes.expected(), added(&[("scoop", "nodejs")]));
+    let (record, result) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+    assert!(result.is_err());
+    // It turns out that t3 was there already.
+    assert_eq!(record, added(&[("scoop", "nodejs")]));
     let ran = pc.ran.borrow();
     let installs = ran
         .iter()

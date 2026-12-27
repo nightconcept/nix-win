@@ -6,9 +6,12 @@
 //! 1. [`Wanted::of_plan`] takes what a plan declares.
 //! 2. [`Packages::compare`] reads the PC and gives the [`Changes`], for a switch or a rollback. A dry run
 //!    ends here.
-//! 3. [`Packages::apply`] carries them out. Call it without changes too: it also cleans up what a killed
-//!    run left. Its report has every app that isn't as declared, and `Report::into_result` makes that one
-//!    error.
+//! 3. Keep [`Changes::expected`] with the new generation, for when the run is killed.
+//! 4. [`Packages::apply`] carries them out. Call it without changes too: it also cleans up what a killed
+//!    run left. Keep the [`AppRecord`] it gives in place of the expected one, also when it gives an error.
+//!
+//! A generation can be applied more than once, and each time adds a record. A rollback needs all that were
+//! made since the older generation was the current one.
 //!
 //! [`Applier`]: crate::kinds::Applier
 
@@ -27,6 +30,7 @@ use nix_win_packages::{
 
 use crate::run_lock::RunLock;
 
+pub use nix_win_packages::AppRecord;
 pub use versions::Updated;
 pub use wanted::Wanted;
 
@@ -42,10 +46,11 @@ const NODE: [&str; 2] = ["nodejs", "nodejs-lts"];
 #[derive(Debug, Clone, Copy)]
 pub enum Goal<'a> {
     Switch,
-    /// Go back from the generation that wanted `from`. Apps that only `from` declares are uninstalled
-    /// whatever cleanup is, and no app's data is deleted.
+    /// Go back to an older generation. `since` has the record of each `apply` after it, oldest first. Of
+    /// the apps that generation doesn't declare, those that nix-win installed since are uninstalled, and
+    /// all others stay, whatever cleanup is. No app's data is deleted.
     Rollback {
-        from: &'a Wanted,
+        since: &'a [AppRecord],
     },
 }
 
@@ -79,6 +84,29 @@ impl Changes {
 
     pub fn has_changes(&self) -> bool {
         self.plans().any(Plan::has_changes)
+    }
+
+    /// What to keep with the generation while `apply` runs. The record that `apply` gives replaces it.
+    pub fn expected(&self) -> AppRecord {
+        let mut record = AppRecord::default();
+        let scoop = self.scoop.as_ref().map(scoop::Plan::expected);
+        let winget = self.winget.as_ref().map(|plan| plan.expected());
+        // What an npm that isn't here yet will find is unknown.
+        let npm = self.npm.as_ref().filter(|_| self.npm_later.is_none());
+        let npm = npm.map(|plan| plan.expected());
+        for apps in [scoop, winget, npm].into_iter().flatten() {
+            record.merge(apps);
+        }
+        record
+    }
+
+    /// Whether npm goes with the Node that Scoop uninstalls.
+    fn loses_npm(&self) -> bool {
+        let is_node = |change: &&Change| NODE.contains(&change.name.to_ascii_lowercase().as_str());
+        let changes = self.scoop.iter().flat_map(|plan| &plan.changes);
+        let mut node = changes.filter(is_node).filter(|change| change.is_change());
+        let first = node.next().map(|change| &change.action);
+        first == Some(&Action::Uninstall) && node.all(|change| change.action == Action::Uninstall)
     }
 
     /// One line for each change, and for each app that is left alone for a reason worth knowing.
@@ -132,7 +160,7 @@ impl<'a> Packages<'a> {
     pub fn compare(&self, wanted: &Wanted, goal: Goal) -> Changes {
         let (wanted, activation) = match goal {
             Goal::Switch => (wanted.clone(), Activation::Switch),
-            Goal::Rollback { from } => (wanted.after(from), Activation::Rollback),
+            Goal::Rollback { since } => (wanted.clone().going_back(since), Activation::Rollback),
         };
         let mut changes = Changes {
             private_hosts: wanted.private_hosts.clone(),
@@ -169,13 +197,18 @@ impl<'a> Packages<'a> {
         changes
     }
 
-    /// Carry out the changes, and `say` each step before it starts. What fails is in the report, and
-    /// doesn't stop the rest.
-    pub fn apply(&self, changes: &Changes, say: &dyn Fn(&str)) -> Report {
+    /// Carry out the changes, and `say` each step before it starts. What fails doesn't stop the rest, and
+    /// the error names every app that isn't as declared. The record is what happened all the same: keep it
+    /// with the generation before you look at the error.
+    pub fn apply(&self, changes: &Changes, say: &dyn Fn(&str)) -> (AppRecord, Result<()>) {
         let mut report = Report {
             problems: changes.unread.clone(),
             ..Report::default()
         };
+        let npm_first = changes.loses_npm();
+        if npm_first {
+            report.merge(self.apply_npm(changes, say));
+        }
         if let Some(plan) = &changes.scoop {
             match self.scoop(&changes.private_hosts) {
                 Ok(scoop) => report.merge(scoop.apply(plan, say)),
@@ -185,6 +218,14 @@ impl<'a> Packages<'a> {
         if let Some(plan) = &changes.winget {
             report.merge(self.winget().apply(plan, say));
         }
+        if !npm_first {
+            report.merge(self.apply_npm(changes, say));
+        }
+        let outcome = report.outcome();
+        (report.apps, outcome)
+    }
+
+    fn apply_npm(&self, changes: &Changes, say: &dyn Fn(&str)) -> Report {
         let npm = match &changes.npm_later {
             Some(desired) => self.compare_npm(desired).map(Some),
             None => Ok(None),
@@ -195,10 +236,12 @@ impl<'a> Packages<'a> {
                 .transpose()
         });
         match applied {
-            Ok(applied) => report.merge(applied.unwrap_or_default()),
-            Err(e) => report.problems.push(unusable(Manager::Npm, &e)),
+            Ok(applied) => applied.unwrap_or_default(),
+            Err(e) => Report {
+                problems: vec![unusable(Manager::Npm, &e)],
+                ..Report::default()
+            },
         }
-        report
     }
 
     fn compare_npm(&self, desired: &npm::Desired) -> Result<npm::Plan> {

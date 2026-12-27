@@ -361,8 +361,8 @@ impl Npm<'_> {
     }
 
     /// Carry out a plan, and `say` each change before it starts. One package that fails doesn't stop the
-    /// others. npm's list is read again at the
-    /// end, and a package that is not as the plan wants it there is a problem.
+    /// others. npm's list is read again at the end, and a package that is not as the plan wants it there
+    /// is a problem.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan);
         let changes = plan.changes.iter().filter(|change| change.is_change());
@@ -377,6 +377,15 @@ impl Npm<'_> {
         }
         let now = self.read();
         for (change, result) in results {
+            let is_there = match &now {
+                Ok(now) => now.packages.iter().any(|p| p.name == change.name),
+                Err(_) => match change.action {
+                    Action::Install { .. } => result.is_ok(),
+                    Action::Uninstall => result.is_err(),
+                    _ => true,
+                },
+            };
+            report.apps.note(change, is_there);
             let result = result.and_then(|()| match &now {
                 Ok(now) => expect_changed(change, now),
                 Err(error) => bail!("npm said it worked, but can't confirm it: {error:#}"),
@@ -547,7 +556,7 @@ mod tests {
             let report = npm(&runner).apply(plan, &|_| {});
             assert_eq!(report.done.len() + report.problems.len(), 1);
             report
-                .into_result()
+                .outcome()
                 .err()
                 .map_or(String::new(), |e| e.to_string())
         };
@@ -655,9 +664,42 @@ mod tests {
         );
         assert_eq!(report.done.len(), 3);
         assert_eq!(
-            report.into_result().unwrap_err().to_string(),
+            report.outcome().unwrap_err().to_string(),
             "npm: bad: npm install failed: npm error 404 Not Found - GET https://h/bad"
         );
+    }
+
+    #[test]
+    fn the_record_has_every_package_that_came_or_went() {
+        let wanted = [("came", "1.0.0"), ("odd", "1.0.0"), ("bad", "1.0.0")];
+        let now = r#"{"dependencies":{"came":{"version":"1.0.0"},"odd":{"version":"0.9.0"},
+                      "extra":{"version":"1.0.0"}}}"#;
+        let observed = Observed {
+            packages: ["gone", "extra"]
+                .map(|name| Installed {
+                    name: name.into(),
+                    version: Some("1.0.0".into()),
+                    linked: false,
+                })
+                .into(),
+            ..Observed::default()
+        };
+        let plan = compare(&desired(&wanted, Cleanup::Uninstall), &observed).unwrap();
+        let record = |list: Output| {
+            let runner = Fake::new(move |cmd| match cmd.args[2].as_str() {
+                "--depth=0" => list.clone(),
+                "bad@1.0.0" | "extra" => exit(1, "npm error"),
+                _ => ok(""),
+            });
+            let report = npm(&runner).apply(&plan, &|_| {});
+            assert!(report.outcome().is_err());
+            serde_json::to_value(report.apps).unwrap()
+        };
+        let whole = serde_json::json!({
+            "added": [["npm", "came"], ["npm", "odd"]], "removed": [["npm", "gone"]],
+        });
+        assert_eq!(record(ok(now)), whole);
+        assert_eq!(record(exit(1, "offline")), whole);
     }
 
     #[test]

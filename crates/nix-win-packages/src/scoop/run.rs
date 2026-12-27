@@ -51,11 +51,27 @@ impl Scoop<'_> {
             }
         };
         self.change_all(plan, say, &mut report);
+        self.record_apps(plan, &mut report);
         if let Err(error) = paused.end(&self.setup.config) {
             let error = error.context("Scoop's config is not as it was");
             report.problem(SCOOP, "config", &error);
         }
         report
+    }
+
+    /// From the disk, since a change that failed can still have brought an app or taken it away.
+    fn record_apps(&self, plan: &Plan, report: &mut Report) {
+        for change in &plan.changes {
+            if matches!(change.action, Action::Pin { .. } | Action::Leave { .. }) {
+                continue;
+            }
+            let was_there = plan.observed.installed(&change.name).is_some();
+            match (was_there, self.setup.app_dir(&change.name).exists()) {
+                (false, true) => report.apps.add(change),
+                (true, false) => report.apps.remove(change),
+                _ => {}
+            }
+        }
     }
 
     fn change_all(&self, plan: &Plan, say: &dyn Fn(&str), report: &mut Report) {
@@ -666,6 +682,51 @@ mod tests {
                 "scoop: lib: it is not installed, not at 2.0: ERROR broken script",
                 "scoop: app: it is left as it is, because it needs lib, which failed",
             ]
+        );
+    }
+
+    #[test]
+    fn the_record_has_every_app_that_came_or_went() {
+        let mut world = World::new();
+        world.bucket("main", REV);
+        world.offer("main", "app", &["lib"]);
+        for name in ["lib", "half", "none", "late", "moved"] {
+            world.offer("main", name, &[]);
+        }
+        for name in ["app", "half", "none", "late", "moved"] {
+            world.declare("main", name);
+        }
+        world.install("main", "extra", "1.0", Some(&[]));
+        world.install("other", "moved", "1.0", Some(&[]));
+        // An install by hand that never finished.
+        world.install("main", "late", "1.0", Some(&[]));
+        world.observed.apps[2].failed = true;
+        world.gone = vec!["none"];
+        let (works, half) = (world.runner(), world.path("scoop/apps/half"));
+        let runner = Fake::new(move |cmd| match asked(cmd) {
+            ("install", "main/half") => {
+                std::fs::create_dir_all(&half).unwrap();
+                ok("ERROR broken script")
+            }
+            ("install", "main/moved") => ok("ERROR broken script"),
+            _ => crate::Runner::run(&works, cmd).unwrap(),
+        });
+        let json = |record| serde_json::to_value::<crate::AppRecord>(record).unwrap();
+        assert_eq!(
+            json(world.plan().expected()),
+            serde_json::json!({
+                "added": [["scoop", "app"], ["scoop", "half"], ["scoop", "lib"], ["scoop", "none"]],
+                "removed": [["scoop", "extra"]],
+            })
+        );
+        let report = world.apply(&runner);
+        assert!(report.outcome().is_err());
+        assert_eq!(
+            json(report.apps),
+            serde_json::json!({
+                "added": [["scoop", "app"], ["scoop", "half"], ["scoop", "lib"]],
+                "removed": [["scoop", "extra"], ["scoop", "moved"]],
+            })
         );
     }
 

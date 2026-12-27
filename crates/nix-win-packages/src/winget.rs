@@ -320,6 +320,14 @@ fn parse_versions(output: &str) -> Vec<String> {
         .collect()
 }
 
+fn wanted_version(change: &Change) -> Result<Option<&str>> {
+    match &change.action {
+        Action::Install { version, .. } => Ok(version.as_deref()),
+        Action::Update { to, .. } | Action::Downgrade { to, .. } => Ok(Some(to)),
+        other => bail!("winget can't do {other:?}"),
+    }
+}
+
 /// Reads and changes winget packages.
 pub struct Winget<'a> {
     pub runner: &'a dyn Runner,
@@ -454,33 +462,44 @@ impl Winget<'_> {
         Ok(versions)
     }
 
-    /// Carry out a plan, and `say` each change before it starts. One package that fails doesn't stop the others. winget is asked for the version
-    /// after each change, and one that is missing, unknown or not the wanted one is a problem.
+    /// Carry out a plan, and `say` each change before it starts. One package that fails doesn't stop the
+    /// others. winget is asked for the version after each change, and one that is missing, unknown or not
+    /// the wanted one is a problem.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan);
         for change in plan.changes.iter().filter(|change| change.is_change()) {
             say(&change.to_string());
-            report.record(change, self.apply_one(change));
+            let ran = self.change(change);
+            let worked = ran.is_ok();
+            // A restart finishes it, whatever winget lists until then.
+            let is_sure = matches!(ran, Ok(restart) if !restart.is_empty());
+            let result = ran.and_then(|restart| self.confirm(change, restart));
+            let expected = match change.action {
+                Action::Install { .. } => worked,
+                Action::Uninstall => !worked,
+                _ => true,
+            };
+            let is_there = if result.is_ok() || is_sure {
+                expected
+            } else {
+                let now = self.version_now(&change.name);
+                now.map_or(expected, |version| version.is_some())
+            };
+            report.apps.note(change, is_there);
+            report.record(change, result);
         }
         report
     }
 
-    fn apply_one(&self, change: &Change) -> Result<()> {
+    /// Gives what to add to a message when Windows has to restart first.
+    fn change(&self, change: &Change) -> Result<&'static str> {
         let id = change.name.as_str();
         let mut args = Vec::new();
-        let wanted = match &change.action {
-            Action::Install { version, .. } => version.as_deref(),
-            Action::Update { to, .. } | Action::Downgrade { to, .. } => Some(to.as_str()),
-            Action::Uninstall => {
-                args.extend(["uninstall", "--id", id, "--exact", "--silent"]);
-                let restart = self.finish(&args, "winget uninstall")?;
-                if self.version_now(id)?.is_some() {
-                    bail!("winget said it worked, but it is still installed{restart}");
-                }
-                return Ok(());
-            }
-            other => bail!("winget can't do {other:?}"),
-        };
+        if change.action == Action::Uninstall {
+            args.extend(["uninstall", "--id", id, "--exact", "--silent"]);
+            return self.finish(&args, "winget uninstall");
+        }
+        let wanted = wanted_version(change)?;
         args.extend(["install", "--id", id, "--exact", "--silent"]);
         args.push("--accept-package-agreements");
         args.extend(change.source.iter().flat_map(|source| ["--source", source]));
@@ -488,8 +507,18 @@ impl Winget<'_> {
         if matches!(change.action, Action::Downgrade { .. }) {
             args.push("--force");
         }
-        let restart = self.finish(&args, "winget install")?;
-        match (self.version_now(id)?, wanted) {
+        self.finish(&args, "winget install")
+    }
+
+    fn confirm(&self, change: &Change, restart: &str) -> Result<()> {
+        let now = self.version_now(&change.name)?;
+        if change.action == Action::Uninstall {
+            if now.is_some() {
+                bail!("winget said it worked, but it is still installed{restart}");
+            }
+            return Ok(());
+        }
+        match (now, wanted_version(change)?) {
             (None, _) => bail!("winget said it worked, but it is not installed{restart}"),
             (Some(None), Some(wanted)) => bail!(
                 "winget said it worked, but can't tell its version, so it may not be \
@@ -817,13 +846,53 @@ mod tests {
             "winget uninstall --id A.Bad --exact --silent {end}"
         )));
         assert_eq!(report.done.len(), 2);
-        let error = report.into_result().unwrap_err().to_string();
+        let error = report.outcome().unwrap_err().to_string();
         assert_eq!(
             error,
             "winget: A.Gone: winget install failed (0x8a150014): No version found matching: 1.0\n\
              winget: A.Restart: winget said it worked, but it is not installed; Windows must \
              restart to finish it\n\
              winget: A.Stuck: winget said it worked, but it is at 0.9, not at 1.0"
+        );
+    }
+
+    #[test]
+    fn the_record_has_every_package_that_came_or_went() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = Fake::new(|cmd| match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
+            ("install", "A.Restart") => exit(NEEDS_RESTART, ""),
+            ("install", "A.Failed" | "A.Broken" | "A.Lost") => exit(1, "error"),
+            ("list", "A.Came") => ok("Name Id Version\n---\nCame A.Came 1.0\n"),
+            ("list", "A.Broken") => ok("Name Id Version\n---\nBroken A.Broken 0.9\n"),
+            ("list", _) => exit(NOT_FOUND, ""),
+            _ => exporting_nothing(cmd),
+        });
+        let ids = [
+            "A.Came",
+            "A.Restart",
+            "A.Failed",
+            "A.Broken",
+            "A.Lost",
+            "A.Lied",
+        ];
+        let desired = Desired {
+            packages: ids.map(|id| package(id, Some("1.0"))).into(),
+            absent: vec!["a.bad".into()],
+            ..Desired::default()
+        };
+        let packages = vec![
+            installed("A.Bad", Some("1")),
+            installed("A.Lost", Some("0.1")),
+        ];
+        let plan = compare(&desired, &Observed { packages }).unwrap();
+        let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
+        assert!(report.outcome().is_err());
+        assert_eq!(
+            serde_json::to_value(&report.apps).unwrap(),
+            serde_json::json!({
+                "added": [["winget", "a.broken"], ["winget", "a.came"], ["winget", "a.restart"]],
+                "removed": [["winget", "a.bad"], ["winget", "a.lost"]],
+            })
         );
     }
 
@@ -851,7 +920,7 @@ mod tests {
             let plan = compare(desired, &Observed { packages }).unwrap();
             let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
             assert_eq!(report.done.len() + report.problems.len(), 1);
-            let error = report.into_result().err();
+            let error = report.outcome().err();
             error.map_or(String::new(), |error| error.to_string())
         };
         let newer = [installed("A.App", Some("3.0"))];

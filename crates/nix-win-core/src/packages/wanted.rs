@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use nix_win_packages::scoop::PrivateHost;
-use nix_win_packages::{npm, scoop, winget};
+use nix_win_packages::{AppRecord, Manager, npm, scoop, winget};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -313,39 +313,35 @@ impl Wanted {
         [scoop, winget, npm].into_iter().flatten().collect()
     }
 
-    /// The same, and without the apps that only `newer` declares, whatever cleanup is.
-    pub(super) fn after(&self, newer: &Self) -> Self {
-        let mut wanted = self.clone();
-        if let Some(newer) = &newer.scoop {
-            let desired = wanted.scoop.get_or_insert_with(|| scoop::Desired {
-                buckets: newer.buckets.clone(),
-                ..scoop::Desired::default()
-            });
-            let stays = |name: &str| {
-                let mut apps = desired.apps.iter();
-                apps.any(|app| app.name.eq_ignore_ascii_case(name))
-            };
-            let names = newer.apps.iter().map(|app| app.name.clone());
-            desired.retired = names.filter(|name| !stays(name)).collect();
+    /// The same for a rollback: the only apps to remove are those that nix-win installed `since`.
+    pub(super) fn going_back(mut self, since: &[AppRecord]) -> Self {
+        let retired = |manager, declared: Vec<&str>| {
+            let mut names = AppRecord::added_since(since, manager);
+            names.retain(|name| !declared.iter().any(|kept| kept.eq_ignore_ascii_case(name)));
+            names
+        };
+        let apps = self.scoop.iter().flat_map(|desired| &desired.apps);
+        let names = retired(Manager::Scoop, apps.map(|app| app.name.as_str()).collect());
+        if self.scoop.is_some() || !names.is_empty() {
+            let desired = self.scoop.get_or_insert_default();
+            desired.cleanup = scoop::Cleanup::None;
+            desired.retired = names;
         }
-        if let Some(newer) = &newer.winget {
-            let desired = wanted.winget.get_or_insert_default();
-            for id in newer.packages.iter().map(|package| &package.id) {
-                let mut kept = desired.packages.iter().map(|package| &package.id);
-                if !kept.any(|kept| kept.eq_ignore_ascii_case(id)) {
-                    desired.absent.push(id.clone());
-                }
-            }
+        let packages = self.winget.iter().flat_map(|desired| &desired.packages);
+        let ids = retired(Manager::Winget, packages.map(|p| p.id.as_str()).collect());
+        if self.winget.is_some() || !ids.is_empty() {
+            let desired = self.winget.get_or_insert_default();
+            desired.cleanup = winget::Cleanup::None;
+            desired.absent = ids;
         }
-        if let Some(newer) = &newer.npm {
-            let desired = wanted.npm.get_or_insert_default();
-            for name in newer.packages.iter().map(|package| &package.name) {
-                if !desired.packages.iter().any(|kept| kept.name == *name) {
-                    desired.retired.push(name.clone());
-                }
-            }
+        let packages = self.npm.iter().flat_map(|desired| &desired.packages);
+        let names = retired(Manager::Npm, packages.map(|p| p.name.as_str()).collect());
+        if self.npm.is_some() || !names.is_empty() {
+            let desired = self.npm.get_or_insert_default();
+            desired.cleanup = npm::Cleanup::None;
+            desired.retired = names;
         }
-        wanted
+        self
     }
 }
 

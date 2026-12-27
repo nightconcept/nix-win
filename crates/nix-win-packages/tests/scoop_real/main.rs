@@ -550,7 +550,7 @@ fn a_private_download_leaves_no_token_and_local_work_is_refused() {
         let refused = |wanted: &Desired, reason: &str| {
             let report = apply(sandbox, wanted, Activation::Switch);
             assert!(report.done.is_empty());
-            let error = report.into_result().unwrap_err().to_string();
+            let error = report.outcome().unwrap_err().to_string();
             assert!(
                 error.contains("bucket main") && error.contains(reason),
                 "{error}"

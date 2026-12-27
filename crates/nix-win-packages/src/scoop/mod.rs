@@ -37,7 +37,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::{clean, redact};
-use crate::{Cmd, Runner};
+use crate::{AppRecord, Change, Cmd, Runner};
 
 pub use cache::Architecture;
 pub use compare::compare;
@@ -227,6 +227,18 @@ impl Deref for Plan {
 
     fn deref(&self) -> &crate::Plan {
         &self.plan
+    }
+}
+
+impl Plan {
+    /// As [`crate::Plan::expected`], without the apps whose unfinished install was there already.
+    pub fn expected(&self) -> AppRecord {
+        let mut record = self.plan.expected();
+        let was_there = |change: &&Change| self.observed.installed(&change.name).is_some();
+        for change in self.plan.changes.iter().filter(was_there) {
+            record.forget_added(change);
+        }
+        record
     }
 }
 
