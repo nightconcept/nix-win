@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,7 @@ pub struct Installed {
     /// `None` when winget can't tell, or knows only a limit such as `< 2.0`.
     pub version: Option<String>,
     pub source: String,
-    /// Looked up only for a package that cleanup would remove.
+    /// Looked up only for a package that may be removed.
     pub origin: Origin,
 }
 
@@ -165,6 +165,15 @@ impl Desired {
             && !packages.any(|package| package.id.eq_ignore_ascii_case(id))
     }
 
+    fn is_absent(&self, id: &str) -> bool {
+        let mut absent = self.absent.iter();
+        absent.any(|absent| absent.eq_ignore_ascii_case(id))
+    }
+
+    fn may_remove(&self, id: &str) -> bool {
+        self.is_absent(id) || self.cleans_up(id)
+    }
+
     /// Refuse ids and versions that are malformed or contradict each other.
     pub fn validate(&self) -> Result<()> {
         clean(self.check())
@@ -198,8 +207,9 @@ impl Desired {
     }
 }
 
-/// What to change so that `observed` becomes `desired`. With no package declared, or one whose installed
-/// version winget can't tell, only `absent` ones are removed.
+/// What to change so that `observed` becomes `desired`. With no package declared, only `absent` ones are
+/// removed. Nothing is while winget can't tell the version of a declared package, and no package is whose
+/// own version or origin is unknown.
 pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     desired.validate()?;
     let mut plan = crate::Plan::default();
@@ -229,46 +239,57 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
             plan.push(WINGET, &package.id, Some(&package.source), action);
         }
     }
+    const UNDECLARED: &str = "undeclared packages";
+    let cleans_up = desired.cleanup == Cleanup::Uninstall;
+    let mut would_remove = cleans_up && !desired.packages.is_empty();
+    let mut unversioned = Vec::new();
     let mut unplaced = Vec::new();
     for installed in &observed.packages {
-        let is = |id: &String| id.eq_ignore_ascii_case(&installed.id);
-        let action = if let Some(why) = desired.left.get(&installed.id.to_lowercase()) {
+        let id = installed.id.as_str();
+        let action = if let Some(why) = desired.left.get(&id.to_lowercase()) {
             Action::Leave { why: why.clone() }
-        } else if desired.absent.iter().any(is) {
-            Action::Uninstall
-        } else if !desired.cleans_up(&installed.id) || unknown.is_some() {
+        } else if !desired.may_remove(id) {
+            continue;
+        } else if unknown.is_some() {
+            would_remove = true;
             continue;
         } else {
-            let why = match installed.origin {
-                _ if is_shared(&installed.id) => "Windows or other apps need it",
-                Origin::Scoop => "Scoop installed it",
-                Origin::MaybeScoop => "Scoop has an app of that name, which may be this one",
-                Origin::Unknown => {
-                    unplaced.push(installed.id.as_str());
+            let why = match (&installed.version, installed.origin) {
+                _ if is_shared(id) && !desired.is_absent(id) => "Windows or other apps need it",
+                (_, Origin::Scoop) => "Scoop installed it",
+                (_, Origin::MaybeScoop) => "Scoop has an app of that name, which may be this one",
+                (None, _) => {
+                    unversioned.push(id);
                     continue;
                 }
-                Origin::Other => "",
+                (_, Origin::Unknown) => {
+                    unplaced.push(id);
+                    continue;
+                }
+                (Some(_), Origin::Other) => "",
             };
             match why {
                 "" => Action::Uninstall,
                 why => Action::Leave { why: why.into() },
             }
         };
-        plan.push(WINGET, &installed.id, Some(&installed.source), action);
+        plan.push(WINGET, id, Some(&installed.source), action);
     }
-    if !unplaced.is_empty() {
-        let message = format!(
-            "{} stay, because it is unknown if Scoop installed them",
-            unplaced.join(", ")
-        );
-        plan.problem(WINGET, "undeclared packages", message);
+    for (ids, why) in [
+        (unversioned, "winget can't tell their versions"),
+        (unplaced, "it is unknown if Scoop installed them"),
+    ] {
+        if !ids.is_empty() {
+            let message = format!("{} stay, because {why}", ids.join(", "));
+            plan.problem(WINGET, UNDECLARED, message);
+        }
     }
-    if desired.cleanup == Cleanup::Uninstall && desired.packages.is_empty() {
+    if cleans_up && desired.packages.is_empty() {
         let why = "no packages are declared, so none are removed".into();
-        plan.push(WINGET, "undeclared packages", None, Action::Leave { why });
-    } else if let (Cleanup::Uninstall, Some(id)) = (desired.cleanup, unknown) {
+        plan.push(WINGET, UNDECLARED, None, Action::Leave { why });
+    } else if let (true, Some(id)) = (would_remove, unknown) {
         let message = format!("none are removed, because winget can't tell the version of {id}");
-        plan.problem(WINGET, "undeclared packages", message);
+        plan.problem(WINGET, UNDECLARED, message);
     }
     Ok(Plan { plan, unread: None })
 }
@@ -413,13 +434,19 @@ pub struct Winget<'a> {
     pub scoop_apps: Vec<PathBuf>,
 }
 
-/// Accepts the terms of winget's sources with every command. Only [`Winget::apply`] does that.
-struct Accepting<'a>(&'a dyn Runner);
+/// Accepts the terms of winget's sources with every winget command. Only [`Winget::apply`] does that.
+struct Accepting<'a> {
+    runner: &'a dyn Runner,
+    winget: &'a Path,
+}
 
 impl Runner for Accepting<'_> {
     fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
-        self.0
-            .run(&cmd.clone().args(["--accept-source-agreements"]))
+        if cmd.program != self.winget {
+            return self.runner.run(cmd);
+        }
+        let cmd = cmd.clone().args(["--accept-source-agreements"]);
+        self.runner.run(&cmd)
     }
 }
 
@@ -509,13 +536,18 @@ impl Winget<'_> {
                 });
             }
         }
-        let is_going = |p: &&mut Installed| desired.cleans_up(&p.id) && !is_shared(&p.id);
-        let mut going: Vec<_> = packages.iter_mut().filter(is_going).collect();
+        let may_go = |p: &&mut Installed| {
+            desired.may_remove(&p.id) && (desired.is_absent(&p.id) || !is_shared(&p.id))
+        };
+        let mut going: Vec<_> = packages.iter_mut().filter(may_go).collect();
         if !going.is_empty() {
             let ids: Vec<_> = going.iter().map(|package| package.id.clone()).collect();
             let ids: Vec<_> = ids.iter().map(String::as_str).collect();
             // `compare` keeps the packages whose origin is unknown, and says so.
-            let origins = self.origins(&ids).unwrap_or_default();
+            let origins = match self.origins(&ids) {
+                Err(error) if error.is::<NeedsTerms>() => return Err(error),
+                origins => origins.unwrap_or_default(),
+            };
             for (package, origin) in going.iter_mut().zip(origins) {
                 package.origin = origin;
             }
@@ -582,7 +614,10 @@ impl Winget<'_> {
     /// Accepts the terms of winget's sources. When they kept the plan from being made, it is made now.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let winget = Winget {
-            runner: &Accepting(self.runner),
+            runner: &Accepting {
+                runner: self.runner,
+                winget: &self.program,
+            },
             program: self.program.clone(),
             scratch: self.scratch.clone(),
             scoop_apps: self.scoop_apps.clone(),
@@ -727,6 +762,14 @@ mod tests {
         }
     }
 
+    /// Not from Scoop.
+    fn known(id: &str, version: Option<&str>) -> Installed {
+        Installed {
+            origin: Origin::Other,
+            ..installed(id, version)
+        }
+    }
+
     fn lines(desired: &Desired, observed: &[Installed]) -> Vec<String> {
         let observed = Observed {
             packages: observed.to_vec(),
@@ -785,12 +828,9 @@ mod tests {
         };
         let observed = [
             installed("A.Kept", Some("1")),
-            Installed {
-                origin: Origin::Other,
-                ..installed("A.Extra", Some("1"))
-            },
+            known("A.Extra", Some("1")),
             installed("Microsoft.VCRedist.2015+.x64", Some("14")),
-            installed("Microsoft.OneDrive", Some("26")),
+            known("Microsoft.OneDrive", Some("26")),
             Installed {
                 origin: Origin::Scoop,
                 ..installed("A.Scoops", Some("1"))
@@ -825,8 +865,7 @@ mod tests {
         for version in [Some("1"), None] {
             desired.packages = vec![package("A.Kept", version)];
             let lines = lines(&desired, &unknown);
-            assert!(!lines.contains(&"winget: uninstall A.Extra".to_string()));
-            assert!(lines.contains(&"winget: uninstall Microsoft.OneDrive".to_string()));
+            assert!(!lines.concat().contains("uninstall"), "{lines:?}");
             assert_eq!(
                 lines.last().unwrap(),
                 "winget: undeclared packages: none are removed, because winget can't tell the \
@@ -949,13 +988,18 @@ mod tests {
     /// Answers only when the terms are accepted, or never.
     fn asking_for_terms(code: i32, can_accept: bool) -> Fake {
         Fake::new(move |cmd| {
-            assert!(cmd.stdin.is_none() && cmd.args.contains(&"--disable-interactivity".into()));
             let accepts = cmd.args.contains(&"--accept-source-agreements".into());
+            if cmd.program == Path::new("powershell.exe") {
+                assert!(!accepts);
+                return ok("App\tC:\\App\\uninstall.exe\n");
+            }
+            assert!(cmd.stdin.is_none() && cmd.args.contains(&"--disable-interactivity".into()));
             if !(accepts && can_accept) {
                 return exit(code, "[Y] Yes  [N] No:");
             }
             match cmd.args[0].as_str() {
                 "show" => ok("Version\n---\n3.0\n"),
+                "list" if cmd.args[1] == "--details" => ok("(1/1) T [Twice.App]\nVersion: 1\n"),
                 "list" => exit(NOT_FOUND, ""),
                 _ => exporting(cmd).unwrap_or_else(|| ok("")),
             }
@@ -1006,6 +1050,58 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_removed_from_an_unknown_state() {
+        let mut desired = Desired {
+            packages: vec![package("A.Kept", None)],
+            absent: vec!["A.Absent".into()],
+            cleanup: Cleanup::Uninstall,
+            ..Desired::default()
+        };
+        let removed = |desired: &Desired, observed: &[Installed]| {
+            let lines = lines(desired, observed);
+            let (gone, told): (Vec<_>, Vec<_>) = lines
+                .into_iter()
+                .partition(|line| line.contains("uninstall"));
+            (gone.len(), told.join("\n"))
+        };
+        let all = [
+            known("A.Kept", Some("1")),
+            known("A.Absent", Some("1")),
+            known("A.Extra", Some("1")),
+        ];
+        assert_eq!(removed(&desired, &all).0, 2);
+        for at in [1, 2] {
+            let mut observed = all.clone();
+            observed[at].version = None;
+            let (gone, told) = removed(&desired, &observed);
+            assert_eq!(gone, 1, "{told}");
+            assert!(
+                told.contains(&all[at].id) && told.contains("version"),
+                "{told}"
+            );
+            let mut observed = all.clone();
+            observed[at].origin = Origin::Unknown;
+            let (gone, told) = removed(&desired, &observed);
+            assert_eq!(gone, 1, "{told}");
+            assert!(
+                told.contains(&all[at].id) && told.contains("Scoop"),
+                "{told}"
+            );
+        }
+        let mut observed = all.clone();
+        observed[1].origin = Origin::Scoop;
+        assert_eq!(removed(&desired, &observed).0, 1);
+        for cleanup in [Cleanup::Uninstall, Cleanup::None] {
+            desired.cleanup = cleanup;
+            let mut observed = all.clone();
+            observed[0].version = None;
+            let (gone, told) = removed(&desired, &observed);
+            assert_eq!(gone, 0, "{told}");
+            assert!(told.contains("version of A.Kept"), "{told}");
+        }
+    }
+
+    #[test]
     fn cleanup_leaves_what_scoop_installed() {
         let temp = tempfile::tempdir().unwrap();
         let steam = temp.path().join("scoop/apps/steam/1").display().to_string();
@@ -1023,7 +1119,7 @@ mod tests {
         };
         let mut desired = Desired {
             packages: vec![package("XPDDT99J9GKB5C", None)],
-            absent: vec!["Ubisoft.Connect".into(), "Blizzard.BattleNet".into()],
+            absent: vec!["Twice.App".into(), "Blizzard.BattleNet".into()],
             cleanup: Cleanup::Uninstall,
             ..Desired::default()
         };
@@ -1031,31 +1127,38 @@ mod tests {
             let observed = winget(runner, temp.path()).read(desired).unwrap();
             lines(desired, &observed.packages)
         };
-        let absent = [
-            "winget: uninstall Ubisoft.Connect",
-            "winget: uninstall Blizzard.BattleNet",
-        ];
+        let unversioned = |ids: &str| {
+            format!(
+                "winget: undeclared packages: {ids} stay, because winget can't tell their versions"
+            )
+        };
         assert_eq!(
             plan(&runner(true), &desired),
             [
                 "winget: leave Valve.Steam: Scoop installed it",
                 "winget: uninstall Twice.App",
-                absent[0],
-                absent[1],
+                &unversioned("Ubisoft.Connect, Blizzard.BattleNet"),
             ]
         );
         assert_eq!(
             plan(&runner(false), &desired),
             [
-                absent[0],
-                absent[1],
+                &unversioned("Ubisoft.Connect, Blizzard.BattleNet"),
                 "winget: undeclared packages: Valve.Steam, Twice.App stay, because it is unknown if \
                  Scoop installed them",
             ]
         );
         desired.cleanup = Cleanup::None;
+        assert_eq!(
+            plan(&runner(true), &desired),
+            [
+                "winget: uninstall Twice.App",
+                &unversioned("Blizzard.BattleNet")
+            ]
+        );
+        desired.absent.clear();
         let runner = runner(true);
-        assert_eq!(plan(&runner, &desired), absent);
+        assert_eq!(plan(&runner, &desired), [""; 0]);
         assert_eq!(runner.lines().len(), 1);
     }
 
@@ -1100,7 +1203,7 @@ mod tests {
                 ..Desired::default()
             },
             &Observed {
-                packages: vec![installed("A.Down", Some("2.0")), installed("A.Bad", None)],
+                packages: vec![installed("A.Down", Some("2.0")), known("A.Bad", Some("1"))],
                 ..Observed::default()
             },
         )
@@ -1154,10 +1257,7 @@ mod tests {
             absent: vec!["a.bad".into()],
             ..Desired::default()
         };
-        let packages = vec![
-            installed("A.Bad", Some("1")),
-            installed("A.Lost", Some("0.1")),
-        ];
+        let packages = vec![known("A.Bad", Some("1")), installed("A.Lost", Some("0.1"))];
         let plan = compare(
             &desired,
             &Observed {
@@ -1211,7 +1311,7 @@ mod tests {
             let error = report.outcome().err();
             error.map_or(String::new(), |error| error.to_string())
         };
-        let newer = [installed("A.App", Some("3.0"))];
+        let newer = [known("A.App", Some("3.0"))];
         for (desired, before, list, reason) in [
             (&wanted(Some("1.0")), &newer[..], Some("1.0"), ""),
             (&wanted(Some("1.0")), &newer, None, "not installed"),
@@ -1242,7 +1342,7 @@ mod tests {
                 "list" => exit(NOT_FOUND, ""),
                 _ => ok(""),
             });
-            let packages = vec![installed("Valve.Steam", Some("2.9"))];
+            let packages = vec![known("Valve.Steam", Some("2.9"))];
             let plan = compare(
                 desired,
                 &Observed {
@@ -1289,7 +1389,7 @@ mod tests {
         let packages = vec![
             installed("A.Gone", Some("1.0")),
             installed("A.Newer", Some("1.0")),
-            installed("A.Bad", None),
+            known("A.Bad", Some("1")),
         ];
         let plan = compare(
             &desired,

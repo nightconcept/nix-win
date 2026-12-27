@@ -133,7 +133,17 @@ impl Winget<'_> {
             bail!("it is unknown where Scoop is");
         }
         const WHAT: &str = "winget list --details";
-        let details = check(self.ask(["list", "--details"], WHAT)?, WHAT)?.text();
+        let mut details = check(self.ask(["list", "--details"], WHAT)?, WHAT)?.text();
+        // winget only recognises some of them when it is asked for their id.
+        for id in ids {
+            if details_of(&details, id).is_empty() {
+                let one = self.ask(["list", "--id", id, "--exact", "--details"], WHAT)?;
+                if one.success() {
+                    // The number ends the package before it.
+                    details += &format!("\n(1/1)\n{}", one.text());
+                }
+            }
+        }
         let args = [
             "-NoProfile",
             "-NonInteractive",
@@ -210,10 +220,17 @@ mod tests {
             "Valve.Steam",
             "A.Two",
             "A.Lost",
+            "A.ById",
+            "A.Late",
         ];
         let origins = |folders: &[&Path], details: &'static str, entries: &'static str| {
             let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
                 "list" if details.is_empty() => exit(1, "--details isn't known"),
+                "list" if cmd.args[1] == "--id" => match cmd.args[2].as_str() {
+                    "A.ById" => ok("Id [A.ById]\r\nLokale ID: ARP\\User\\X64\\Id\r\n"),
+                    "A.Late" => ok("Late [A.Late]\r\nOrt: C:\\Users\\Zoë\\scoop\\apps\\late\r\n"),
+                    _ => exit(1, "no package"),
+                },
                 "list" => ok(details),
                 _ => ok(entries),
             });
@@ -235,6 +252,8 @@ mod tests {
                 Origin::Other,
                 Origin::Scoop,
                 Origin::Unknown,
+                Origin::Other,
+                Origin::Scoop,
             ]
         );
         assert!(origins(&folders, "", ENTRIES).is_err());

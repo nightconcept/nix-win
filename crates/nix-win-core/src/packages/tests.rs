@@ -252,6 +252,12 @@ impl Runner for Pc {
                 std::fs::write(&cmd.args[2], json!({ "Sources": [source] }).to_string())?;
                 answer(0, String::new())
             }
+            "winget.exe" if line.starts_with("list --details") => {
+                let ids = self.winget.iter();
+                let packages = ids.map(|id| format!("(1/9) App [{id}]\nVersion: 1.0\n"));
+                answer(0, packages.collect())
+            }
+            "powershell.exe" => answer(0, "App\tC:\\App\\uninstall.exe".into()),
             "winget.exe" if line.starts_with("list") && !self.winget.is_empty() => {
                 answer(0x8A15_0014_u32 as i32, String::new())
             }
@@ -448,18 +454,18 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
         ("by-hand", "1.0"),
     ])
     .with_npm();
-    pc.winget = vec!["A.Adopted", "A.Since", "A.ByHand", "A.Unwanted"];
+    pc.winget = vec!["A.Adopted", "A.Later", "A.ByHand", "A.Unwanted"];
     let since = [
         added(&[("scoop", "one"), ("scoop", "since"), ("scoop", "need")]),
         // Declared by the older generation too: the user had removed it, and nix-win put it back.
         added(&[("winget", "a.kept")]),
-        added(&[("winget", "a.since"), ("npm", "since"), ("npm", "gone")]),
+        added(&[("winget", "a.later"), ("npm", "since"), ("npm", "gone")]),
     ];
     let goal = Goal::Rollback { since: &since };
     let gone = [
         "scoop: uninstall need",
         "scoop: uninstall since",
-        "winget: uninstall A.Since",
+        "winget: uninstall A.Later",
         "npm: uninstall since",
     ];
 
