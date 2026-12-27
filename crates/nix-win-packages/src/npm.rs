@@ -313,10 +313,7 @@ impl Npm<'_> {
     /// Carry out a plan. One package that fails doesn't stop the others. npm's list is read again at the
     /// end, and a package that is not as the plan wants it there is a problem.
     pub fn apply(&self, plan: &Plan) -> Report {
-        let mut report = match Report::begin(plan) {
-            Ok(report) => report,
-            Err(blocked) => return blocked,
-        };
+        let mut report = Report::begin(plan);
         let changes = plan.changes.iter().filter(|change| change.is_change());
         let results: Vec<_> = changes
             .map(|change| (change, self.apply_one(change)))

@@ -8,8 +8,19 @@
 //!
 //! Scoop refreshes its buckets by itself when `last_update` in its config is over 3 hours old.
 //! `install -u` and `download -u` skip that, but `update <app>` can't, so `last_update` is moved forward
-//! while updates run and put back after. Uninstalling and installing again was rejected: manifests
+//! while Scoop runs and put back after. Uninstalling and installing again was rejected: manifests
 //! undo things only on uninstall, such as context menus the user added.
+//!
+//! # What an app needs
+//!
+//! `compare` plans every need as a change of its own, before the app, and Scoop is told `--independent`,
+//! so that it never picks one itself. It would take a need from any bucket, and only after it has taken
+//! the old version of the app apart.
+//!
+//! # After a run that was killed
+//!
+//! [`Scoop::read`] and [`Scoop::apply`] first undo what a killed run left: Scoop's config and the
+//! temporary one with the token. So only one of them may run at a time.
 
 mod bucket;
 mod compare;
@@ -18,6 +29,7 @@ mod read;
 mod run;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -45,9 +57,10 @@ pub struct Desired {
 pub struct App {
     pub bucket: String,
     pub name: String,
-    /// Keep the installed version, whatever the bucket holds.
+    /// `true` keeps the installed version, whatever the bucket holds, and `false` releases a hold. When
+    /// it is not set, an app held by hand in Scoop stays held.
     #[serde(default)]
-    pub hold: bool,
+    pub hold: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,10 +123,13 @@ impl Desired {
     }
 }
 
-/// What is on the PC, and what the buckets hold at their locked commits.
+/// What is on the PC, and what the declared buckets hold at their locked commits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observed {
     pub apps: Vec<Installed>,
+    /// Folders of apps that Scoop doesn't list, or lists by a name that can't be used. Nothing is
+    /// removed while there are any.
+    pub unlisted: Vec<String>,
     /// In the order Scoop searches them.
     pub buckets: Vec<ObservedBucket>,
     /// The programs running from each app's folder, by app name in lower case.
@@ -127,6 +143,8 @@ pub struct Installed {
     /// The bucket it came from; `None` for an app installed from a file or an address.
     pub bucket: Option<String>,
     pub held: bool,
+    /// It has an install record that can't be read, so it may be held.
+    pub unreadable: bool,
     /// Installed for all users.
     pub global: bool,
     /// Scoop started to install it and didn't finish.
@@ -141,14 +159,17 @@ pub struct Installed {
 pub struct ObservedBucket {
     pub name: String,
     pub checkout: Checkout,
-    /// Manifests of the apps that matter here, by app name in lower case: at the locked commit for a
-    /// declared bucket, at the current one for any other.
+    /// Manifests of the apps that matter here at the locked commit, by app name in lower case.
     pub manifests: BTreeMap<String, Manifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checkout {
     Missing,
+    /// The checkout or its locked commit can't be read.
+    Unknown {
+        why: String,
+    },
     Present {
         url: String,
         head: String,
@@ -161,8 +182,34 @@ pub enum Checkout {
 pub struct Manifest {
     pub version: String,
     pub depends: Vec<String>,
+    /// The apps Scoop unpacks this one with, such as `7zip`.
+    pub helpers: Vec<String>,
+    /// The addresses for every architecture.
     pub urls: Vec<String>,
+    /// How many files a download fetches at least.
+    pub files: usize,
 }
+
+/// What to change, as decided by [`compare`], with the state it was decided for. Nothing else makes one,
+/// so [`Scoop::apply`] never gets another manager's changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    plan: crate::Plan,
+    /// What each app that gets another version needs, in lower case.
+    needs: Needs,
+    buckets: Vec<Bucket>,
+    observed: Observed,
+}
+
+impl Deref for Plan {
+    type Target = crate::Plan;
+
+    fn deref(&self) -> &crate::Plan {
+        &self.plan
+    }
+}
+
+type Needs = BTreeMap<String, Vec<String>>;
 
 /// A host whose downloads need a token, such as a private forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,10 +225,13 @@ pub struct Setup {
     pub root: PathBuf,
     /// Scoop's `config.json`; it may not exist.
     pub config: PathBuf,
+    /// Where Scoop keeps its downloads.
+    pub cache: PathBuf,
     pub powershell: PathBuf,
     pub git: PathBuf,
-    /// A folder only this user can read, kept between runs. Holds bucket commits fetched for a dry run
-    /// and, during a private download, the config with the token.
+    /// A folder of nix-win's own, kept between runs. Holds bucket commits fetched for a dry run and,
+    /// during a private download, the config with the token; before that, everyone but this user loses
+    /// their access to it.
     pub scratch: PathBuf,
     pub private_host: Option<PrivateHost>,
     /// Extra environment for every Scoop command.
@@ -204,12 +254,21 @@ impl Setup {
             },
         };
         let portable = root.join("config.json");
-        Ok(Self {
-            config: if portable.exists() {
-                portable
-            } else {
-                user_config
+        let config = if portable.exists() {
+            portable
+        } else {
+            user_config
+        };
+        let cache = match var("SCOOP_CACHE") {
+            Some(cache) => cache.into(),
+            None => match config::read(&config)?.get("cache_path") {
+                Some(serde_json::Value::String(cache)) => cache.into(),
+                _ => root.join("cache"),
             },
+        };
+        Ok(Self {
+            config,
+            cache,
             root,
             powershell: "pwsh.exe".into(),
             git: "git.exe".into(),
@@ -252,7 +311,8 @@ impl Scoop<'_> {
         let mut cmd = Cmd::new(&self.setup.powershell)
             .args(["-NoProfile", "-ExecutionPolicy", "Unrestricted", "-Command"])
             .args([format!("{line}; exit $LASTEXITCODE")])
-            .env("SCOOP", self.setup.root.to_string_lossy());
+            .env("SCOOP", self.setup.root.to_string_lossy())
+            .env("SCOOP_CACHE", self.setup.cache.to_string_lossy());
         for (name, value) in &self.setup.env {
             cmd = cmd.env(name, value.as_str());
         }
@@ -267,7 +327,6 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
 }
 
-/// The bucket and app a reference such as `main/Git`, `git@2.0` or an address names, app in lower case.
 fn parse_reference(reference: &str) -> Result<(Option<String>, String)> {
     let path = reference.split(['?', '#']).next().unwrap_or_default();
     let mut pieces = path.rsplit(['/', '\\']);
@@ -288,19 +347,45 @@ fn app_key(reference: &str) -> Result<String> {
     Ok(parse_reference(reference)?.1)
 }
 
-/// Everything `roots` need, themselves included, by what `depends` says of each app.
 fn closure<'a>(
     roots: impl IntoIterator<Item = String>,
-    depends: impl Fn(&str) -> &'a [String],
-) -> BTreeSet<String> {
+    depends: impl Fn(&str) -> Option<&'a [String]>,
+) -> std::result::Result<BTreeSet<String>, String> {
     let mut seen = BTreeSet::new();
     let mut pending: Vec<_> = roots.into_iter().collect();
     while let Some(app) = pending.pop() {
-        if seen.insert(app.clone()) {
-            pending.extend(depends(&app).iter().filter_map(|dep| app_key(dep).ok()));
+        if seen.contains(&app) {
+            continue;
         }
+        let Some(depends) = depends(&app) else {
+            return Err(app);
+        };
+        for dep in depends {
+            pending.push(app_key(dep).map_err(|_| app.clone())?);
+        }
+        seen.insert(app);
     }
-    seen
+    Ok(seen)
+}
+
+impl Observed {
+    fn installed(&self, app: &str) -> Option<&Installed> {
+        let mut apps = self.apps.iter();
+        apps.find(|installed| !installed.global && installed.name.eq_ignore_ascii_case(app))
+    }
+
+    fn needed_by(
+        &self,
+        apps: impl IntoIterator<Item = String>,
+        settled: impl Fn(&str) -> bool,
+    ) -> std::result::Result<BTreeSet<String>, String> {
+        closure(apps, |key| match self.installed(key) {
+            _ if settled(key) => Some(&[]),
+            // An install that never got as far as a version can't be needing anything.
+            Some(app) if app.version.is_some() || app.unreadable => app.depends.as_deref(),
+            _ => Some(&[]),
+        })
+    }
 }
 
 /// `https://user@host/a/b.git/` and `https://HOST/a/b` are the same repository.
@@ -347,7 +432,11 @@ mod tests {
         .unwrap();
         desired.validate().unwrap();
         assert_eq!(desired.cleanup, Cleanup::Zap);
-        assert!(!desired.apps[0].hold);
+        assert_eq!(desired.apps[0].hold, None);
+        for (text, hold) in [("null", None), ("true", Some(true)), ("false", Some(false))] {
+            let app = format!(r#"{{"bucket":"main","name":"git","hold":{text}}}"#);
+            assert_eq!(serde_json::from_str::<App>(&app).unwrap().hold, hold);
+        }
 
         assert!(parse(r#"{"buckets":[],"cleanup":"zap"}"#).is_err());
         assert!(parse(r#"{"apps":[],"buckets":[],"keepdata":["ember"]}"#).is_err());
@@ -370,14 +459,18 @@ mod tests {
         let erlang = ["main/Erlang".to_string()];
         let runtime = ["runtime".to_string()];
         let kept = closure(["gleam".to_string()], |name| match name {
-            "gleam" => &erlang,
-            "erlang" => &runtime,
-            _ => &[],
+            "gleam" => Some(&erlang[..]),
+            "erlang" => Some(&runtime),
+            _ => Some(&[]),
         });
         assert_eq!(
-            kept,
+            kept.unwrap(),
             BTreeSet::from(["gleam".into(), "erlang".into(), "runtime".into()])
         );
+        let unknown = closure(["gleam".to_string()], |name| {
+            (name == "gleam").then_some(&erlang[..])
+        });
+        assert_eq!(unknown, Err("erlang".into()));
     }
 
     #[test]
@@ -412,5 +505,9 @@ mod tests {
         std::fs::write(&setup.config, r#"{"root_path":"D:\\apps"}"#).unwrap();
         let setup = Setup::locate(var, temp.path().join("scratch")).unwrap();
         assert_eq!(setup.root, PathBuf::from("D:\\apps"));
+        assert_eq!(setup.cache, PathBuf::from("D:\\apps/cache"));
+        std::fs::write(&setup.config, r#"{"cache_path":"E:\\cache"}"#).unwrap();
+        let setup = Setup::locate(var, temp.path().join("scratch")).unwrap();
+        assert_eq!(setup.cache, PathBuf::from("E:\\cache"));
     }
 }

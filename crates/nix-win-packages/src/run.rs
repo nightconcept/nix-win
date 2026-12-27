@@ -62,6 +62,20 @@ impl Output {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
+    /// The same output without `secret`. [`reason`](Self::reason) cuts the text, and half a secret would
+    /// not be recognised after that.
+    pub(crate) fn without(&self, secret: &str) -> Self {
+        let clean = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            text.replace(secret, "<token>").into_bytes()
+        };
+        Self {
+            code: self.code,
+            stdout: clean(&self.stdout),
+            stderr: clean(&self.stderr),
+        }
+    }
+
     /// The lines that say what went wrong, short and without credentials.
     pub fn reason(&self) -> String {
         const LIMIT: usize = 300;
@@ -97,7 +111,6 @@ impl Output {
     }
 }
 
-/// Drop terminal escape codes such as `ESC[31m`.
 fn strip_colours(text: &str) -> String {
     let mut pieces = text.split("\u{1b}[");
     let mut plain = pieces.next().unwrap_or_default().to_string();
@@ -150,16 +163,17 @@ impl Runner for SystemRunner {
     }
 }
 
-/// Run `cmd`; `what` names it in the error when it can't be started.
 pub(crate) fn run(runner: &dyn Runner, cmd: &Cmd, what: &str) -> Result<Output> {
     runner
         .run(cmd)
         .with_context(|| format!("couldn't run {what} ({})", cmd.program.display()))
 }
 
-/// Run `cmd` and fail unless it exits with 0.
 pub(crate) fn run_ok(runner: &dyn Runner, cmd: &Cmd, what: &str) -> Result<Output> {
-    let output = run(runner, cmd, what)?;
+    check(run(runner, cmd, what)?, what)
+}
+
+pub(crate) fn check(output: Output, what: &str) -> Result<Output> {
     if !output.success() {
         bail!("{what} failed: {}", output.reason());
     }

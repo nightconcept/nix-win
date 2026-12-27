@@ -1,4 +1,5 @@
-//! Scoop's `config.json`: kept from refreshing the buckets, and lent a token for one download.
+//! Scoop's `config.json`: kept from refreshing the buckets, and lent a token for one download. Both leave
+//! something behind when nix-win is killed, which `recover` undoes.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -6,9 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{PrivateHost, Setup};
+use crate::run::run_ok;
+use crate::{Cmd, Runner};
 
 type Config = Map<String, Value>;
 
@@ -31,7 +35,6 @@ fn parse(bytes: &[u8], path: &Path) -> Result<Config> {
     }
 }
 
-/// The config, empty when there is none.
 pub(super) fn read(path: &Path) -> Result<Config> {
     read_bytes(path)?.map_or_else(|| Ok(Config::new()), |bytes| parse(&bytes, path))
 }
@@ -39,7 +42,7 @@ pub(super) fn read(path: &Path) -> Result<Config> {
 /// Replace the file whole, so that a crash can't leave half a config.
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let folder = path.parent().context("the config has no folder")?;
-    let temp = path.with_extension("json.nix-win");
+    let temp = temporary_path(path);
     fs::create_dir_all(folder)
         .and_then(|()| fs::write(&temp, bytes))
         .and_then(|()| fs::rename(&temp, path))
@@ -50,7 +53,6 @@ fn encode(config: &Config) -> Vec<u8> {
     serde_json::to_vec_pretty(config).expect("a JSON object encodes")
 }
 
-/// `time` as `2026-12-26T01:02:03Z`.
 fn timestamp(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
@@ -79,71 +81,154 @@ fn timestamp(time: SystemTime) -> String {
     )
 }
 
-/// While this lives, Scoop believes it was just updated, so `scoop update <app>` leaves the buckets alone.
-/// Dropping it puts the old value back.
-pub(super) struct UpdatesPaused<'a> {
-    path: &'a Path,
-    before: Option<Vec<u8>>,
-    during: Vec<u8>,
+pub(super) fn recover(setup: &Setup) -> Result<()> {
+    delete_token(setup)?;
+    let path = &setup.config;
+    let half_written = temporary_path(path);
+    if half_written.exists() {
+        delete_file(&half_written)?;
+    }
+    let backup = backup_path(path);
+    let Some(bytes) = read_bytes(&backup)? else {
+        return Ok(());
+    };
+    // The parse error is dropped: it can quote the config, which may hold a token.
+    let Ok(paused) = serde_json::from_slice::<Paused>(&bytes) else {
+        bail!(
+            "{} can't be read; compare it with {} and delete it",
+            backup.display(),
+            path.display()
+        );
+    };
+    let is_paused = read(path)?.get(LAST_UPDATE) == Some(&paused.until.as_str().into());
+    if is_paused {
+        return paused.restore(path);
+    }
+    // Scoop was updated by hand since then, or the run was killed before it changed the config.
+    delete_file(&backup)
 }
 
-impl<'a> UpdatesPaused<'a> {
-    pub fn begin(path: &'a Path) -> Result<Self> {
+fn temporary_path(config: &Path) -> PathBuf {
+    config.with_extension("json.nix-win")
+}
+
+fn backup_path(config: &Path) -> PathBuf {
+    config.with_extension("json.nix-win-backup")
+}
+
+fn delete_file(path: &Path) -> Result<()> {
+    fs::remove_file(path).with_context(|| format!("couldn't delete {}", path.display()))
+}
+
+/// Scoop's config while Scoop believes it was just updated, so that no command refreshes the buckets.
+/// What it was before is kept in a file beside it until `end`, for `recover` to find.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Paused {
+    until: String,
+    before: Option<String>,
+}
+
+impl Paused {
+    pub fn begin(path: &Path) -> Result<Self> {
         let before = read_bytes(path)?;
         let mut config = match &before {
             Some(bytes) => parse(bytes, path)?,
             None => Config::new(),
         };
+        let before = before.map(String::from_utf8).transpose();
+        let Ok(before) = before else {
+            bail!("{} is not UTF-8", path.display());
+        };
         // A day ahead: Scoop compares it with local time and ignores the zone, and a run can take hours.
         let until = timestamp(SystemTime::now() + Duration::from_secs(86_400));
-        config.insert(LAST_UPDATE.into(), until.into());
-        let during = encode(&config);
-        write(path, &during)?;
-        Ok(Self {
-            path,
-            before,
-            during,
-        })
+        config.insert(LAST_UPDATE.into(), until.as_str().into());
+        let this = Self { until, before };
+        let backup = serde_json::to_vec(&this).expect("two strings encode");
+        write(&backup_path(path), &backup)?;
+        write(path, &encode(&config))?;
+        Ok(this)
     }
 
-    fn restore(&self) -> Result<()> {
-        let now = read_bytes(self.path)?;
-        if now.as_ref() == Some(&self.during) {
-            return match &self.before {
-                Some(bytes) => write(self.path, bytes),
-                None => fs::remove_file(self.path).context("couldn't remove the config"),
-            };
+    /// Put the config back. After an error the next run tries again.
+    pub fn end(self, path: &Path) -> Result<()> {
+        self.restore(path)
+    }
+
+    fn restore(&self, path: &Path) -> Result<()> {
+        let before = match &self.before {
+            Some(text) => parse(text.as_bytes(), path)?,
+            None => Config::new(),
+        };
+        let mut now = match read_bytes(path)? {
+            Some(bytes) => parse(&bytes, path)?,
+            None => Config::new(),
+        };
+        now.shift_remove(LAST_UPDATE);
+        let mut others = before.clone();
+        others.shift_remove(LAST_UPDATE);
+        if now == others || now.is_empty() {
+            match &self.before {
+                Some(text) => write(path, text.as_bytes())?,
+                None if path.exists() => delete_file(path)?,
+                None => {}
+            }
+        } else {
+            // Another setting was changed meanwhile, and that change is kept.
+            if let Some(value) = before.get(LAST_UPDATE) {
+                now.insert(LAST_UPDATE.into(), value.clone());
+            }
+            write(path, &encode(&now))?;
         }
-        // Scoop changed another setting meanwhile: keep that, and put back only ours.
-        let Some(now) = now else { return Ok(()) };
-        let mut config = parse(&now, self.path)?;
-        let old = match &self.before {
-            Some(bytes) => parse(bytes, self.path)?.remove(LAST_UPDATE),
-            None => None,
-        };
-        match old {
-            Some(value) => config.insert(LAST_UPDATE.into(), value),
-            None => config.shift_remove(LAST_UPDATE),
-        };
-        write(self.path, &encode(&config))
+        delete_file(&backup_path(path))
     }
 }
 
-impl Drop for UpdatesPaused<'_> {
-    fn drop(&mut self) {
-        // A failure only delays Scoop's next automatic refresh by a day, so it isn't worth an error.
-        let _ = self.restore();
+fn token_folder(setup: &Setup) -> PathBuf {
+    setup.scratch.join("private-download")
+}
+
+fn delete_token(setup: &Setup) -> Result<()> {
+    let folder = token_folder(setup);
+    match fs::remove_dir_all(&folder) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error).with_context(|| {
+            format!(
+                "couldn't delete {}, which may hold a token; delete it",
+                folder.display()
+            )
+        }),
+        _ => Ok(()),
     }
 }
 
-/// A copy of the config that also holds the token, in a folder of its own that is deleted on drop.
-pub(super) struct TokenConfig {
+fn make_private(runner: &dyn Runner, setup: &Setup, folder: &Path) -> Result<()> {
+    fs::create_dir_all(folder).with_context(|| format!("couldn't create {}", folder.display()))?;
+    let path = folder.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(\
+            $me, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+        Set-Acl -LiteralPath '{path}' -AclObject $acl
+        $now = Get-Acl -LiteralPath '{path}'
+        $users = $now.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if (@($users | Where-Object IdentityReference -NE $me).Count) {{ throw 'others have access' }}"
+    );
+    let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
+    let cmd = Cmd::new(&setup.powershell).args(args);
+    let what = format!("making {} private", folder.display());
+    run_ok(runner, &cmd, &what).map(drop)
+}
+
+pub(super) struct TokenConfig<'a> {
     pub folder: PathBuf,
     pub token: String,
+    setup: &'a Setup,
 }
 
-impl TokenConfig {
-    pub fn create(setup: &Setup, host: &PrivateHost) -> Result<Self> {
+impl<'a> TokenConfig<'a> {
+    pub fn create(runner: &dyn Runner, setup: &'a Setup, host: &PrivateHost) -> Result<Self> {
         if setup.root.join("config.json").exists() {
             bail!(
                 "Scoop's config is in {}, where Scoop ignores the temporary one with the token; \
@@ -178,30 +263,24 @@ impl TokenConfig {
         // aria2 doesn't know private hosts.
         config.insert("aria2-enabled".into(), false.into());
 
+        delete_token(setup)?;
+        make_private(runner, setup, &setup.scratch)?;
         let this = Self {
-            folder: setup.scratch.join("private-download"),
+            folder: token_folder(setup),
             token,
+            setup,
         };
-        this.delete()?;
         write(&this.folder.join("scoop/config.json"), &encode(&config))?;
         Ok(this)
     }
 
     /// Delete the folder; an error here means the token is still on disk.
     pub fn delete(&self) -> Result<()> {
-        match fs::remove_dir_all(&self.folder) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error).with_context(|| {
-                format!(
-                    "couldn't delete {}, which holds a token; delete it",
-                    self.folder.display()
-                )
-            }),
-            _ => Ok(()),
-        }
+        delete_token(self.setup)
     }
 }
 
-impl Drop for TokenConfig {
+impl Drop for TokenConfig<'_> {
     fn drop(&mut self) {
         let _ = self.delete();
     }
@@ -221,6 +300,8 @@ fn escape_regex(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SystemRunner;
+    use crate::testing::{Fake, exit, ok};
 
     #[test]
     fn timestamps_are_calendar_dates() {
@@ -234,17 +315,85 @@ mod tests {
     fn the_config_is_put_back_byte_for_byte() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("scoop/config.json");
-        let paused = UpdatesPaused::begin(&path).unwrap();
+        let paused = Paused::begin(&path).unwrap();
         assert!(read(&path).unwrap().contains_key(LAST_UPDATE));
-        drop(paused);
+        paused.end(&path).unwrap();
         assert!(!path.exists());
 
-        let original = b"{ \"last_update\":\"2020-01-01\",\r\n \"b\":1 }";
-        fs::write(&path, original).unwrap();
-        let paused = UpdatesPaused::begin(&path).unwrap();
-        assert_ne!(read(&path).unwrap()[LAST_UPDATE], "2020-01-01");
-        drop(paused);
-        assert_eq!(fs::read(&path).unwrap(), original);
+        for original in [
+            "{ \"last_update\":\"2020-01-01\",\r\n \"b\":1 }",
+            "\u{feff}{\"b\":1}",
+            "{}",
+        ] {
+            fs::write(&path, original).unwrap();
+            let paused = Paused::begin(&path).unwrap();
+            assert_ne!(read(&path).unwrap()[LAST_UPDATE], "2020-01-01");
+            // As Scoop writes it when it changes a setting and changes it back.
+            fs::write(&path, encode(&read(&path).unwrap())).unwrap();
+            paused.end(&path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_config_that_was_not_put_back_is_named_and_repaired_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (setup, _) = setup(temp.path());
+        let original = b"{\"last_update\":\"2020-01-01\"}";
+        fs::write(&setup.config, original).unwrap();
+        let paused = Paused::begin(&setup.config).unwrap();
+        const READ_AND_WRITE_BUT_NOT_DELETE: u32 = 3;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(READ_AND_WRITE_BUT_NOT_DELETE)
+            .open(&setup.config)
+            .unwrap();
+        let error = format!("{:#}", paused.end(&setup.config).unwrap_err());
+        assert!(
+            error.contains(&setup.config.display().to_string()),
+            "{error}"
+        );
+        drop(handle);
+        assert_ne!(fs::read(&setup.config).unwrap(), original);
+        recover(&setup).unwrap();
+        assert_eq!(fs::read(&setup.config).unwrap(), original);
+        assert!(!backup_path(&setup.config).exists());
+
+        drop(Paused::begin(&setup.config).unwrap());
+        fs::write(&setup.config, r#"{"last_update":"2026-01-01"}"#).unwrap();
+        recover(&setup).unwrap();
+        assert_eq!(read(&setup.config).unwrap()[LAST_UPDATE], "2026-01-01");
+        assert!(!backup_path(&setup.config).exists());
+
+        fs::write(backup_path(&setup.config), "{").unwrap();
+        let error = recover(&setup).unwrap_err().to_string();
+        assert!(error.contains("nix-win-backup"), "{error}");
+    }
+
+    #[test]
+    fn the_scratch_folder_is_only_for_this_user_before_it_holds_a_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let (setup, host) = setup(temp.path());
+        fs::create_dir_all(&setup.scratch).unwrap();
+        let icacls = |args: &[&str]| {
+            let cmd = Cmd::new(Path::new("icacls.exe"))
+                .args([setup.scratch.to_string_lossy()])
+                .args(args.iter().copied());
+            SystemRunner.run(&cmd).unwrap().text()
+        };
+        icacls(&["/grant", "*S-1-1-0:(OI)(CI)R"]);
+        let entries = |text: &str| text.matches(":(").count();
+        assert!(entries(&icacls(&[])) > 1);
+        let config = TokenConfig::create(&SystemRunner, &setup, &host).unwrap();
+        assert_eq!(entries(&icacls(&[])), 1);
+        assert!(config.folder.exists());
+        drop(config);
+
+        let refuses = Fake::new(|_| exit(1, "Exception: others have access"));
+        assert!(TokenConfig::create(&refuses, &setup, &host).is_err());
+        assert!(!token_folder(&setup).exists());
     }
 
     #[test]
@@ -252,11 +401,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.json");
         fs::write(&path, r#"{"last_update":"2020-01-01"}"#).unwrap();
-        let paused = UpdatesPaused::begin(&path).unwrap();
+        let paused = Paused::begin(&path).unwrap();
         let mut config = read(&path).unwrap();
         config.insert("scoop_branch".into(), "master".into());
         fs::write(&path, encode(&config)).unwrap();
-        drop(paused);
+        paused.end(&path).unwrap();
         let config = read(&path).unwrap();
         assert_eq!(config[LAST_UPDATE], "2020-01-01");
         assert_eq!(config["scoop_branch"], "master");
@@ -267,7 +416,8 @@ mod tests {
         let setup = Setup {
             root: folder.join("scoop"),
             config: folder.join("config.json"),
-            powershell: PathBuf::new(),
+            cache: folder.join("cache"),
+            powershell: "pwsh.exe".into(),
             git: PathBuf::new(),
             scratch: folder.join("scratch"),
             private_host: None,
@@ -289,7 +439,8 @@ mod tests {
             r#"{"private_hosts":{"match":"x"},"proxy":"p"}"#,
         )
         .unwrap();
-        let config = TokenConfig::create(&setup, &host).unwrap();
+        let runner = Fake::new(|_| ok(""));
+        let config = TokenConfig::create(&runner, &setup, &host).unwrap();
         let written = read(&config.folder.join("scoop/config.json")).unwrap();
         assert_eq!(written["proxy"], "p");
         assert_eq!(written["aria2-enabled"], false);
@@ -313,7 +464,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (setup, mut host) = setup(temp.path());
         let fail = |setup: &Setup, host: &PrivateHost| {
-            let error = TokenConfig::create(setup, host).err().unwrap();
+            let runner = Fake::new(|_| ok(""));
+            let error = TokenConfig::create(&runner, setup, host).err().unwrap();
             assert!(!setup.scratch.join("private-download").exists());
             format!("{error:#}")
         };

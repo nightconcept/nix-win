@@ -6,15 +6,15 @@ mod sandbox;
 use std::fs;
 use std::path::Path;
 
-use nix_win_packages::scoop::{App, Bucket, Cleanup, Desired, compare};
-use nix_win_packages::{Activation, Cmd, Plan, Report, Runner, SystemRunner};
+use nix_win_packages::scoop::{App, Bucket, Cleanup, Desired, Plan, compare};
+use nix_win_packages::{Activation, Cmd, Report, Runner, SystemRunner};
 use sandbox::{Manifest, Sandbox, State};
 
 fn desired(url: &str, rev: &str, apps: &[&str]) -> Desired {
     let app = |name: &&str| App {
         bucket: "main".into(),
         name: name.trim_end_matches('!').into(),
-        hold: name.ends_with('!'),
+        hold: name.ends_with('!').then_some(true),
     };
     Desired {
         apps: apps.iter().map(app).collect(),
@@ -35,10 +35,10 @@ fn plan(sandbox: &Sandbox, desired: &Desired, activation: Activation) -> Plan {
 
 fn apply(sandbox: &Sandbox, desired: &Desired, activation: Activation) -> Report {
     let scoop = sandbox.scoop();
+    let config = fs::read(&scoop.setup.config).unwrap();
     let observed = scoop.read(desired).unwrap();
     let plan = compare(desired, &observed, activation).unwrap();
-    let config = fs::read(&scoop.setup.config).unwrap();
-    let report = scoop.apply(desired, &observed, &plan);
+    let report = scoop.apply(&plan);
     assert_eq!(
         fs::read(&scoop.setup.config).unwrap(),
         config,
@@ -169,6 +169,141 @@ fn a_leak_is_reported_when_the_test_fails_too() {
 }
 
 #[test]
+fn an_app_stays_whole_when_what_it_needs_is_gone() {
+    isolated(|sandbox| {
+        for name in ["updated", "replaced"] {
+            sandbox.publish(&Manifest::new(name, "1.0"));
+        }
+        let first = sandbox.commit("one");
+        for (name, need) in [
+            ("updated", "lib"),
+            ("replaced", "sub"),
+            ("absent", "no-such"),
+        ] {
+            sandbox.publish(&Manifest {
+                depends: Some(need),
+                ..Manifest::new(name, "2.0")
+            });
+        }
+        sandbox.publish(&Manifest {
+            depends: Some("sub"),
+            ..Manifest::new("lib", "1.0")
+        });
+        sandbox.publish(&Manifest::new("sub", "1.0"));
+        let second = sandbox.commit("two");
+        let url = sandbox.bucket_url();
+        assert_done(
+            sandbox,
+            &desired(&url, &first, &["updated"]),
+            Activation::Switch,
+        );
+        sandbox.add_other_bucket("replaced");
+        let by_hand = SystemRunner.run(&sandbox.command(&["install", "other/replaced", "-u"]));
+        assert!(by_hand.unwrap().success());
+
+        sandbox.withdraw("sub-1.0.exe");
+        let wanted = desired(&url, &second, &["updated", "replaced", "absent"]);
+        for _ in 0..2 {
+            let report = apply(sandbox, &wanted, Activation::Switch);
+            let names: Vec<_> = report.problems.iter().map(|p| p.name.as_str()).collect();
+            for name in ["sub", "lib", "updated", "replaced", "absent"] {
+                assert!(names.contains(&name), "{:?}", report.problems);
+            }
+            assert_versions(
+                sandbox,
+                &[("updated", Some("1.0")), ("replaced", Some("1.0"))],
+            );
+            assert_eq!(sandbox.source("replaced").as_deref(), Some("other"));
+            for app in ["updated", "replaced"] {
+                assert!(sandbox.root().join(format!("shims/{app}.exe")).exists());
+                let menu = format!("startmenu/Scoop Apps/{app}.lnk");
+                assert!(sandbox.path(&menu).exists());
+            }
+        }
+
+        sandbox.offer("sub-1.0.exe");
+        let wanted = desired(&url, &second, &["updated", "replaced"]);
+        assert_done(sandbox, &wanted, Activation::Switch);
+        assert_versions(
+            sandbox,
+            &[("updated", Some("2.0")), ("replaced", Some("2.0"))],
+        );
+    });
+}
+
+#[test]
+fn an_app_held_by_hand_or_with_a_damaged_record_is_left_alone() {
+    isolated(|sandbox| {
+        for name in ["steady", "wanted", "fine"] {
+            sandbox.publish(&Manifest::new(name, "1.0"));
+        }
+        let first = sandbox.commit("one");
+        for name in ["steady", "wanted", "fine"] {
+            sandbox.publish(&Manifest::new(name, "2.0"));
+        }
+        let second = sandbox.commit("two");
+        let url = sandbox.bucket_url();
+        let apps = ["steady", "wanted", "fine"];
+        assert_done(sandbox, &desired(&url, &first, &apps), Activation::Switch);
+        write_save(sandbox, "steady");
+        for name in ["steady", "wanted"] {
+            let hold = SystemRunner.run(&sandbox.command(&["hold", name]));
+            assert!(hold.unwrap().success());
+        }
+
+        let wanted = desired(&url, &second, &["wanted", "fine"]);
+        assert_done(sandbox, &wanted, Activation::Switch);
+        let old = Some("1.0");
+        let new = Some("2.0");
+        assert_versions(sandbox, &[("steady", old), ("wanted", old), ("fine", new)]);
+
+        for name in ["steady", "wanted"] {
+            let record = format!("apps/{name}/current/scoop-install.json");
+            fs::write(sandbox.root().join(record), "").unwrap();
+        }
+        let report = apply(sandbox, &wanted, Activation::Switch);
+        assert_eq!(report.done, []);
+        let names: Vec<_> = report.problems.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["wanted", "steady"], "{:?}", report.problems);
+        assert_versions(sandbox, &[("steady", old), ("wanted", old)]);
+        assert_eq!(
+            read_save(sandbox, "persist/steady").as_deref(),
+            Some("steady")
+        );
+    });
+}
+
+#[test]
+fn a_config_without_last_update_stays_without() {
+    isolated(|sandbox| {
+        let config = sandbox.scoop().setup.config;
+        let text = fs::read_to_string(&config).unwrap();
+        let without = text.replace(r#""last_update":"2020-01-01T00:00:00","#, "");
+        assert_ne!(without, text);
+        fs::write(&config, without).unwrap();
+        sandbox.publish(&Manifest::new("tool", "1.0"));
+        let first = sandbox.commit("one");
+        sandbox.publish(&Manifest::new("tool", "2.0"));
+        let second = sandbox.commit("two");
+        let url = sandbox.bucket_url();
+        // `apply` here compares the config before and after.
+        assert_done(
+            sandbox,
+            &desired(&url, &first, &["tool"]),
+            Activation::Switch,
+        );
+        assert_done(
+            sandbox,
+            &desired(&url, &second, &["tool"]),
+            Activation::Switch,
+        );
+        assert_versions(sandbox, &[("tool", Some("2.0"))]);
+        let folder = config.parent().unwrap();
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+    });
+}
+
+#[test]
 fn apps_follow_the_locked_commit_both_ways_and_keep_their_data() {
     isolated(|sandbox| {
         let tool = |version| Manifest {
@@ -189,8 +324,8 @@ fn apps_follow_the_locked_commit_both_ways_and_keep_their_data() {
         let head = || sandbox.git(&bucket, &["rev-parse", "HEAD"]);
 
         let old = desired(&url, &first, &["tool"]);
-        let changes = plan(sandbox, &old, Activation::Switch).changes;
-        let lines: Vec<_> = changes.iter().map(ToString::to_string).collect();
+        let first_plan = plan(sandbox, &old, Activation::Switch);
+        let lines: Vec<_> = first_plan.changes.iter().map(ToString::to_string).collect();
         assert_eq!(
             lines,
             [

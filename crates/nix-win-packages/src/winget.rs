@@ -385,10 +385,7 @@ impl Winget<'_> {
     /// Carry out a plan. One package that fails doesn't stop the others. winget is asked for the version
     /// after each change, and one that is missing, unknown or not the wanted one is a problem.
     pub fn apply(&self, plan: &Plan) -> Report {
-        let mut report = match Report::begin(plan) {
-            Ok(report) => report,
-            Err(blocked) => return blocked,
-        };
+        let mut report = Report::begin(plan);
         for change in plan.changes.iter().filter(|change| change.is_change()) {
             report.record(change, self.apply_one(change));
         }

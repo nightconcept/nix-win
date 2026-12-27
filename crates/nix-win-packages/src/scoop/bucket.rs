@@ -95,19 +95,13 @@ impl Scoop<'_> {
         Ok(Checkout::Present { url, head, refusal })
     }
 
-    /// The bucket's manifests by app name in lower case, at `rev` for a declared bucket and at its
-    /// current commit otherwise, without changing the checkout.
-    pub(super) fn index(&self, name: &str, locked: Option<&Bucket>) -> Result<Index> {
-        let folder = self.setup.bucket_dir(name);
-        let (repository, rev) = match locked {
-            None => (
-                folder.clone(),
-                self.git_ok(&folder, &["rev-parse", "HEAD"])?,
-            ),
-            Some(bucket) if folder.exists() && self.has_commit(&folder, &bucket.rev)? => {
-                (folder, bucket.rev.clone())
-            }
-            Some(bucket) => (self.fetch_to_scratch(bucket)?, bucket.rev.clone()),
+    pub(super) fn index(&self, bucket: &Bucket) -> Result<Index> {
+        let folder = self.setup.bucket_dir(&bucket.name);
+        let rev = bucket.rev.clone();
+        let repository = if folder.exists() && self.has_commit(&folder, &rev)? {
+            folder
+        } else {
+            self.fetch_to_scratch(bucket)?
         };
         let cmd = self.git_command(&repository, ["ls-tree", "-r", "-z", "--name-only", &rev]);
         let listing = run_ok(self.runner, &cmd, "git ls-tree")?.text();
@@ -264,14 +258,12 @@ impl Scoop<'_> {
     }
 }
 
-/// Where each app's manifest is in one commit of a bucket.
 pub(super) struct Index {
     repository: PathBuf,
     rev: String,
     pub paths: BTreeMap<String, String>,
 }
 
-/// Split the first object off the output of `git cat-file --batch`.
 fn next_object(output: &[u8]) -> Option<(&[u8], &[u8])> {
     let end = output.iter().position(|&b| b == b'\n')?;
     let header = std::str::from_utf8(&output[..end]).ok()?;
@@ -284,27 +276,85 @@ impl Manifest {
     pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
         let text = String::from_utf8_lossy(bytes);
         let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-        let strings = |value: &Value| -> Vec<String> {
-            match value {
-                Value::String(one) => vec![one.clone()],
-                Value::Array(many) => many
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(Into::into)
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-        let mut urls = strings(&value["url"]);
-        for architecture in value["architecture"].as_object().into_iter().flatten() {
-            urls.extend(strings(&architecture.1["url"]));
+        let generic = strings(&value["url"])?;
+        let mut urls = generic.clone();
+        let mut files = Vec::new();
+        let mut scripts = install_scripts(&value)?;
+        for (_, architecture) in value["architecture"].as_object().into_iter().flatten() {
+            let own = strings(&architecture["url"])?;
+            files.push(if own.is_empty() { &generic } else { &own }.len());
+            urls.extend(own);
+            scripts += &install_scripts(architecture)?;
         }
+        if files.is_empty() {
+            files.push(generic.len());
+        }
+        let uses = |function: &str| scripts.contains(&format!("{function} "));
+        let innosetup = !matches!(value["innosetup"], Value::Null | Value::Bool(false));
+        let helpers = [
+            (
+                "7zip",
+                uses("expand-7ziparchive") || urls.iter().any(|url| needs_7zip(url)),
+            ),
+            (
+                "lessmsi",
+                uses("expand-msiarchive") || urls.iter().any(|url| extension(url).1 == "msi"),
+            ),
+            ("innounp", uses("expand-innoarchive") || innosetup),
+            ("dark", uses("expand-darkarchive")),
+        ];
         Some(Self {
             version: value["version"].as_str()?.to_string(),
-            depends: strings(&value["depends"]),
+            depends: strings(&value["depends"])?,
+            helpers: helpers
+                .iter()
+                .filter(|(_, needed)| *needed)
+                .map(|(helper, _)| helper.to_string())
+                .collect(),
             urls,
+            files: files.into_iter().filter(|&n| n > 0).min().unwrap_or(0),
         })
     }
+}
+
+fn strings(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::Null => Some(Vec::new()),
+        Value::String(one) => Some(vec![one.clone()]),
+        Value::Array(many) => many.iter().map(|v| Some(v.as_str()?.into())).collect(),
+        _ => None,
+    }
+}
+
+fn install_scripts(manifest: &Value) -> Option<String> {
+    let scripts = [
+        &manifest["pre_install"],
+        &manifest["installer"]["script"],
+        &manifest["post_install"],
+    ];
+    let mut text = String::new();
+    for script in scripts {
+        text += &strings(script)?.join("\n").to_ascii_lowercase();
+        text.push('\n');
+    }
+    Some(text)
+}
+
+fn extension(url: &str) -> (&str, String) {
+    let (start, end) = url.rsplit_once('.').unwrap_or((url, ""));
+    (start, end.to_ascii_lowercase())
+}
+
+/// Scoop's own rule: a known ending, also with one more without digits after it, as in `.tar.lz`.
+fn needs_7zip(url: &str) -> bool {
+    const KNOWN: [&str; 27] = [
+        "001", "7z", "bz", "bz2", "bzip", "bzip2", "gz", "img", "iso", "lzma", "lzh", "nupkg",
+        "rar", "tar", "taz", "taz2", "tbz", "tbz2", "tgz", "tgz2", "tpz", "tpz2", "txz", "txz2",
+        "tzst", "zst", "xz",
+    ];
+    let (start, last) = extension(url);
+    let more = !last.is_empty() && !last.contains(|c: char| c.is_ascii_digit());
+    KNOWN.contains(&last.as_str()) || more && KNOWN.contains(&extension(start).1.as_str())
 }
 
 #[cfg(test)]
@@ -322,8 +372,36 @@ mod tests {
         assert_eq!(manifest.version, "1.0");
         assert_eq!(manifest.depends, ["main/dep"]);
         assert_eq!(manifest.urls, ["https://a", "https://b", "https://c"]);
+        assert_eq!(manifest.files, 2);
         assert_eq!(Manifest::parse(b"{}"), None);
         assert_eq!(Manifest::parse(b"nonsense"), None);
+        let odd = br#"{"version":"1.0","depends":{"main":"dep"}}"#;
+        assert_eq!(Manifest::parse(odd), None);
+    }
+
+    #[test]
+    fn manifests_name_the_apps_scoop_unpacks_them_with() {
+        for (body, helpers) in [
+            (r#""url":"https://h/a.7z""#, &["7zip"][..]),
+            (r#""url":"https://h/a.exe#/dl.7z""#, &["7zip"]),
+            (r#""url":"https://h/a.exe#/dl.7z_""#, &[]),
+            (r#""url":"https://h/a.tar.lz""#, &["7zip"]),
+            (r#""url":"https://h/a.exe#/a.zip""#, &[]),
+            (r#""url":"https://h/v1.7z.5/a.zip""#, &[]),
+            (
+                r#""architecture":{"64bit":{"url":"https://h/a.MSI"}}"#,
+                &["lessmsi"],
+            ),
+            (r#""innosetup":true"#, &["innounp"]),
+            (
+                r#""installer":{"script":["x","Expand-DarkArchive \"$dir\""]}"#,
+                &["dark"],
+            ),
+        ] {
+            let text = format!(r#"{{"version":"1",{body}}}"#);
+            let manifest = Manifest::parse(text.as_bytes()).unwrap();
+            assert_eq!(manifest.helpers, helpers, "{body}");
+        }
     }
 
     #[test]
@@ -377,6 +455,7 @@ mod tests {
                 setup: crate::scoop::Setup {
                     root: self.temp.path().join("scoop"),
                     config: PathBuf::new(),
+                    cache: PathBuf::new(),
                     powershell: PathBuf::new(),
                     git: "git".into(),
                     scratch: self.temp.path().join("scratch"),
@@ -399,7 +478,7 @@ mod tests {
             let branch = self.git(&self.folder(), &["branch", "--show-current"]);
             match self.scoop().checkout("main").unwrap() {
                 Checkout::Present { head, refusal, .. } => (branch, head, refusal),
-                Checkout::Missing => panic!("the bucket is missing"),
+                other => panic!("{other:?}"),
             }
         }
     }
@@ -452,13 +531,13 @@ mod tests {
         let before = refs();
         let second = test.commit("2");
         let scoop = test.scoop();
-        let index = scoop.index("main", Some(&test.bucket(&second))).unwrap();
+        let index = scoop.index(&test.bucket(&second)).unwrap();
         let manifests = scoop.manifests(&index, &["app"]).unwrap();
         assert_eq!(manifests["app"].version, "2");
         assert_eq!(refs(), before);
         assert!(!scoop.has_commit(&test.folder(), &second).unwrap());
 
         let missing = test.bucket(&"0".repeat(40));
-        assert!(scoop.index("main", Some(&missing)).is_err());
+        assert!(scoop.index(&missing).is_err());
     }
 }

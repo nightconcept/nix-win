@@ -48,7 +48,7 @@ fn read_this_pc() {
             desired.apps.push(App {
                 bucket: bucket.clone(),
                 name: app.name.clone(),
-                hold: app.held,
+                hold: app.held.then_some(true),
             });
         }
     }
@@ -62,7 +62,7 @@ fn read_this_pc() {
     for change in &plan.changes {
         println!("  would: {change}");
     }
-    for problem in plan.problems.iter().chain(&plan.blockers) {
+    for problem in &plan.problems {
         println!("  problem: {problem}");
     }
 

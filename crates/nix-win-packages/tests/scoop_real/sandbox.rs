@@ -460,6 +460,7 @@ impl Sandbox {
         Setup {
             root: self.root(),
             config: self.path("config/scoop/config.json"),
+            cache: self.path("cache"),
             powershell: "pwsh.exe".into(),
             git: "git.exe".into(),
             scratch: self.path("scratch"),
@@ -469,7 +470,6 @@ impl Sandbox {
             }),
             env: [
                 ("SCOOP_GLOBAL", "global"),
-                ("SCOOP_CACHE", "cache"),
                 ("XDG_CONFIG_HOME", "config"),
                 ("SCOOP_TEST_ENV", "userenv.json"),
                 ("SCOOP_TEST_STARTMENU", "startmenu"),
@@ -492,7 +492,8 @@ impl Sandbox {
         let mut cmd = Cmd::new(&setup.powershell)
             .args(["-NoProfile", "-File", &script.to_string_lossy()])
             .args(args.iter().copied())
-            .env("SCOOP", setup.root.to_string_lossy());
+            .env("SCOOP", setup.root.to_string_lossy())
+            .env("SCOOP_CACHE", setup.cache.to_string_lossy());
         for (name, value) in &setup.env {
             cmd = cmd.env(name, value.as_str());
         }

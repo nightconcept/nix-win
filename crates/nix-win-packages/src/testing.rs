@@ -3,7 +3,6 @@ use std::io;
 
 use crate::{Cmd, Output, Runner};
 
-/// A runner that records every command and answers from a function.
 pub struct Fake {
     answer: Box<dyn Fn(&Cmd) -> Output>,
     pub ran: RefCell<Vec<Cmd>>,

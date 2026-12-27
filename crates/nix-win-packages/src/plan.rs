@@ -148,14 +148,13 @@ impl fmt::Display for Problem {
     }
 }
 
-/// What `compare` found.
+/// What a manager's `compare` found. Each manager wraps it in a type of its own, such as
+/// [`npm::Plan`](crate::npm::Plan), which is all that its `apply` takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub changes: Vec<Change>,
-    /// Apps that can't be put as declared this time. The rest of the plan still applies.
+    /// What can't be put as declared this time. The rest of the plan still applies.
     pub problems: Vec<Problem>,
-    /// Reasons to change nothing at all. `apply` refuses a plan that has any.
-    pub blockers: Vec<Problem>,
 }
 
 impl Plan {
@@ -196,19 +195,10 @@ pub struct Report {
 }
 
 impl Report {
-    /// The report of a plan before anything is done, or `Err` with the report to return when the plan
-    /// must not be applied.
-    pub(crate) fn begin(plan: &Plan) -> std::result::Result<Self, Self> {
-        if plan.blockers.is_empty() {
-            Ok(Self {
-                done: Vec::new(),
-                problems: plan.problems.clone(),
-            })
-        } else {
-            Err(Self {
-                done: Vec::new(),
-                problems: plan.blockers.clone(),
-            })
+    pub(crate) fn begin(plan: &Plan) -> Self {
+        Self {
+            done: Vec::new(),
+            problems: plan.problems.clone(),
         }
     }
 
@@ -220,7 +210,6 @@ impl Report {
         });
     }
 
-    /// Record the outcome of one change; true when it worked.
     pub(crate) fn record(&mut self, change: &Change, result: Result<()>) -> bool {
         match result {
             Ok(()) => self.done.push(change.clone()),
