@@ -1,0 +1,728 @@
+//! winget packages by id, at exact versions.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::run::{run, run_ok};
+use crate::{Action, Change, Cmd, Latest, Manager, Output, Plan, Problem, Report, Runner, version};
+
+const WINGET: Manager = Manager::Winget;
+
+/// `APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND`
+const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
+/// `APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_TO_FINISH`: installed, and done after a restart.
+const NEEDS_RESTART: i32 = 0x8A15_0109_u32 as i32;
+
+/// Starts of ids that cleanup never removes: winget lists them although other programs or Windows
+/// installed them, and those stop working without them.
+const SHARED: [&str; 11] = [
+    "Microsoft.AppInstaller",
+    "Microsoft.DirectX",
+    "Microsoft.DotNet.",
+    "Microsoft.Edge",
+    "Microsoft.GameInput",
+    "Microsoft.PowerShell",
+    "Microsoft.UI.Xaml.",
+    "Microsoft.VCLibs.",
+    "Microsoft.VCRedist.",
+    "Microsoft.WindowsAppRuntime",
+    "Microsoft.WindowsTerminal",
+];
+
+/// What the config asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Desired {
+    pub packages: Vec<Package>,
+    /// Packages to uninstall when present.
+    #[serde(default)]
+    pub absent: Vec<String>,
+    #[serde(default)]
+    pub cleanup: Cleanup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Package {
+    pub id: String,
+    /// `None` when any version will do.
+    pub version: Option<String>,
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// Go back to `version` when a newer one is installed. Off by default, because many of these apps
+    /// update themselves.
+    #[serde(default)]
+    pub allow_downgrade: bool,
+}
+
+fn default_source() -> String {
+    "winget".into()
+}
+
+/// What happens to installed packages that are not declared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Cleanup {
+    #[default]
+    None,
+    /// Uninstall every package winget can match to a source, except shared runtimes.
+    Uninstall,
+}
+
+/// The installed packages winget can match to a source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Observed {
+    pub packages: Vec<Installed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub id: String,
+    /// `None` when winget can't tell, or knows only a limit such as `< 2.0`.
+    pub version: Option<String>,
+    pub source: String,
+}
+
+fn valid_text(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !text.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"')
+}
+
+impl Desired {
+    /// Refuse ids and versions that are malformed or contradict each other.
+    pub fn validate(&self) -> Result<()> {
+        let mut ids = BTreeSet::new();
+        for package in &self.packages {
+            let id = &package.id;
+            if !valid_text(id) || !valid_text(&package.source) {
+                bail!("winget: invalid package {id:?}");
+            }
+            if !ids.insert(id.to_lowercase()) {
+                bail!("winget: {id} is declared twice");
+            }
+            let version = package.version.as_deref();
+            if version.is_some_and(|v| v.trim().is_empty() || v.starts_with('-') || v.contains('"'))
+            {
+                bail!("winget: {id}: invalid version");
+            }
+        }
+        for id in &self.absent {
+            if !valid_text(id) {
+                bail!("winget: invalid package {id:?}");
+            }
+            if ids.contains(&id.to_lowercase()) {
+                bail!("winget: {id} is both declared and absent");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What to change so that `observed` becomes `desired`. With no package declared, only `absent` ones are
+/// removed.
+pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
+    desired.validate()?;
+    let mut plan = Plan::default();
+    for package in &desired.packages {
+        let mut installed = observed.packages.iter();
+        let installed = installed.find(|i| i.id.eq_ignore_ascii_case(&package.id));
+        let action = match installed {
+            None => Some(Action::Install {
+                version: package.version.clone(),
+                needed_by: None,
+            }),
+            Some(installed) => compare_version(package, installed.version.as_deref()),
+        };
+        if let Some(action) = action {
+            plan.push(WINGET, &package.id, Some(&package.source), action);
+        }
+    }
+    for installed in &observed.packages {
+        let is = |id: &String| id.eq_ignore_ascii_case(&installed.id);
+        let source = Some(installed.source.as_str());
+        if desired.absent.iter().any(is) {
+            plan.push(WINGET, &installed.id, source, Action::Uninstall);
+        } else if desired.cleanup == Cleanup::Uninstall
+            && !desired.packages.is_empty()
+            && !desired.packages.iter().any(|package| is(&package.id))
+        {
+            let id = installed.id.to_lowercase();
+            let action = if SHARED
+                .iter()
+                .any(|start| id.starts_with(&start.to_lowercase()))
+            {
+                Action::Leave {
+                    why: "Windows or other apps need it".into(),
+                }
+            } else {
+                Action::Uninstall
+            };
+            plan.push(WINGET, &installed.id, source, action);
+        }
+    }
+    if desired.cleanup == Cleanup::Uninstall && desired.packages.is_empty() {
+        let why = "no packages are declared, so none are removed".into();
+        plan.push(WINGET, "undeclared packages", None, Action::Leave { why });
+    }
+    Ok(plan)
+}
+
+fn compare_version(package: &Package, installed: Option<&str>) -> Option<Action> {
+    let wanted = package.version.clone()?;
+    let Some(installed) = installed else {
+        return Some(Action::Leave {
+            why: format!("winget can't tell its version, so it may not be {wanted}"),
+        });
+    };
+    let from = installed.to_string();
+    match version::compare(installed, &wanted) {
+        Ordering::Equal => None,
+        Ordering::Less => Some(Action::Update { from, to: wanted }),
+        Ordering::Greater if package.allow_downgrade => {
+            Some(Action::Downgrade { from, to: wanted })
+        }
+        Ordering::Greater => Some(Action::Leave {
+            why: format!("it is at {from}, newer than the locked {wanted}"),
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Export {
+    sources: Vec<ExportSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExportSource {
+    packages: Vec<ExportPackage>,
+    source_details: SourceDetails,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SourceDetails {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExportPackage {
+    package_identifier: String,
+    version: Option<String>,
+}
+
+fn known_version(version: &str) -> Option<String> {
+    let version = version.trim();
+    let known = version.starts_with(|c: char| c.is_alphanumeric())
+        && !version.eq_ignore_ascii_case("unknown")
+        && !version.ends_with('…');
+    known.then(|| version.to_string())
+}
+
+fn parse_export(text: &str) -> Result<Vec<Installed>> {
+    let export: Export = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .context("winget export gave no list of packages")?;
+    let mut packages: Vec<Installed> = Vec::new();
+    for source in export.sources {
+        for package in source.packages {
+            let found = Installed {
+                id: package.package_identifier,
+                version: package.version.as_deref().and_then(known_version),
+                source: source.source_details.name.clone(),
+            };
+            // One id can be installed more than once; the newest is the one that counts.
+            match packages.iter_mut().find(|p| p.id == found.id) {
+                Some(seen) => {
+                    let newer = match (&found.version, &seen.version) {
+                        (Some(a), Some(b)) => version::compare(a, b).is_gt(),
+                        (found, _) => found.is_some(),
+                    };
+                    if newer {
+                        *seen = found;
+                    }
+                }
+                None => packages.push(found),
+            }
+        }
+    }
+    Ok(packages)
+}
+
+/// The version `winget list --id <id> --exact` shows, as `Some(None)` when it is unknown and `None` when
+/// the id is not in the table.
+///
+/// Finds the id's own column instead of the headers, which are translated and padded by width.
+fn parse_list(output: &str, id: &str) -> Option<Option<String>> {
+    for line in output.split(['\n', '\r']) {
+        let mut words = line.split_whitespace().skip(1);
+        let is_id = |word: &str| match word.strip_suffix('…') {
+            Some(start) => {
+                !start.is_empty() && id.to_lowercase().starts_with(&start.to_lowercase())
+            }
+            None => word.eq_ignore_ascii_case(id),
+        };
+        if words.any(is_id) {
+            return Some(words.next().and_then(known_version));
+        }
+    }
+    None
+}
+
+/// The newest version in the table of `winget show --versions`, which lists them newest first.
+fn parse_versions(output: &str) -> Option<String> {
+    let mut lines = output.split(['\n', '\r']).map(str::trim);
+    lines.find(|line| line.len() > 2 && line.bytes().all(|b| b == b'-'))?;
+    lines.find(|line| !line.is_empty()).map(Into::into)
+}
+
+/// Reads and changes winget packages.
+pub struct Winget<'a> {
+    pub runner: &'a dyn Runner,
+    pub program: PathBuf,
+    /// A folder for the file `winget export` writes.
+    pub scratch: PathBuf,
+}
+
+impl Winget<'_> {
+    fn command<'s>(&self, args: impl IntoIterator<Item = &'s str>) -> Cmd {
+        Cmd::new(&self.program)
+            .args(args)
+            .args(["--accept-source-agreements", "--disable-interactivity"])
+    }
+
+    fn export(&self) -> Result<Vec<Installed>> {
+        std::fs::create_dir_all(&self.scratch)
+            .with_context(|| format!("couldn't create {}", self.scratch.display()))?;
+        let file = self.scratch.join("winget-export.json");
+        // A file from an earlier run must not pass for this one's.
+        if file.exists() {
+            std::fs::remove_file(&file)
+                .with_context(|| format!("couldn't delete {}", file.display()))?;
+        }
+        let path = file.to_string_lossy();
+        let cmd = self.command(["export", "--output", &path, "--include-versions"]);
+        run_ok(self.runner, &cmd, "winget export")?;
+        let text = std::fs::read_to_string(&file).context("winget export wrote no file")?;
+        parse_export(&text)
+    }
+
+    fn installed_version(&self, id: &str) -> Result<Option<Option<String>>> {
+        let args = ["list", "--id", id, "--exact"];
+        let output = run(self.runner, &self.command(args), "winget list")?;
+        if output.code == NOT_FOUND {
+            return Ok(None);
+        }
+        if !output.success() {
+            bail!("winget: {id}: winget list failed: {}", output.reason());
+        }
+        match parse_list(&output.text(), id) {
+            Some(version) => Ok(Some(version)),
+            None => bail!("winget: {id}: winget list gave a table without it"),
+        }
+    }
+
+    /// Look at the installed packages. Changes nothing.
+    ///
+    /// Declared and absent packages missing from winget's export are asked for one by one, because the
+    /// export leaves out some that winget only recognises when searched by id.
+    pub fn read(&self, desired: &Desired) -> Result<Observed> {
+        desired.validate()?;
+        let mut packages = self.export().context("winget")?;
+        let declared = desired.packages.iter();
+        let declared = declared.map(|p| (p.id.as_str(), p.source.as_str()));
+        let absent = desired.absent.iter().map(|id| (id.as_str(), "winget"));
+        for (id, source) in declared.chain(absent) {
+            if packages.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
+                continue;
+            }
+            if let Some(version) = self.installed_version(id)? {
+                packages.push(Installed {
+                    id: id.into(),
+                    version,
+                    source: source.into(),
+                });
+            }
+        }
+        Ok(Observed { packages })
+    }
+
+    /// Carry out a plan. One package that fails doesn't stop the others.
+    pub fn apply(&self, plan: &Plan) -> Report {
+        let mut report = match Report::begin(plan) {
+            Ok(report) => report,
+            Err(blocked) => return blocked,
+        };
+        for change in plan.changes.iter().filter(|change| change.is_change()) {
+            report.record(change, self.apply_one(change));
+        }
+        report
+    }
+
+    fn apply_one(&self, change: &Change) -> Result<()> {
+        let id = change.name.as_str();
+        let mut args = Vec::new();
+        let wanted = match &change.action {
+            Action::Install { version, .. } => version.as_deref(),
+            Action::Update { to, .. } | Action::Downgrade { to, .. } => Some(to.as_str()),
+            Action::Uninstall => {
+                args.extend(["uninstall", "--id", id, "--exact", "--silent"]);
+                return self.finish(&args, "winget uninstall");
+            }
+            other => bail!("winget can't do {other:?}"),
+        };
+        args.extend(["install", "--id", id, "--exact", "--silent"]);
+        args.push("--accept-package-agreements");
+        args.extend(change.source.iter().flat_map(|source| ["--source", source]));
+        args.extend(wanted.iter().flat_map(|version| ["--version", *version]));
+        if matches!(change.action, Action::Downgrade { .. }) {
+            args.push("--force");
+        }
+        self.finish(&args, "winget install")?;
+
+        // An installer that registers an older version would be run again by every switch.
+        if let (Some(wanted), Some(Some(now))) = (wanted, self.installed_version(id)?)
+            && version::compare(&now, wanted).is_lt()
+        {
+            bail!("winget installed {wanted}, but Windows still reports {now}");
+        }
+        Ok(())
+    }
+
+    fn finish(&self, args: &[&str], what: &str) -> Result<()> {
+        let cmd = self.command(args.iter().copied());
+        let output: Output = run(self.runner, &cmd, what)?;
+        if !output.success() && output.code != NEEDS_RESTART {
+            bail!("{what} failed ({:#x}): {}", output.code, output.reason());
+        }
+        Ok(())
+    }
+
+    /// The newest version of every declared package that has a fixed one.
+    pub fn latest(&self, desired: &Desired) -> Latest {
+        let mut latest = Latest {
+            versions: BTreeMap::new(),
+            problems: Vec::new(),
+        };
+        for package in desired.packages.iter().filter(|p| p.version.is_some()) {
+            let id = &package.id;
+            let args = [
+                "show",
+                "--id",
+                id,
+                "--exact",
+                "--source",
+                &package.source,
+                "--versions",
+            ];
+            let found =
+                run_ok(self.runner, &self.command(args), "winget show").and_then(|output| {
+                    parse_versions(&output.text()).context("winget lists no version")
+                });
+            match found {
+                Ok(version) => {
+                    latest.versions.insert(id.clone(), version);
+                }
+                Err(error) => latest.problems.push(Problem {
+                    manager: WINGET,
+                    name: id.clone(),
+                    message: format!("{error:#}"),
+                }),
+            }
+        }
+        latest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Fake, exit, ok};
+
+    fn package(id: &str, version: Option<&str>) -> Package {
+        Package {
+            id: id.into(),
+            version: version.map(Into::into),
+            source: "winget".into(),
+            allow_downgrade: false,
+        }
+    }
+
+    fn installed(id: &str, version: Option<&str>) -> Installed {
+        Installed {
+            id: id.into(),
+            version: version.map(Into::into),
+            source: "winget".into(),
+        }
+    }
+
+    fn lines(desired: &Desired, observed: &[Installed]) -> Vec<String> {
+        let observed = Observed {
+            packages: observed.to_vec(),
+        };
+        let plan = compare(desired, &observed).unwrap();
+        plan.changes.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn versions_are_exact_and_newer_ones_are_only_reported() {
+        let mut desired = Desired {
+            packages: vec![
+                package("A.New", Some("1.0")),
+                package("A.Old", Some("2.0")),
+                package("A.Same", Some("3.0")),
+                package("A.Newer", Some("4.0")),
+                package("A.Any", None),
+                package("A.Unknown", Some("6.0")),
+            ],
+            ..Desired::default()
+        };
+        let observed = [
+            installed("A.Old", Some("1.9")),
+            installed("a.same", Some("3.0.0")),
+            installed("A.Newer", Some("4.1")),
+            installed("A.Any", Some("0.1")),
+            installed("A.Unknown", None),
+            installed("Not.Declared", Some("1")),
+        ];
+        assert_eq!(
+            lines(&desired, &observed),
+            [
+                "winget: install A.New 1.0 from winget",
+                "winget: update A.Old 1.9 -> 2.0",
+                "winget: leave A.Newer: it is at 4.1, newer than the locked 4.0",
+                "winget: leave A.Unknown: winget can't tell its version, so it may not be 6.0",
+            ]
+        );
+        desired.packages[3].allow_downgrade = true;
+        assert!(
+            lines(&desired, &observed).contains(&"winget: downgrade A.Newer 4.1 -> 4.0".into())
+        );
+    }
+
+    #[test]
+    fn cleanup_spares_shared_runtimes_and_an_empty_list() {
+        let mut desired = Desired {
+            packages: vec![package("A.Kept", None)],
+            absent: vec!["Microsoft.OneDrive".into()],
+            cleanup: Cleanup::Uninstall,
+        };
+        let observed = [
+            installed("A.Kept", Some("1")),
+            installed("A.Extra", Some("1")),
+            installed("Microsoft.VCRedist.2015+.x64", Some("14")),
+            installed("Microsoft.OneDrive", Some("26")),
+        ];
+        assert_eq!(
+            lines(&desired, &observed),
+            [
+                "winget: uninstall A.Extra",
+                "winget: leave Microsoft.VCRedist.2015+.x64: Windows or other apps need it",
+                "winget: uninstall Microsoft.OneDrive",
+            ]
+        );
+        desired.packages.clear();
+        assert_eq!(
+            lines(&desired, &observed),
+            [
+                "winget: uninstall Microsoft.OneDrive",
+                "winget: leave undeclared packages: no packages are declared, so none are removed",
+            ]
+        );
+        desired.absent = vec!["a.kept".into()];
+        desired.packages = vec![package("A.Kept", None)];
+        let error = compare(&desired, &Observed::default()).unwrap_err();
+        assert!(error.to_string().contains("both declared and absent"));
+    }
+
+    const EXPORT: &str = r#"{"Sources":[
+        {"Packages":[{"PackageIdentifier":"Valve.Steam","Version":"2.10"},
+                     {"PackageIdentifier":"Twice.App","Version":"1.10"},
+                     {"PackageIdentifier":"Twice.App","Version":"1.9"},
+                     {"PackageIdentifier":"Ubisoft.Connect","Version":"< 175.4"},
+                     {"PackageIdentifier":"Blizzard.BattleNet","Version":"Unknown"}],
+         "SourceDetails":{"Name":"winget"}},
+        {"Packages":[{"PackageIdentifier":"XPDDT99J9GKB5C","Version":"9.1"}],
+         "SourceDetails":{"Name":"msstore"}}]}"#;
+
+    #[test]
+    fn an_export_gives_ids_versions_and_sources() {
+        let packages = parse_export(EXPORT).unwrap();
+        assert_eq!(packages.len(), 5);
+        assert_eq!(packages[0], installed("Valve.Steam", Some("2.10")));
+        assert_eq!(packages[1].version.as_deref(), Some("1.10"));
+        assert_eq!(packages[2], installed("Ubisoft.Connect", None));
+        assert_eq!(packages[3], installed("Blizzard.BattleNet", None));
+        assert_eq!(packages[4].source, "msstore");
+        for text in ["", "{}", "[]", r#"{"Sources":null}"#] {
+            assert!(parse_export(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_table_is_read_whatever_its_language_widths_and_progress() {
+        let german = "\r   - \r   \\ \r\u{2588}\u{2588}\u{2592} 50%\r\
+            Name                        ID              Version Verfügbar Quelle\r\n\
+            --------------------------------------------------------------------\r\n\
+            Mozilla Firefox (x64 en-US) Mozilla.Firefox 162.0.1 162.0.2   winget\r\n";
+        assert_eq!(
+            parse_list(german, "Mozilla.Firefox"),
+            Some(Some("162.0.1".into()))
+        );
+        assert_eq!(parse_list(german, "Mozilla.Thunderbird"), None);
+
+        let wide = "名称       ID              バージョン ソース\n---\nスチーム 版 valve.steam     2.10       winget\n";
+        assert_eq!(parse_list(wide, "Valve.Steam"), Some(Some("2.10".into())));
+
+        let cut = "Name Id Version\n---\nLong Microsoft.VisualStud… 1.88.0\n";
+        let id = "Microsoft.VisualStudioCode";
+        assert_eq!(parse_list(cut, id), Some(Some("1.88.0".into())));
+        let cut = "Name Id Version\n---\nLong Microsoft.VisualStudioCode 1.88…\n";
+        assert_eq!(parse_list(cut, id), Some(None));
+        let limit = "Name Id Version\n---\nUbisoft Connect Ubisoft.Connect < 175.4 175.4 winget\n";
+        assert_eq!(parse_list(limit, "Ubisoft.Connect"), Some(None));
+    }
+
+    fn winget<'a>(runner: &'a Fake, scratch: &std::path::Path) -> Winget<'a> {
+        Winget {
+            runner,
+            program: "winget".into(),
+            scratch: scratch.into(),
+        }
+    }
+
+    fn exporting(cmd: &Cmd) -> Option<Output> {
+        (cmd.args[0] == "export").then(|| {
+            std::fs::write(&cmd.args[2], EXPORT).unwrap();
+            ok("")
+        })
+    }
+
+    #[test]
+    fn packages_the_export_leaves_out_are_asked_for() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = Fake::new(|cmd| {
+            exporting(cmd).unwrap_or_else(|| match cmd.args[2].as_str() {
+                "Mozilla.Firefox" => ok("Name Id Version\n---\nFirefox Mozilla.Firefox 162.0.1\n"),
+                _ => exit(NOT_FOUND, ""),
+            })
+        });
+        let desired = Desired {
+            packages: vec![
+                package("Mozilla.Firefox", Some("162.0")),
+                package("Valve.Steam", None),
+            ],
+            absent: vec!["Microsoft.OneDrive".into()],
+            ..Desired::default()
+        };
+        let observed = winget(&runner, temp.path()).read(&desired).unwrap();
+        assert!(
+            observed
+                .packages
+                .contains(&installed("Mozilla.Firefox", Some("162.0.1")))
+        );
+        assert!(
+            !observed
+                .packages
+                .iter()
+                .any(|p| p.id == "Microsoft.OneDrive")
+        );
+        assert_eq!(runner.lines().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_read_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("winget-export.json"), EXPORT).unwrap();
+        let desired = Desired::default();
+        for code in [0, 1] {
+            let runner = Fake::new(move |_| exit(code, ""));
+            assert!(winget(&runner, temp.path()).read(&desired).is_err());
+        }
+        let runner = Fake::new(|cmd| exporting(cmd).unwrap_or_else(|| exit(5, "ERROR offline")));
+        let desired = Desired {
+            packages: vec![package("Mozilla.Firefox", None)],
+            ..Desired::default()
+        };
+        let error = winget(&runner, temp.path()).read(&desired).unwrap_err();
+        assert!(error.to_string().contains("Mozilla.Firefox"), "{error}");
+    }
+
+    #[test]
+    fn commands_are_exact_and_a_failure_names_the_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = Fake::new(|cmd| match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
+            ("install", "A.Gone") => exit(NOT_FOUND, "No version found matching: 1.0"),
+            ("install", "A.Restart") => exit(NEEDS_RESTART, ""),
+            ("list", "A.Stuck") => ok("Name Id Version\n---\nStuck A.Stuck 0.9\n"),
+            ("list", _) => exit(NOT_FOUND, ""),
+            _ => ok(""),
+        });
+        let plan = compare(
+            &Desired {
+                packages: ["A.Gone", "A.Restart", "A.Stuck", "A.Down"]
+                    .map(|id| Package {
+                        allow_downgrade: true,
+                        ..package(id, Some("1.0"))
+                    })
+                    .to_vec(),
+                absent: vec!["A.Bad".into()],
+                ..Desired::default()
+            },
+            &Observed {
+                packages: vec![installed("A.Down", Some("2.0")), installed("A.Bad", None)],
+            },
+        )
+        .unwrap();
+        let report = winget(&runner, temp.path()).apply(&plan);
+        let end = "--accept-source-agreements --disable-interactivity";
+        let install = |id: &str| {
+            format!(
+                "winget install --id {id} --exact --silent --accept-package-agreements \
+                 --source winget --version 1.0"
+            )
+        };
+        let lines = runner.lines();
+        assert!(lines.contains(&format!("{} {end}", install("A.Gone"))));
+        assert!(lines.contains(&format!("{} --force {end}", install("A.Down"))));
+        assert!(lines.contains(&format!(
+            "winget uninstall --id A.Bad --exact --silent {end}"
+        )));
+        assert_eq!(report.done.len(), 3);
+        let error = report.into_result().unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "winget: A.Gone: winget install failed (0x8a150014): No version found matching: 1.0\n\
+             winget: A.Stuck: winget installed 1.0, but Windows still reports 0.9"
+        );
+    }
+
+    #[test]
+    fn the_newest_version_comes_from_the_version_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = Fake::new(|cmd| match cmd.args[2].as_str() {
+            "Mozilla.Firefox" => ok(
+                "Gefunden Firefox [Mozilla.Firefox]\r\nVersion\r\n-------\r\n162.0.2\r\n162.0\r\n",
+            ),
+            _ => exit(NOT_FOUND, "nothing"),
+        });
+        let desired = Desired {
+            packages: vec![
+                package("Mozilla.Firefox", Some("1")),
+                package("A.Gone", Some("1")),
+                package("A.Any", None),
+            ],
+            ..Desired::default()
+        };
+        let latest = winget(&runner, temp.path()).latest(&desired);
+        assert_eq!(latest.versions["Mozilla.Firefox"], "162.0.2");
+        assert_eq!(latest.versions.len(), 1);
+        assert_eq!(latest.problems.len(), 1);
+        assert_eq!(latest.problems[0].name, "A.Gone");
+    }
+}
