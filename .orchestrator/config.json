@@ -1,5 +1,5 @@
 {
-  "lanes": 3,
+  "lanes": 5,
   "compile_slots": 3,
   "default_kind": "code",
   "release": "cutover",

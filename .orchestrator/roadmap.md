@@ -11,11 +11,11 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
   - merge: allowed
 - **packages-lib**: Standalone crate `crates/nix-win-packages`: Scoop, winget and npm operations with exact locked versions, holds, cleanup and keepData, all through a fakeable command runner.
   - merge: allowed
+- **system-lib**: Standalone crate `crates/nix-win-system`: registry, services, features, tasks, Store apps, hibernation, startup entries, taskbar and the elevated helper, each with read, compare, apply and undo.
+  - merge: allowed
 
 ## Up Next
 
-- **system-lib**: Standalone crate `crates/nix-win-system`: registry, services, features, tasks, Store apps, hibernation, startup entries, taskbar and the elevated helper, each with read, compare, apply and undo.
-  - merge: allowed
 - **system**: Wire `nix-win-system` into the plan and commands: options, one admin step, generations, status, restore, rollback, and a working `switch`.
   - merge: allowed
   - needs: core, system-lib
