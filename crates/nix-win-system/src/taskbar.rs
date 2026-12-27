@@ -565,6 +565,11 @@ impl Taskbar {
 impl Kind for Taskbar {
     type State = TaskbarState;
 
+    // Its record tells more: whether Explorer read the layout.
+    fn tells_a_lost_apply(&self) -> bool {
+        false
+    }
+
     fn target(&self) -> String {
         "the taskbar pins".into()
     }

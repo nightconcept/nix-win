@@ -288,6 +288,22 @@ pub trait Kind: Serialize + DeserializeOwned {
         Some(outcome)
     }
 
+    /// Whether a PC that is as wanted tells that a lost apply did its work.
+    fn tells_a_lost_apply(&self) -> bool {
+        true
+    }
+
+    // Someone else may have written the very same. Putting back the original is then still what
+    // the user asks for, while leaving it would lose the original of everything that a killed
+    // elevated step did.
+    fn settle(&self, live: &Self::State, record: &mut Record<Self::State>) {
+        let written = *live != record.applied && self.compare(live) == Comparison::Same;
+        if record.in_doubt() && written && self.tells_a_lost_apply() {
+            record.set(self.merge(record, &record.applied, live));
+            record.close();
+        }
+    }
+
     fn undo(&self, pc: &Pc, record: &mut Record<Self::State>) -> Result<Outcome> {
         self.validate()?;
         self.check_record(record)?;
@@ -417,6 +433,17 @@ macro_rules! settings {
                     let done = k.undo(pc, &mut typed);
                     *record = typed.to_json()?;
                     done
+                })+ }
+            }
+
+            /// Closes the record of an apply that ended without a word, if the PC is now as this
+            /// setting, which that apply was for, wants it. Do it before `record` or `undo`.
+            pub fn settle(&self, pc: &Pc, record: &mut Record) -> Result<()> {
+                match self { $(Self::$variant(k) => {
+                    let mut typed = record.typed()?;
+                    k.settle(&k.read(pc)?, &mut typed);
+                    *record = typed.to_json()?;
+                    Ok(())
                 })+ }
             }
 

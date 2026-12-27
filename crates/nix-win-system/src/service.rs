@@ -268,6 +268,14 @@ impl Kind for Service {
         let running = match now.running {
             // An administrator can tell, so it is for the elevated step to decide.
             Running::Unknown if first.running != last.running => Undo::PutBack,
+            // A lost apply may have started it. It stays, but not without a word.
+            running
+                if record.in_doubt()
+                    && first.running == last.running
+                    && running != first.running =>
+            {
+                Undo::ChangedByHand
+            }
             running if running == running_after_undo(now, first, last) => Undo::Nothing,
             _ => Undo::PutBack,
         };

@@ -112,6 +112,47 @@ fn a_class_that_arke_registers_itself_between_switches_stays() {
 }
 
 #[test]
+fn a_lost_apply_is_known_by_what_it_left() {
+    let key = "HKLM\\SOFTWARE\\M";
+    let one = json!({ "key": key, "name": "W", "value": 1 });
+    let one = setting("registry", one);
+    let theirs = |pc: &Pc| {
+        put(pc, key, "W", "theirs");
+        get(pc, key, "W")
+    };
+    let pc = FakePc::default().pc();
+    let before = theirs(&pc);
+    let mut lost = one.record(&pc, None).unwrap();
+    one.settle(&pc, &mut lost).unwrap();
+    assert!(lost.in_doubt(), "nothing was written yet");
+    one.apply(&pc, &mut lost.clone()).unwrap();
+    one.settle(&pc, &mut lost).unwrap();
+    assert!(one.undo(&pc, &mut lost).unwrap().changed);
+    assert_eq!(get(&pc, key, "W"), before);
+
+    let mut lost = one.record(&pc, None).unwrap();
+    put(&pc, key, "W", "other");
+    one.settle(&pc, &mut lost).unwrap();
+    let undone = one.undo(&pc, &mut lost).unwrap();
+    assert!(undone.changed_by_hand.is_some() || !undone.changed);
+    assert_ne!(get(&pc, key, "W"), before);
+}
+
+#[test]
+fn a_service_that_a_lost_apply_may_have_started_is_named() {
+    let fake = FakePc::default();
+    let pc = fake.pc();
+    add_service(&fake, "a", StartType::Automatic, false);
+    let wanted = json!({ "name": "a", "startupType": "automatic", "running": true });
+    let wanted = setting("service", wanted);
+    let mut lost = wanted.record(&pc, None).unwrap();
+    fake.world().services.get_mut("a").unwrap().running = true;
+    let undone = wanted.undo(&pc, &mut lost).unwrap();
+    assert!(undone.changed_by_hand.is_some());
+    assert!(fake.world().services["a"].running);
+}
+
+#[test]
 fn a_service_that_started_by_itself_between_switches_keeps_running() {
     let fake = FakePc::default();
     let pc = fake.pc();
