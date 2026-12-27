@@ -789,6 +789,24 @@ fn a_symbolic_link_is_refused_also_with_force_and_restore_leaves_it() {
 }
 
 #[test]
+fn restore_leaves_a_symbolic_link_that_leads_nowhere() {
+    let link = json!({ "path": "D:\\new\\a.lnk", "link": { "target": "C:\\x.exe" } });
+    let file = json!({ "path": "D:\\new\\f", "contents": "YQ==" });
+    for (path, wanted) in [
+        ("d:\\new\\f", setting("file", file)),
+        ("d:\\new\\a.lnk", setting("shortcut", link)),
+    ] {
+        let bench = bench();
+        bench.switch(&bench.plan("1", vec![wanted]));
+        bench.fake.world().files.remove(path).unwrap();
+        bench.fake.world().symbolic_links.insert(path.into());
+        let done = bench.restore();
+        assert_eq!((done.problems.len(), done.left.len()), (0, 1), "{done:?}");
+        assert!(bench.fake.world().symbolic_links.contains(path));
+    }
+}
+
+#[test]
 fn an_edit_that_the_config_took_over_can_be_changed_by_the_config() {
     let bench = bench();
     let value = |number: u32| registry("HKLM\\SOFTWARE\\M", "W", json!(number));

@@ -112,12 +112,15 @@ impl Kind for OwnFile {
 
     fn plan_undo(&self, live: &FileState, record: &Record<FileState>) -> Undo {
         let ours = record.original != record.applied;
-        match Undo::of(&live.contents, &record.part(|state| state.contents.clone())) {
+        let undo = match Undo::of(&live.contents, &record.part(|state| state.contents.clone())) {
             // There are still the empty folders that nix-win made.
             Undo::Nothing if ours && *live != record.original && live.contents.is_none() => {
                 Undo::PutBack
             }
-            // Someone moved the file away since, and left the link.
+            undo => undo,
+        };
+        match undo {
+            // Someone moved the file away since, and left the link. It may lead nowhere for now.
             Undo::PutBack if live.is_symbolic_link => Undo::ChangedByHand,
             undo => undo,
         }

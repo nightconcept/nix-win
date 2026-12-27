@@ -312,12 +312,15 @@ impl Kind for Shortcut {
 
     fn plan_undo(&self, live: &ShortcutState, record: &Record<ShortcutState>) -> Undo {
         let ours = record.original != record.applied;
-        match Undo::of(&live.file, &record.part(|state| state.file.clone())) {
+        let undo = match Undo::of(&live.file, &record.part(|state| state.file.clone())) {
             // There are still the empty folders that nix-win made.
             Undo::Nothing if ours && *live != record.original && live.file.is_none() => {
                 Undo::PutBack
             }
-            // Someone moved the file away since, and left the link.
+            undo => undo,
+        };
+        match undo {
+            // Someone moved the file away since, and left the link. It may lead nowhere for now.
             Undo::PutBack if live.is_symbolic_link => Undo::ChangedByHand,
             undo => undo,
         }

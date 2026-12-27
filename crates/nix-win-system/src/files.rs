@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
-use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -97,18 +96,8 @@ impl Files for LiveFiles {
         check_no_link(self, path)?;
         check_not_read_only(path)?;
         make_folder_of(path)?;
-        // In one piece, since half a file after a kill would look like the work of someone else.
-        let whole = || -> Result<()> {
-            let folder = path.parent().context("not a file")?;
-            let mut file = tempfile::NamedTempFile::new_in(folder)?;
-            file.write_all(bytes)?;
-            match path.is_file() {
-                true => replace(path, file.into_temp_path())?,
-                false => drop(file.persist(path)?),
-            }
-            Ok(())
-        };
-        whole().with_context(|| format!("write {}", path.display()))
+        let write = |new: &Path| Ok(std::fs::write(new, bytes)?);
+        write_whole(path, write).with_context(|| format!("write {}", path.display()))
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
@@ -173,8 +162,10 @@ impl Files for LiveFiles {
 
     fn write_link(&self, path: &Path, link: &Link) -> Result<()> {
         check_no_link(self, path)?;
+        check_not_read_only(path)?;
         make_folder_of(path)?;
-        shortcut::save(path, link).with_context(|| format!("write the shortcut {}", path.display()))
+        write_whole(path, |new| shortcut::save(new, link))
+            .with_context(|| format!("write the shortcut {}", path.display()))
     }
 }
 
@@ -200,6 +191,17 @@ fn check_not_read_only(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+// In one piece, since half a file after a kill would look like the work of someone else.
+fn write_whole(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let folder = path.parent().context("not a file")?;
+    let new = tempfile::NamedTempFile::new_in(folder)?.into_temp_path();
+    write(&new)?;
+    match path.is_file() {
+        true => replace(path, new),
+        false => Ok(new.persist(path)?),
+    }
 }
 
 // Unlike a rename, this keeps the access rights, attributes and streams of the old file.
@@ -330,9 +332,22 @@ mod tests {
         access(&file, &["/inheritance:r", "/grant", &full, "*S-1-1-0:R"]);
         let own = access(&file, &[]);
         assert_ne!(own, plain);
-        for bytes in [&b"ours"[..], b"theirs"] {
-            LiveFiles.write(&file, bytes).unwrap();
-            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let link = Link {
+            target: "C:\\x.exe".into(),
+            ..Link::default()
+        };
+        for bytes in [Some(&b"ours"[..]), None, Some(b"theirs")] {
+            match bytes {
+                Some(bytes) => {
+                    LiveFiles.write(&file, bytes).unwrap();
+                    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+                }
+                None => {
+                    LiveFiles.write_link(&file, &link).unwrap();
+                    let said = LiveFiles.read_link(&file).unwrap().unwrap();
+                    assert_eq!(said.target, link.target);
+                }
+            }
             assert_eq!(access(&file, &[]), own);
             assert_eq!(std::fs::read(&note).unwrap(), b"a stream");
         }
