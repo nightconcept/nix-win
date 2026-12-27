@@ -224,6 +224,9 @@ pub trait Kind: Serialize + DeserializeOwned {
         let places: Vec<String> = parts.iter().map(|part| part.place.clone()).collect();
         self.copy_parts(live, &mut record.original, &places);
         self.copy_parts(live, &mut record.applied, &places);
+        if self.tells_each_part() && record.is_unclear() {
+            record.settled();
+        }
     }
 
     /// Put back what this setting no longer asks for, as an undo does.

@@ -841,7 +841,13 @@ impl Work<'_, '_> {
                 self.open.state.explorer |= outcome.restart_explorer;
                 self.heed(target, outcome);
             }
-            Err(error) => self.failed(target, &error),
+            Err(error) => {
+                self.failed(target, &error);
+                // Another setting or nova-nix may take its places now.
+                if held(&self.open.state.settings[at])?.is_empty() {
+                    self.open.state.settings.remove(at);
+                }
+            }
         }
         Ok(())
     }
@@ -885,7 +891,12 @@ impl Work<'_, '_> {
             let live = setting.read(pc)?;
             let found = Some(&compared.found);
             let is_foreign = match self.open.state.kept(&key) {
-                Some(kept) => setting.is_foreign(&kept.setting, found, &live, &compared.record)?,
+                // The kept record still knows what was there before a place went to nova-nix, which
+                // may just have put it back.
+                Some(kept) => [&compared.record, &kept.record]
+                    .iter()
+                    .map(|record| setting.is_foreign(&kept.setting, found, &live, record))
+                    .try_fold(true, |all, one| anyhow::Ok(all && one?))?,
                 None => false,
             };
             let mut parts = setting.parts_of(&live, &compared.record)?.into_iter();

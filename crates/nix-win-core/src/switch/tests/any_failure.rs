@@ -489,7 +489,8 @@ impl Truth {
                 if !self.is_running {
                     self.unseen_edits.remove(&name);
                 }
-                let either = [unseen.originals, vec![is]].concat();
+                let known = self.ours.remove(&name).unwrap_or_default();
+                let either = [unseen.originals, known, vec![is]].concat();
                 self.ours.insert(name, either);
                 continue;
             }
@@ -1046,11 +1047,15 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
     let seeds = match std::env::var("NIX_WIN_SEEDS") {
         Ok(range) => {
             let (from, to) = range.split_once("..").unwrap();
-            from.parse().unwrap()..to.parse().unwrap()
+            (from.parse().unwrap()..to.parse().unwrap()).collect()
         }
-        Err(_) => 0..300,
+        // The last ones found something that none of the first did.
+        Err(_) => (0..300)
+            .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188])
+            .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
+        .into_iter()
         .filter(|seed| std::panic::catch_unwind(|| run_seed(*seed)).is_err())
         .collect();
     assert!(red.is_empty(), "{} red seeds: {red:?}", red.len());
