@@ -1385,6 +1385,24 @@ mod tests {
         wanted.undo(pc, record).unwrap()
     }
 
+    // Such as while the administrator's prompt is open.
+    #[test]
+    fn a_pin_that_the_user_adds_before_the_restart_comes_back() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        set_pins(&pc, &["Firefox".into()]);
+        let policy = set_policy(&pc);
+        let wanted = taskbar(&["MSEdge"]);
+        let mut record = wanted.record(&pc, None).unwrap();
+        wanted.apply(&pc, &mut record).unwrap();
+        set_pins(&pc, &["Firefox".into(), "Mine".into()]);
+        assert_eq!(restart(&wanted, &pc, &mut record), None);
+        assert_eq!(pins_of(&pc), ["MSEdge"]);
+        let undone = undo_all(&wanted, &pc, policy, &mut record);
+        assert_eq!(undone.changed_by_hand, None);
+        assert_eq!(pins_of(&pc), ["Firefox", "Mine"]);
+    }
+
     #[test]
     fn pins_that_explorer_makes_late_go_back() {
         for late in [1, 2, 3, 4, 5, 10, 20] {
