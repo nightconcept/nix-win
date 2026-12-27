@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use nix_win_packages::npm::Npm;
 use nix_win_packages::scoop::{Scoop, Setup};
-use nix_win_packages::winget::Winget;
+use nix_win_packages::winget::{SystemApps, Winget};
 use nix_win_packages::{
     Action, Activation, Change, Manager, Plan, Problem, Report, Runner, npm, redact, scoop, winget,
 };
@@ -62,6 +62,7 @@ pub enum Goal<'a> {
 /// The package managers of this PC.
 pub struct Packages<'a> {
     runner: &'a dyn Runner,
+    windows: SystemApps<'a>,
     /// Looks up an environment variable.
     var: &'a dyn Fn(&str) -> Option<String>,
     scratch: PathBuf,
@@ -177,6 +178,7 @@ impl<'a> Packages<'a> {
     ) -> Self {
         Self {
             runner,
+            windows: SystemApps { runner },
             var,
             scratch: cache.join("packages"),
         }
@@ -300,6 +302,7 @@ impl<'a> Packages<'a> {
         Winget {
             scoop_apps: folders.map(|folder| folder.join("apps")).collect(),
             runner: self.runner,
+            windows: &self.windows,
             program: WINGET.into(),
             scratch: self.scratch.clone(),
         }

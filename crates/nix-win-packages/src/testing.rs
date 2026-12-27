@@ -1,6 +1,9 @@
 use std::cell::RefCell;
 use std::io;
 
+use anyhow::Result;
+
+use crate::winget::{Entry, WindowsApps, entry_id};
 use crate::{Cmd, Output, Runner};
 
 pub struct Fake {
@@ -29,6 +32,39 @@ impl Runner for Fake {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
         self.ran.borrow_mut().push(cmd.clone());
         Ok((self.answer)(cmd))
+    }
+}
+
+/// Windows' lists of installed apps as a test has them.
+pub struct Lists(pub Box<dyn Fn() -> Result<Vec<Entry>>>);
+
+impl Lists {
+    pub fn new(read: impl Fn() -> Result<Vec<Entry>> + 'static) -> Self {
+        Self(Box::new(read))
+    }
+}
+
+impl WindowsApps for Lists {
+    fn read(&self) -> Result<Vec<Entry>> {
+        (self.0)()
+    }
+}
+
+/// A PC on which no install changes Windows' lists.
+pub struct Unchanging;
+
+impl WindowsApps for Unchanging {
+    fn read(&self) -> Result<Vec<Entry>> {
+        Ok(vec![listed(r"ARP\User\X64\App", "App", r"C:\App")])
+    }
+}
+
+pub fn listed(id: &str, name: &str, folder: &str) -> Entry {
+    Entry {
+        id: entry_id(id).expect("a local identifier of winget"),
+        name: name.into(),
+        folder: folder.into(),
+        commands: String::new(),
     }
 }
 

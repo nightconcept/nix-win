@@ -16,7 +16,9 @@ use crate::{
 };
 
 mod origin;
+mod windows;
 pub use origin::Origin;
+pub use windows::{Entry, SystemApps, WindowsApps, entry_id};
 
 const WINGET: Manager = Manager::Winget;
 
@@ -510,6 +512,8 @@ impl Arrivals {
 /// Reads and changes winget packages.
 pub struct Winget<'a> {
     pub runner: &'a dyn Runner,
+    /// Tells which apps Scoop installed.
+    pub windows: &'a dyn WindowsApps,
     pub program: PathBuf,
     /// A folder for the file `winget export` writes.
     pub scratch: PathBuf,
@@ -733,6 +737,7 @@ impl Winget<'_> {
                 runner: self.runner,
                 winget: &self.program,
             },
+            windows: self.windows,
             program: self.program.clone(),
             scratch: self.scratch.clone(),
             scoop_apps: self.scoop_apps.clone(),
@@ -861,7 +866,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::testing::{Fake, exit, ok};
+    use crate::testing::{Fake, Unchanging, exit, ok};
 
     fn package(id: &str, version: Option<&str>) -> Package {
         Package {
@@ -1052,6 +1057,7 @@ mod tests {
     fn winget<'a>(runner: &'a Fake, scratch: &std::path::Path) -> Winget<'a> {
         Winget {
             runner,
+            windows: &Unchanging,
             program: "winget".into(),
             scratch: scratch.into(),
             scoop_apps: vec![scratch.join("scoop/apps")],
@@ -1108,10 +1114,7 @@ mod tests {
     fn asking_for_terms(code: i32, can_accept: bool) -> Fake {
         Fake::new(move |cmd| {
             let accepts = cmd.args.contains(&"--accept-source-agreements".into());
-            if cmd.program == Path::new("powershell.exe") {
-                assert!(!accepts);
-                return ok("App\tC:\\App\\uninstall.exe\n");
-            }
+
             assert!(cmd.stdin.is_none() && cmd.args.contains(&"--disable-interactivity".into()));
             if !(accepts && can_accept) {
                 return exit(code, "[Y] Yes  [N] No:");
@@ -1308,7 +1311,7 @@ mod tests {
                 ok("Firefox [Mozilla.Firefox]\nVersion: 2.0\n")
             }
             "list" => ok("Name Id Version\n---\nFirefox Mozilla.Firefox 2.0\n"),
-            "-NoProfile" => ok("App\tC:\\App\\uninstall.exe\n"),
+
             _ => exporting_nothing(cmd),
         });
         let desired = Desired {
@@ -1344,8 +1347,7 @@ mod tests {
                 let details = "(1/2) S [Valve.Steam]\n(2/2) T [Twice.App]\nVersion: 1\n";
                 let answer = match cmd.args[0].as_str() {
                     "list" if !knows_details => return exit(1, "unknown option"),
-                    "list" => details.replace("(2/2)", &format!("Folder: {steam}\n(2/2)")),
-                    _ => "key\tvalue\n".into(),
+                    _ => details.replace("(2/2)", &format!("Folder: {steam}\n(2/2)")),
                 };
                 exporting(cmd).unwrap_or_else(|| ok(&answer))
             })

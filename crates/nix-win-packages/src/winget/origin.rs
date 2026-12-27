@@ -4,13 +4,13 @@
 //! some installers too, so their programs are in that list.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
-use super::Winget;
-use crate::Cmd;
-use crate::run::{check, run_ok};
+use super::windows::entry_id;
+use super::{NOT_FOUND, Winget};
+use crate::run::check;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Origin {
@@ -22,21 +22,6 @@ pub enum Origin {
     MaybeScoop,
     Other,
 }
-
-/// One line for each value, with the entry's key and a tab before it.
-const UNINSTALL_ENTRIES: &str = r"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-foreach ($root in 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node', 'HKCU:\SOFTWARE') {
-    $entries = Join-Path $root 'Microsoft\Windows\CurrentVersion\Uninstall'
-    if (-not (Test-Path $entries)) { continue }
-    foreach ($entry in Get-ChildItem $entries) {
-        foreach ($name in 'InstallLocation', 'UninstallString', 'QuietUninstallString', 'DisplayIcon') {
-            $value = $entry.GetValue($name)
-            if ($value) { $entry.PSChildName + [char]9 + ($value -replace '\s+', ' ') }
-        }
-    }
-}";
 
 /// Scoop's folders of apps, and what is in them.
 struct ScoopApps {
@@ -92,9 +77,22 @@ impl ScoopApps {
     }
 }
 
-/// The lines of `winget list --details` about each package. The labels are translated, so only the shape
-/// of the first line of each counts: `(3/176) Name [Id]`, without the count when there is only one.
-fn details_of<'a>(output: &'a str, id: &str) -> Vec<Vec<&'a str>> {
+/// A package in the output of `winget list --details`.
+pub(super) struct Listed {
+    pub id: String,
+    lines: Vec<String>,
+}
+
+impl Listed {
+    /// The entry in Windows' lists that winget takes for this package.
+    pub fn entry(&self) -> Option<String> {
+        self.lines.iter().find_map(|line| entry_in(line))
+    }
+}
+
+/// The labels are translated, so only the shape of the first line of each package counts:
+/// `(3/176) Name [Id]`, without the count when there is only one.
+fn parse_details(output: &str) -> Vec<Listed> {
     let is_count = |word: &str| {
         let count = word
             .strip_prefix('(')
@@ -102,82 +100,92 @@ fn details_of<'a>(output: &'a str, id: &str) -> Vec<Vec<&'a str>> {
         let numbers = count.and_then(|count| count.split_once('/'));
         numbers.is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
     };
-    let end = format!(" [{}]", id.to_lowercase());
-    let mut found: Vec<Vec<_>> = Vec::new();
-    let mut is_inside = false;
+    let mut found: Vec<Listed> = Vec::new();
     for line in output.split(['\n', '\r']).map(str::trim) {
-        let is_ours = line.to_lowercase().ends_with(&end);
-        if is_ours || line.split(' ').next().is_some_and(is_count) {
-            is_inside = is_ours;
-            if is_ours {
-                found.push(Vec::new());
-            }
-        } else if let (true, Some(lines)) = (is_inside, found.last_mut()) {
-            lines.push(line);
+        let id = line
+            .strip_suffix(']')
+            .and_then(|line| line.rsplit_once(" ["));
+        let is_first = found.is_empty() || line.split(' ').next().is_some_and(is_count);
+        match (id, found.last_mut()) {
+            (Some((_, id)), _) if is_first => found.push(Listed {
+                id: id.into(),
+                lines: Vec::new(),
+            }),
+            (_, Some(package)) => package.lines.push(line.into()),
+            _ => {}
         }
     }
     found
 }
 
-/// The key in the registry, from `ARP\Machine\X64\GnuPG`.
-fn uninstall_key(line: &str) -> Option<String> {
-    let (_, identifier) = line.split_once(r"ARP\")?;
-    Some(identifier.splitn(3, '\\').nth(2)?.to_lowercase())
+/// From a line such as `Local Identifier: ARP\Machine\X64\GnuPG`, but not from a path with such a part.
+fn entry_in(line: &str) -> Option<String> {
+    ["ARP\\", "MSIX\\"].iter().find_map(|list| {
+        let at = line.find(list)?;
+        let is_label = line[..at].trim_end().ends_with([':', '\u{ff1a}']);
+        is_label.then(|| entry_id(&line[at..])).flatten()
+    })
 }
 
 impl Winget<'_> {
+    /// Every installed package that winget knows, with its details.
+    pub(super) fn details(&self) -> Result<Vec<Listed>> {
+        const WHAT: &str = "winget list --details";
+        let output = check(self.ask(["list", "--details"], WHAT)?, WHAT)?;
+        Ok(parse_details(&output.text()))
+    }
+
+    /// The same for one id, once for each copy. winget only recognises some packages this way, and others
+    /// only in the list of all.
+    pub(super) fn details_of(&self, id: &str) -> Result<Vec<Listed>> {
+        const WHAT: &str = "winget list --details";
+        let output = self.ask(["list", "--id", id, "--exact", "--details"], WHAT)?;
+        let mut packages = match output.code {
+            NOT_FOUND => Vec::new(),
+            _ => parse_details(&check(output, WHAT)?.text()),
+        };
+        packages.retain(|package| package.id.eq_ignore_ascii_case(id));
+        Ok(packages)
+    }
+
     /// The origin of each package, in the order of `ids`. One that is there twice counts as Scoop's when
     /// one of the two is.
     pub(super) fn origins(&self, ids: &[&str]) -> Result<Vec<Origin>> {
         if self.scoop_apps.is_empty() {
             bail!("it is unknown where Scoop is");
         }
-        const WHAT: &str = "winget list --details";
-        let mut details = check(self.ask(["list", "--details"], WHAT)?, WHAT)?.text();
-        // winget only recognises some of them when it is asked for their id.
+        let is = |id: &str| {
+            let id = id.to_string();
+            move |package: &&Listed| package.id.eq_ignore_ascii_case(&id)
+        };
+        let mut details = self.details()?;
         for id in ids {
-            if details_of(&details, id).is_empty() {
-                let one = self.ask(["list", "--id", id, "--exact", "--details"], WHAT)?;
-                if one.success() {
-                    // The number ends the package before it.
-                    details += &format!("\n(1/1)\n{}", one.text());
-                }
+            if !details.iter().any(|package| is(id)(&package)) {
+                details.extend(self.details_of(id).unwrap_or_default());
             }
         }
-        let args = [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            UNINSTALL_ENTRIES,
-        ];
-        // Part of Windows, unlike pwsh.
-        let cmd = Cmd::new(Path::new("powershell.exe")).args(args);
-        let entries = run_ok(self.runner, &cmd, "the list of installed programs")?.text();
-        let entries = entries.lines().filter_map(|line| line.split_once('\t'));
-        let entries: Vec<_> = entries.collect();
-        if entries.is_empty() {
-            bail!("Windows lists no installed programs");
-        }
-
         let scoop = ScoopApps::read(&self.scoop_apps);
-        let keys: BTreeSet<_> = entries
-            .iter()
-            .filter(|(_, value)| scoop.are_named_in(value))
-            .map(|(key, _)| key.to_lowercase())
-            .collect();
-        let is_scoops = |line: &&str| {
-            scoop.are_named_in(line) || uninstall_key(line).is_some_and(|key| keys.contains(&key))
+        let mut entries = self.windows.read()?;
+        entries.retain(|entry| {
+            scoop.are_named_in(&entry.folder) || scoop.are_named_in(&entry.commands)
+        });
+        let is_scoops = |package: &Listed| {
+            let entry = package.entry();
+            let mut lines = package.lines.iter();
+            lines.any(|line| scoop.are_named_in(line))
+                || entries
+                    .iter()
+                    .any(|other| Some(&other.id) == entry.as_ref())
         };
         let origin = |id: &&str| {
-            let packages = details_of(&details, id);
-            if packages.iter().flatten().any(is_scoops) {
+            if details.iter().filter(is(id)).any(is_scoops) {
                 Origin::Scoop
             } else if scoop.have_the_name_of(id) {
                 Origin::MaybeScoop
-            } else if packages.is_empty() {
-                Origin::Unknown
-            } else {
+            } else if details.iter().any(|package| is(id)(&package)) {
                 Origin::Other
+            } else {
+                Origin::Unknown
             }
         };
         Ok(ids.iter().map(origin).collect())
@@ -186,8 +194,11 @@ impl Winget<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
-    use crate::testing::{Fake, exit, ok};
+    use crate::testing::{Fake, Lists, exit, listed, ok};
+    use crate::winget::Entry;
 
     const DETAILS: &str = "\r   - \r(1/6) AutoHotkey (user) [AutoHotkey.AutoHotkey]\r\n\
         Version: 2.0.35\r\n\
@@ -204,10 +215,27 @@ mod tests {
         Lokale ID: ARP\\User\\X64\\Two\r\n\
         (6/6) Two [A.Two]\r\n\
         Lokale ID: ARP\\Machine\\X64\\Two_Old\r\n";
-    const ENTRIES: &str = "AutoHotkey\tC:\\AutoHotkey\r\n\
-        PLEX\t\"C:\\Users\\zoë\\scoop\\apps\\plex-desktop\\current\\Uninstall.exe\" /S\r\n\
-        Two_old\tc:/users/zoë/scoop/apps/two/1/x.exe,0\r\n\
-        Steam\tC:\\Program Files\\Steam\r\n";
+    /// Each with its folder and its command.
+    const ENTRIES: [(&str, &str, &str); 5] = [
+        (r"ARP\User\X64\AutoHotkey", r"C:\AutoHotkey", ""),
+        (
+            r"ARP\Machine\X86\PLEX",
+            "",
+            r#""C:\Users\zoë\scoop\apps\plex-desktop\current\Uninstall.exe" /S"#,
+        ),
+        (
+            r"ARP\Machine\X64\Two_old",
+            "",
+            "c:/users/zoë/scoop/apps/two/1/x.exe,0",
+        ),
+        (r"ARP\Machine\X86\Steam", r"C:\Program Files\Steam", ""),
+        // Another entry with the same key, in another list.
+        (
+            r"ARP\User\X64\Steam",
+            r"C:\Users\Zoë\scoop\apps\steam\1",
+            "",
+        ),
+    ];
 
     #[test]
     fn what_scoop_installed_is_known_by_its_folder_or_name() {
@@ -223,7 +251,7 @@ mod tests {
             "A.ById",
             "A.Late",
         ];
-        let origins = |folders: &[&Path], details: &'static str, entries: &'static str| {
+        let origins = |folders: &[&Path], details: &'static str, can_read: bool| {
             let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
                 "list" if details.is_empty() => exit(1, "--details isn't known"),
                 "list" if cmd.args[1] == "--id" => match cmd.args[2].as_str() {
@@ -231,11 +259,19 @@ mod tests {
                     "A.Late" => ok("Late [A.Late]\r\nOrt: C:\\Users\\Zoë\\scoop\\apps\\late\r\n"),
                     _ => exit(1, "no package"),
                 },
-                "list" => ok(details),
-                _ => ok(entries),
+                _ => ok(details),
+            });
+            let windows = Lists::new(move || {
+                let entry = |(id, folder, commands): (&str, &str, &str)| Entry {
+                    commands: commands.into(),
+                    ..listed(id, "", folder)
+                };
+                anyhow::ensure!(can_read, "access denied");
+                Ok(ENTRIES.map(entry).into())
             });
             let winget = Winget {
                 runner: &runner,
+                windows: &windows,
                 program: "winget".into(),
                 scratch: temp.path().into(),
                 scoop_apps: folders.iter().map(|folder| folder.to_path_buf()).collect(),
@@ -244,7 +280,7 @@ mod tests {
         };
         let folders = [Path::new("C:/Users/Zoë/scoop/apps"), temp.path()];
         assert_eq!(
-            origins(&folders, DETAILS, ENTRIES).unwrap(),
+            origins(&folders, DETAILS, true).unwrap(),
             [
                 Origin::Scoop,
                 Origin::Scoop,
@@ -256,10 +292,22 @@ mod tests {
                 Origin::Scoop,
             ]
         );
-        assert!(origins(&folders, "", ENTRIES).is_err());
-        assert!(origins(&folders, DETAILS, "").is_err());
-        assert!(origins(&[], DETAILS, ENTRIES).is_err());
+        assert!(origins(&folders, "", true).is_err());
+        assert!(origins(&folders, DETAILS, false).is_err());
+        assert!(origins(&[], DETAILS, true).is_err());
         let one = "Steam [Valve.Steam]\nLocal Identifier: ARP\\Machine\\X86\\Steam\n";
-        assert_eq!(origins(&folders, one, ENTRIES).unwrap()[3], Origin::Other);
+        assert_eq!(origins(&folders, one, true).unwrap()[3], Origin::Other);
+    }
+
+    #[test]
+    fn details_say_which_entry_in_windows_lists_a_package_is() {
+        let entry = |details: &str| parse_details(details)[0].entry();
+        let plex = parse_details(DETAILS).swap_remove(1);
+        assert_eq!(plex.id, "Plex.Plex");
+        assert_eq!(plex.entry().as_deref(), Some(r"arp\machine\x86\plex"));
+        let store = "ツール [9NBLGGH4]\nローカル識別子： MSIX\\A.App_1.2_x64__8wek\n";
+        assert_eq!(entry(store).as_deref(), Some(r"msix\a.app_8wek"));
+        let path = "Tool [A.Tool]\nInstalled Location: C:\\ARP\\Machine\\X64\\Tool\n";
+        assert_eq!(entry(path), None);
     }
 }

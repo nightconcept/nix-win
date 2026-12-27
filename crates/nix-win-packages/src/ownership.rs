@@ -3,12 +3,12 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+
 use std::rc::Rc;
 
 use serde_json::json;
 
-use crate::testing::{Fake, Random, exit, ok};
+use crate::testing::{Fake, Random, Unchanging, exit, ok};
 use crate::{Action, AppRecord, Change, Cmd, Manager, Output, Report, npm, winget};
 
 const NAMES: [&str; 5] = ["A.One", "A.Two", "A.Three", "A.Four", "A.Five"];
@@ -138,9 +138,6 @@ impl Pc {
     }
 
     fn winget(&mut self, cmd: &Cmd) -> Output {
-        if cmd.program == Path::new("powershell.exe") {
-            return ok("App\tC:\\App\\uninstall.exe\n");
-        }
         let value = |name: &str| {
             let at = cmd.args.iter().position(|arg| arg == name);
             at.map_or("", |at| cmd.args[at + 1].as_str())
@@ -362,6 +359,7 @@ fn a_rollback_removes_only_winget_apps_that_nix_win_was_seen_to_bring() {
         let runner = Fake::new(move |cmd| world.borrow_mut().winget(cmd));
         let winget = winget::Winget {
             runner: &runner,
+            windows: &Unchanging,
             program: "winget".into(),
             scratch: temp.path().into(),
             scoop_apps: vec![temp.path().join("scoop/apps")],

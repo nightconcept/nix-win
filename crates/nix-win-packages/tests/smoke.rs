@@ -16,6 +16,15 @@ fn git(folder: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// No test reads Windows' own lists of apps, so cleanup can't tell which ones Scoop installed.
+struct NotRead;
+
+impl winget::WindowsApps for NotRead {
+    fn read(&self) -> anyhow::Result<Vec<winget::Entry>> {
+        anyhow::bail!("not read in a test")
+    }
+}
+
 #[test]
 #[ignore = "reads the real PC"]
 fn read_this_pc() {
@@ -72,6 +81,7 @@ fn read_this_pc() {
     ];
     let winget = winget::Winget {
         scoop_apps,
+        windows: &NotRead,
         runner: &SystemRunner,
         program: "winget.exe".into(),
         scratch: temp.path().into(),
