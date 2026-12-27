@@ -122,8 +122,10 @@ pub(crate) fn program_files(registry: &dyn Registry) -> Result<PathBuf> {
         .context("Windows didn't name its Program Files folder")
 }
 
+const OWN: &str = "nix-win-script-";
+
 impl LiveScripts {
-    /// `folder` is for nothing else.
+    /// Someone else may keep files in `folder` too.
     pub(crate) fn new(tools: Tools, folder: PathBuf, admin: bool) -> Self {
         Self {
             tools,
@@ -146,7 +148,7 @@ impl LiveScripts {
         std::fs::create_dir_all(&self.folder)
             .with_context(|| format!("make {}", self.folder.display()))?;
         let folder = tempfile::Builder::new()
-            .prefix("nix-win-script-")
+            .prefix(OWN)
             .tempdir_in(&self.folder)
             .with_context(|| format!("make a folder in {}", self.folder.display()))?;
         let script = folder.path().join("script.ps1");
@@ -218,7 +220,16 @@ impl Scripts for LiveScripts {
 
     // A program that a script started may still have its output open. A later run deletes that.
     fn clear(&self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
+        let found = std::fs::read_dir(&self.folder).into_iter().flatten();
+        let own = found.flatten().filter(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with(OWN)
+        });
+        for folder in own {
+            let _ = std::fs::remove_dir_all(folder.path());
+        }
+        // Only an empty one goes.
+        let _ = std::fs::remove_dir(&self.folder);
     }
 }
 
@@ -226,6 +237,25 @@ impl Scripts for LiveScripts {
 mod tests {
     use super::*;
     use crate::testing::FakePc;
+
+    #[test]
+    fn only_folders_of_nix_win_are_cleared() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("scripts");
+        let scripts = LiveScripts::new(Tools::default(), folder.clone(), false);
+        scripts.clear();
+        std::fs::create_dir_all(folder.join("nix-win-script-a").join("b")).unwrap();
+        std::fs::create_dir_all(folder.join("theirs")).unwrap();
+        std::fs::write(folder.join("theirs.ps1"), "").unwrap();
+        scripts.clear();
+        let left = std::fs::read_dir(&folder).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["theirs", "theirs.ps1"]);
+        std::fs::remove_dir(folder.join("theirs")).unwrap();
+        std::fs::remove_file(folder.join("theirs.ps1")).unwrap();
+        scripts.clear();
+        assert!(!folder.exists());
+    }
 
     fn each_powershell(check: impl Fn(&dyn Fn(&str) -> ScriptRun, &Path)) {
         let temp = tempfile::tempdir().unwrap();
