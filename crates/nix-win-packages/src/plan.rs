@@ -220,6 +220,8 @@ enum Fate {
     MaybeAdded,
     /// It was there, and was to be changed or removed. What came of that wasn't seen.
     MaybeRemoved,
+    /// It was to be there, and the manager couldn't say yet whether it was there already.
+    Unread,
 }
 
 /// Which apps one `apply` brought to the PC and which it took away, what they needed included.
@@ -239,13 +241,21 @@ pub struct Since {
 }
 
 impl AppRecord {
-    fn set(&mut self, change: &Change, fate: Fate) {
-        let name = match change.manager {
-            Manager::Npm => change.name.clone(),
-            Manager::Scoop | Manager::Winget => change.name.to_lowercase(),
+    fn set(&mut self, manager: Manager, name: &str, fate: Fate) {
+        let name = match manager {
+            Manager::Npm => name.to_string(),
+            Manager::Scoop | Manager::Winget => name.to_lowercase(),
         };
-        let apps = self.0.entry(change.manager).or_default();
-        apps.insert(name, fate);
+        self.0.entry(manager).or_default().insert(name, fate);
+    }
+
+    /// What is declared of a manager that can only be read during `apply`.
+    pub(crate) fn unread<'a>(manager: Manager, names: impl Iterator<Item = &'a String>) -> Self {
+        let mut record = Self::default();
+        for name in names {
+            record.set(manager, name, Fate::Unread);
+        }
+        record
     }
 
     /// A change that is planned.
@@ -261,19 +271,20 @@ impl AppRecord {
             }
             _ => return,
         };
-        self.set(change, fate);
+        self.set(change.manager, &change.name, fate);
     }
 
     /// Take over what a change, or an attempt at one, has done: whether its app was on the PC before and
     /// is now. `None` when the PC couldn't be read afterwards.
     pub(crate) fn note(&mut self, change: &Change, was_there: bool, is_there: Option<bool>) {
-        match (was_there, is_there) {
-            (false, None) => self.set(change, Fate::MaybeAdded),
-            (true, None) => self.set(change, Fate::MaybeRemoved),
-            (false, Some(true)) => self.set(change, Fate::Added),
-            (true, Some(false)) => self.set(change, Fate::Removed),
-            _ => {}
-        }
+        let fate = match (was_there, is_there) {
+            (false, None) => Fate::MaybeAdded,
+            (true, None) => Fate::MaybeRemoved,
+            (false, Some(true)) => Fate::Added,
+            (true, Some(false)) => Fate::Removed,
+            _ => return,
+        };
+        self.set(change.manager, &change.name, fate);
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -298,10 +309,10 @@ impl AppRecord {
         for (name, fates) in first_and_last {
             match fates {
                 (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed) => {}
-                (_, Fate::Added) => since.ours.push(name.clone()),
-                (_, Fate::MaybeAdded | Fate::MaybeRemoved) => {
+                (Fate::Unread, _) | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread) => {
                     since.left.insert(name.clone(), UNSURE.into());
                 }
+                (_, Fate::Added) => since.ours.push(name.clone()),
             }
         }
         since
@@ -365,7 +376,7 @@ mod tests {
 
     #[test]
     fn only_apps_that_were_not_there_and_came_from_nix_win_are_ours() {
-        use Fate::{Added, MaybeAdded, MaybeRemoved, Removed};
+        use Fate::{Added, MaybeAdded, MaybeRemoved, Removed, Unread};
         let record = |apps: &[(&str, Fate)]| {
             let apps = apps.iter().map(|(name, fate)| (name.to_string(), *fate));
             AppRecord(BTreeMap::from([(Manager::Npm, apps.collect())]))
@@ -380,6 +391,7 @@ mod tests {
                 ("killed", MaybeAdded),
                 ("done-later", MaybeAdded),
                 ("was-there", MaybeRemoved),
+                ("unread", Unread),
             ]),
             record(&[
                 ("back", Added),
@@ -387,6 +399,7 @@ mod tests {
                 ("changed", MaybeRemoved),
                 ("done-later", Added),
                 ("was-there", Added),
+                ("unread", Added),
             ]),
             record(&[("more", Added)]),
         ];
@@ -394,7 +407,7 @@ mod tests {
         let records: Vec<AppRecord> = serde_json::from_str(&kept).unwrap();
         let since = AppRecord::since(&records, Manager::Npm);
         assert_eq!(since.ours, ["done-later", "more", "new"]);
-        assert!(since.left.keys().eq(["changed", "killed"]));
+        assert!(since.left.keys().eq(["changed", "killed", "unread"]));
         let none = Since::default();
         assert_eq!(AppRecord::since(&records, Manager::Scoop), none);
         assert_eq!(AppRecord::since(&[], Manager::Npm), none);

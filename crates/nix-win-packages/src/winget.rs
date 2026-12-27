@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::redact::clean;
 use crate::run::{check, run};
-use crate::{Action, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version};
+use crate::{
+    Action, AppRecord, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version,
+};
 
 mod origin;
 pub use origin::Origin;
@@ -110,8 +112,10 @@ pub struct Installed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     plan: crate::Plan,
-    /// What to compare again once the terms are accepted.
-    unread: Option<Desired>,
+    desired: Desired,
+    /// What is expected of the packages that need the terms of a source to be accepted first. Then
+    /// everything is compared again.
+    after_terms: Option<AppRecord>,
 }
 
 impl Deref for Plan {
@@ -125,7 +129,14 @@ impl Deref for Plan {
 impl Plan {
     /// Whether [`Winget::apply`] has to accept the terms of a source before it knows what to change.
     pub fn needs_terms(&self) -> bool {
-        self.unread.is_some()
+        self.after_terms.is_some()
+    }
+
+    /// As [`crate::Plan::expected`], with what the terms keep out of the plan.
+    pub fn expected(&self) -> AppRecord {
+        let mut record = self.plan.expected();
+        record.merge(self.after_terms.clone().unwrap_or_default());
+        record
     }
 }
 
@@ -216,9 +227,11 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     if observed.needs_terms {
         let why = format!("{NeedsTerms}. Until then its apps can't be listed");
         plan.push(WINGET, "all packages", None, Action::Leave { why });
+        let ids = desired.packages.iter().map(|package| &package.id);
         return Ok(Plan {
             plan,
-            unread: Some(desired.clone()),
+            desired: desired.clone(),
+            after_terms: Some(AppRecord::unread(WINGET, ids)),
         });
     }
     let mut unknown = None;
@@ -291,7 +304,11 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
         let message = format!("none are removed, because winget can't tell the version of {id}");
         plan.problem(WINGET, UNDECLARED, message);
     }
-    Ok(Plan { plan, unread: None })
+    Ok(Plan {
+        plan,
+        desired: desired.clone(),
+        after_terms: None,
+    })
 }
 
 fn compare_version(package: &Package, installed: Option<&str>) -> Option<Action> {
@@ -559,9 +576,14 @@ impl Winget<'_> {
     }
 
     /// Take out the changes to a version that winget doesn't offer, and make each a problem. Asks winget
-    /// about each package that would change.
+    /// about each package that would change. One whose source wants its terms accepted first is left for
+    /// [`apply`](Self::apply) to ask about again.
     pub fn without_unavailable(&self, plan: Plan) -> Plan {
-        let Plan { mut plan, unread } = plan;
+        let Plan {
+            mut plan,
+            desired,
+            mut after_terms,
+        } = plan;
         for change in std::mem::take(&mut plan.changes) {
             let wanted = match &change.action {
                 Action::Install {
@@ -579,14 +601,26 @@ impl Winget<'_> {
             let why = match self.versions(&change.name, source) {
                 Ok(versions) if versions.iter().any(is_wanted) => None,
                 Ok(_) => Some(format!("winget no longer offers version {wanted}")),
-                Err(error) => Some(format!("can't tell if {wanted} is offered: {error:#}")),
+                Err(error) => {
+                    let why = format!("can't tell if {wanted} is offered: {error:#}");
+                    if error.is::<NeedsTerms>() {
+                        after_terms.get_or_insert_default().expect(&change);
+                        plan.push(WINGET, &change.name, Some(source), Action::Leave { why });
+                        continue;
+                    }
+                    Some(why)
+                }
             };
             match why {
                 Some(why) => plan.problem(WINGET, &change.name, why),
                 None => plan.changes.push(change),
             }
         }
-        Plan { plan, unread }
+        Plan {
+            plan,
+            desired,
+            after_terms,
+        }
     }
 
     fn versions(&self, id: &str, source: &str) -> Result<Vec<String>> {
@@ -622,9 +656,10 @@ impl Winget<'_> {
             scratch: self.scratch.clone(),
             scoop_apps: self.scoop_apps.clone(),
         };
-        let Some(desired) = &plan.unread else {
+        if !plan.needs_terms() {
             return winget.change_all(plan, say);
-        };
+        }
+        let desired = &plan.desired;
         say("winget: accept the terms of its sources, and look at the installed apps");
         let observed = winget.read(desired);
         let plan = observed.and_then(|observed| compare(desired, &observed));
@@ -1099,6 +1134,46 @@ mod tests {
             assert_eq!(gone, 0, "{told}");
             assert!(told.contains("version of A.Kept"), "{told}");
         }
+    }
+
+    #[test]
+    fn terms_that_only_show_asks_for_are_accepted_by_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let has_app = std::rc::Rc::new(std::cell::Cell::new(false));
+        let runner = Fake::new(move |cmd| {
+            let accepts = cmd.args.contains(&"--accept-source-agreements".into());
+            match cmd.args[0].as_str() {
+                "show" if !accepts => exit(TERMS_NOT_ACCEPTED[0], ""),
+                "show" => ok("Version\n---\n2.0\n"),
+                "install" => {
+                    has_app.set(true);
+                    ok("")
+                }
+                "list" if has_app.get() => ok("Name Id Version\n---\nNew A.New 2.0\n"),
+                "list" => exit(NOT_FOUND, ""),
+                _ => exporting_nothing(cmd),
+            }
+        });
+        let desired = Desired {
+            packages: vec![package("A.New", Some("2.0"))],
+            ..Desired::default()
+        };
+        let winget = winget(&runner, temp.path());
+        let observed = winget.read(&desired).unwrap();
+        let plan = winget.without_unavailable(compare(&desired, &observed).unwrap());
+        assert_eq!(plan.problems, []);
+        assert!(plan.needs_terms());
+        let line = plan.changes[0].to_string();
+        assert!(
+            line.contains("A.New") && line.contains("a switch accepts them"),
+            "{line}"
+        );
+        assert!(!runner.lines().concat().contains("agreements"));
+        let expected = serde_json::to_string(&plan.expected()).unwrap();
+        assert_eq!(expected, r#"{"winget":{"a.new":"maybeAdded"}}"#);
+        let report = winget.apply(&plan, &|_| {});
+        assert_eq!(report.problems, []);
+        assert_eq!(report.done.len(), 1);
     }
 
     #[test]
