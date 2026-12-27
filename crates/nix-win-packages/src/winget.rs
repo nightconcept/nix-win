@@ -224,9 +224,9 @@ impl Desired {
     }
 }
 
-/// What to change so that `observed` becomes `desired`. With no package declared, only `absent` ones are
-/// removed. Nothing is while winget can't tell the version of a declared package, and no package is whose
-/// own version or origin is unknown.
+/// What to change so that `observed` becomes `desired`. No package is removed whose own version or origin is
+/// unknown. Cleanup removes nothing when no package is declared, or while winget can't tell the version of a
+/// declared one. An `absent` package goes all the same.
 pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     desired.validate()?;
     let mut plan = crate::Plan::default();
@@ -260,17 +260,13 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     }
     const UNDECLARED: &str = "undeclared packages";
     let cleans_up = desired.cleanup == Cleanup::Uninstall;
-    let mut would_remove = cleans_up && !desired.packages.is_empty();
     let mut unversioned = Vec::new();
     let mut unplaced = Vec::new();
     for installed in &observed.packages {
         let id = installed.id.as_str();
         let action = if let Some(why) = desired.why_left(id) {
             Action::Leave { why: why.clone() }
-        } else if !desired.may_remove(id) {
-            continue;
-        } else if unknown.is_some() {
-            would_remove = true;
+        } else if !desired.may_remove(id) || (unknown.is_some() && !desired.is_absent(id)) {
             continue;
         } else {
             let why = match (&installed.version, installed.origin) {
@@ -306,8 +302,9 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     if cleans_up && desired.packages.is_empty() {
         let why = "no packages are declared, so none are removed".into();
         plan.push(WINGET, UNDECLARED, None, Action::Leave { why });
-    } else if let (true, Some(id)) = (would_remove, unknown) {
-        let message = format!("none are removed, because winget can't tell the version of {id}");
+    } else if let (true, Some(id)) = (cleans_up, unknown) {
+        let message =
+            format!("cleanup removes none, because winget can't tell the version of {id}");
         plan.problem(WINGET, UNDECLARED, message);
     }
     Ok(Plan {
@@ -929,10 +926,10 @@ mod tests {
         for version in [Some("1"), None] {
             desired.packages = vec![package("A.Kept", version)];
             let lines = lines(&desired, &unknown);
-            assert!(!lines.concat().contains("uninstall"), "{lines:?}");
+            assert!(!lines.concat().contains("uninstall A.Extra"), "{lines:?}");
             assert_eq!(
                 lines.last().unwrap(),
-                "winget: undeclared packages: none are removed, because winget can't tell the \
+                "winget: undeclared packages: cleanup removes none, because winget can't tell the \
                  version of A.Kept"
             );
         }
@@ -1155,14 +1152,12 @@ mod tests {
         let mut observed = all.clone();
         observed[1].origin = Origin::Scoop;
         assert_eq!(removed(&desired, &observed).0, 1);
-        for cleanup in [Cleanup::Uninstall, Cleanup::None] {
-            desired.cleanup = cleanup;
-            let mut observed = all.clone();
-            observed[0].version = None;
-            let (gone, told) = removed(&desired, &observed);
-            assert_eq!(gone, 0, "{told}");
-            assert!(told.contains("version of A.Kept"), "{told}");
-        }
+        desired.absent.clear();
+        let mut observed = all.clone();
+        observed[0].version = None;
+        let (gone, told) = removed(&desired, &observed);
+        assert_eq!(gone, 0, "{told}");
+        assert!(told.contains("version of A.Kept"), "{told}");
     }
 
     #[test]
@@ -1622,5 +1617,31 @@ mod tests {
         assert_eq!(latest.versions.len(), 1);
         assert_eq!(latest.problems.len(), 1);
         assert_eq!(latest.problems[0].name, "A.Gone");
+    }
+
+    #[test]
+    fn an_absent_app_goes_whatever_the_version_of_another() {
+        let mut desired = Desired {
+            packages: vec![package("Ubisoft.Connect", Some("1"))],
+            absent: vec!["Microsoft.OneDrive".into()],
+            ..Desired::default()
+        };
+        let observed = [
+            installed("Ubisoft.Connect", None),
+            known("Microsoft.OneDrive", Some("26")),
+            known("A.Extra", Some("1")),
+        ];
+        let gone = "winget: uninstall Microsoft.OneDrive".to_string();
+        let told = lines(&desired, &observed);
+        assert!(told.contains(&gone), "{told:?}");
+        assert_eq!(told.len(), 2, "{told:?}");
+        desired.cleanup = Cleanup::Uninstall;
+        let told = lines(&desired, &observed);
+        assert!(told.contains(&gone), "{told:?}");
+        assert!(!told.concat().contains("uninstall A.Extra"), "{told:?}");
+        assert!(
+            told[2].contains("the version of Ubisoft.Connect"),
+            "{told:?}"
+        );
     }
 }

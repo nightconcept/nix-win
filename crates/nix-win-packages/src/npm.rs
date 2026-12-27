@@ -145,8 +145,8 @@ impl Desired {
     }
 }
 
-/// What to change so that `observed` becomes `desired`. Nothing is removed when no package is declared or
-/// when npm's list may not be whole.
+/// What to change so that `observed` becomes `desired`. Cleanup removes nothing when no package is declared,
+/// or while npm's list may not be whole or lacks a version. A retired package goes when npm lists its own.
 pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     desired.validate()?;
     let mut plan = crate::Plan::default();
@@ -203,37 +203,46 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
 
 fn remove(desired: &Desired, observed: &Observed, plan: &mut crate::Plan) {
     const ALL: &str = "undeclared packages";
-    let mut removes_all = desired.cleanup == Cleanup::Uninstall;
-    if removes_all && desired.packages.is_empty() {
+    let is_declared = |name: &str| desired.packages.iter().any(|p| p.name == name);
+    let mut cleans_up = desired.cleanup == Cleanup::Uninstall;
+    if cleans_up && desired.packages.is_empty() {
         let why = "no packages are declared, so none are removed".into();
         plan.push(NPM, ALL, None, Action::Leave { why });
-        removes_all = false;
-    }
-    if !removes_all && desired.retired.is_empty() {
-        return;
-    }
-    if let Some(why) = &observed.incomplete {
-        return plan.problem(NPM, ALL, format!("none are removed: {why}"));
+        cleans_up = false;
     }
     let mut unknown = observed.packages.iter().filter(|p| p.version.is_none());
-    if let Some(package) = unknown.next() {
-        let name = &package.name;
-        let message = format!("none are removed: npm can't tell the version of {name}");
-        return plan.problem(NPM, ALL, message);
+    let doubt = observed.incomplete.clone().or_else(|| {
+        let name = &unknown.next()?.name;
+        Some(format!("npm can't tell the version of {name}"))
+    });
+    if let (true, Some(why)) = (cleans_up, doubt) {
+        plan.problem(NPM, ALL, format!("cleanup removes none: {why}"));
+        cleans_up = false;
     }
+    let is_retired = |name: &str| desired.retired.iter().any(|retired| retired == name);
     for installed in &observed.packages {
         let name = installed.name.as_str();
-        let declared = desired.packages.iter().any(|p| p.name == name);
-        let goes = removes_all || desired.retired.iter().any(|retired| retired == name);
-        if goes && !declared && !BUNDLED_WITH_NODE.contains(&name) {
-            let action = if installed.linked {
-                Action::Leave {
-                    why: "it is linked to a folder".into(),
-                }
-            } else {
-                Action::Uninstall
-            };
-            plan.push(NPM, name, None, action);
+        let goes = cleans_up || is_retired(name);
+        if !goes || is_declared(name) || BUNDLED_WITH_NODE.contains(&name) {
+            continue;
+        }
+        if installed.linked {
+            let why = "it is linked to a folder".into();
+            plan.push(NPM, name, None, Action::Leave { why });
+        } else if installed.version.is_none() {
+            plan.problem(NPM, name, "it stays, because npm can't tell its version");
+        } else {
+            plan.push(NPM, name, None, Action::Uninstall);
+        }
+    }
+    for name in desired.retired.iter().filter(|name| !is_declared(name)) {
+        let is_listed = observed.packages.iter().any(|p| p.name == *name);
+        if let (false, Some(why)) = (
+            is_listed || observed.missing.contains(name),
+            &observed.incomplete,
+        ) {
+            let message = format!("npm can't tell if it is installed, so it may stay: {why}");
+            plan.problem(NPM, name, message);
         }
     }
 }
@@ -530,7 +539,7 @@ mod tests {
             [
                 "npm: update known 1.0.0 -> 2.0.0",
                 "npm: install new 1.0.0",
-                "npm: undeclared packages: none are removed: npm ls failed: npm error missing: \
+                "npm: undeclared packages: cleanup removes none: npm ls failed: npm error missing: \
                  new, required by known",
             ]
         );
@@ -547,7 +556,7 @@ mod tests {
                 lines(&wanted, &list),
                 [
                     "npm: known: npm can't tell its version, so it is left as it is",
-                    "npm: undeclared packages: none are removed: npm can't tell the version of \
+                    "npm: undeclared packages: cleanup removes none: npm can't tell the version of \
                      known",
                 ],
                 "{entry}"
@@ -800,5 +809,32 @@ mod tests {
         assert_eq!(latest.versions["old-npm"], "1.2.3");
         assert_eq!(latest.versions["new-npm"], "23.1.1");
         assert_eq!(latest.problems[0].name, "gone");
+    }
+
+    #[test]
+    fn a_retired_package_goes_whatever_is_unknown_of_the_others() {
+        let mut desired = desired(&[("known", "1.0.0")], Cleanup::Uninstall);
+        desired.retired = ["old", "odd", "lost"].map(Into::into).into();
+        let list = r#"{"dependencies":{"known":{},"old":{"version":"1.0.0"},"odd":{},
+                       "extra":{"version":"1.0.0"}}}"#;
+        let mut observed = parse_list(list).unwrap();
+        let told = plan_lines(&desired, &observed).join("\n");
+        assert!(told.contains("npm: uninstall old"), "{told}");
+        assert!(
+            !told.contains("uninstall odd") && !told.contains("uninstall extra"),
+            "{told}"
+        );
+        assert!(
+            told.contains("npm: odd: ") && !told.contains("lost"),
+            "{told}"
+        );
+        observed.incomplete = Some("npm ls failed".into());
+        let told = plan_lines(&desired, &observed).join("\n");
+        assert!(told.contains("npm: uninstall old"), "{told}");
+        assert!(
+            told.contains("npm: lost: npm can't tell if it is installed"),
+            "{told}"
+        );
+        assert!(!told.contains("uninstall extra"), "{told}");
     }
 }
