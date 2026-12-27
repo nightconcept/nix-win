@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::registry::{Data, RegistryValue, ValueState};
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 /// The class of Windows' own handler for Win+E.
 const WIN_E_CLASS: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
@@ -65,6 +65,20 @@ impl FileManager {
         };
         arke.values()
     }
+}
+
+fn plan_values(
+    live: &[ValueState; 7],
+    original: &[ValueState; 7],
+    applied: &[ValueState; 7],
+) -> [Undo; 7] {
+    std::array::from_fn(|at| {
+        // Not every program has every value. Another program may have made this one since.
+        if original[at].value.is_none() && applied[at].value.is_none() && live[at].value.is_some() {
+            return Undo::Nothing;
+        }
+        live[at].plan_undo(&original[at], &applied[at])
+    })
 }
 
 impl Kind for FileManager {
@@ -141,9 +155,22 @@ impl Kind for FileManager {
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, pc: &Pc, _: &Self::State, original: &Self::State) -> Result<Outcome> {
-        for (place, original) in Self::places()?.iter().zip(original).rev() {
-            original.put_back(&*pc.registry, &place.key, &place.name)?;
+    fn plan_undo(&self, live: &Self::State, original: &Self::State, applied: &Self::State) -> Undo {
+        Undo::of_parts(plan_values(live, original, applied))
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        live: &Self::State,
+        original: &Self::State,
+        applied: &Self::State,
+    ) -> Result<Outcome> {
+        let plans = plan_values(live, original, applied);
+        for ((place, original), plan) in Self::places()?.iter().zip(original).zip(plans).rev() {
+            if plan == Undo::PutBack {
+                original.put_back(&*pc.registry, &place.key, &place.name)?;
+            }
         }
         Ok(Outcome::changed())
     }
@@ -230,7 +257,8 @@ mod tests {
         pc.files.write(Path::new(&manager.program), b"").unwrap();
         assert!(manager.apply(&pc).unwrap().changed);
         assert!(!manager.apply(&pc).unwrap().changed);
-        manager.undo(&pc, &original).unwrap();
+        let applied = manager.read(&pc).unwrap();
+        manager.undo(&pc, &original, &applied).unwrap();
         assert!(fake.world().registry.is_empty());
     }
 

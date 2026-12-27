@@ -10,7 +10,7 @@ pub use live::LiveTasks;
 
 use crate::Pc;
 use crate::feature::on_off;
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 /// A task as the Task Scheduler has it.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,44 +189,37 @@ impl Kind for ScheduledTask {
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, pc: &Pc, live: &TaskState, original: &TaskState) -> Result<Outcome> {
-        let path = &self.path;
-        match (&live.task, &original.task) {
-            (
-                _,
-                Some(TaskFound {
-                    enabled,
-                    own_xml: Some(xml),
-                }),
-            ) => {
-                self.register(pc, xml, *enabled)?;
+    fn plan_undo(&self, live: &TaskState, original: &TaskState, applied: &TaskState) -> Undo {
+        let is_own = |found: &TaskFound| found.own_xml.is_some();
+        match Undo::of(&live.task, &original.task, &applied.task) {
+            // There are still the empty folders that nix-win made.
+            Undo::Nothing if live != original && live.task.is_none() => Undo::PutBack,
+            // A task that someone else made is never deleted, and can't be made again.
+            Undo::PutBack
+                if live.task.as_ref().map(is_own) != original.task.as_ref().map(is_own)
+                    && !live.task.as_ref().is_some_and(is_own) =>
+            {
+                Undo::ChangedByHand
             }
-            (
-                Some(_),
-                Some(TaskFound {
-                    enabled,
-                    own_xml: None,
-                }),
-            ) => {
-                pc.tasks.set_enabled(path, *enabled)?;
-            }
-            (
-                Some(TaskFound {
-                    own_xml: Some(_), ..
-                }),
-                None,
-            ) => pc.tasks.delete(path)?,
-            (Some(_), None) => {
-                return Ok(Outcome::note(format!(
-                    "nix-win didn't make the task that is at {path} now; left as it is"
-                )));
-            }
-            (None, Some(_)) => {
-                return Ok(Outcome::note(format!(
-                    "this PC no longer has the task {path}"
-                )));
-            }
-            (None, None) => {}
+            undo => undo,
+        }
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        live: &TaskState,
+        original: &TaskState,
+        _: &TaskState,
+    ) -> Result<Outcome> {
+        match &original.task {
+            Some(TaskFound {
+                enabled,
+                own_xml: Some(xml),
+            }) => self.register(pc, xml, *enabled)?,
+            Some(TaskFound { enabled, .. }) => pc.tasks.set_enabled(&self.path, *enabled)?,
+            None if live.task.is_some() => pc.tasks.delete(&self.path)?,
+            None => {}
         }
         for folder in original.missing_folders.iter().rev() {
             pc.tasks.delete_folder_if_empty(folder)?;
@@ -271,7 +264,8 @@ mod tests {
             first.compare(&first.read(&pc).unwrap()),
             Comparison::Differs(_)
         ));
-        second.undo(&pc, &original).unwrap();
+        let applied = second.read(&pc).unwrap();
+        second.undo(&pc, &original, &applied).unwrap();
         assert_eq!(*fake.world(), Default::default());
     }
 
@@ -290,7 +284,11 @@ mod tests {
             .insert(wanted.path.to_lowercase(), theirs);
         let before = fake.world().clone();
         assert!(wanted.apply(&pc).is_err());
-        assert_eq!(wanted.undo(&pc, &absent).unwrap().notes.len(), 1);
+        let theirs = wanted.read(&pc).unwrap();
+        for applied in [&absent, &theirs] {
+            let undone = wanted.undo(&pc, &absent, applied).unwrap();
+            assert!(undone.changed_by_hand.is_some() && !undone.changed);
+        }
         assert_eq!(*fake.world(), before);
 
         let switched_off = ScheduledTask {
@@ -300,7 +298,8 @@ mod tests {
         };
         let original = switched_off.read(&pc).unwrap();
         assert!(switched_off.apply(&pc).unwrap().changed);
-        switched_off.undo(&pc, &original).unwrap();
+        let applied = switched_off.read(&pc).unwrap();
+        switched_off.undo(&pc, &original, &applied).unwrap();
         assert_eq!(*fake.world(), before);
     }
 

@@ -19,7 +19,7 @@ use windows::core::{HSTRING, PCWSTR};
 use crate::Pc;
 use crate::found::Found;
 use crate::registry::{Key, LiveRegistry, RawValue, Registry};
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 /// When Windows starts a service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,18 +205,51 @@ impl Kind for Service {
         }
     }
 
-    fn put_back(&self, pc: &Pc, live: &Self::State, original: &Self::State) -> Result<Outcome> {
-        match (&live.0, &original.0) {
-            (Some(live), Some(original)) => self.bring_to(pc, live, original),
-            (None, _) => Ok(Outcome::note(format!(
-                "this PC no longer has the service {}",
-                self.name
-            ))),
-            (Some(_), None) => Ok(Outcome::note(format!(
-                "the service {} was installed since; left as it is",
-                self.name
-            ))),
-        }
+    fn plan_undo(&self, live: &Self::State, original: &Self::State, applied: &Self::State) -> Undo {
+        let (Some(now), Some(first), Some(last)) = (&live.0, &original.0, &applied.0) else {
+            return match live == original {
+                true => Undo::Nothing,
+                false => Undo::ChangedByHand,
+            };
+        };
+        let running = match now.running == running_after_undo(now, first, last) {
+            true => Undo::Nothing,
+            false => Undo::PutBack,
+        };
+        Undo::of_parts([
+            Undo::of(&now.startup_type, &first.startup_type, &last.startup_type),
+            running,
+        ])
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        live: &Self::State,
+        original: &Self::State,
+        applied: &Self::State,
+    ) -> Result<Outcome> {
+        let (Some(live), Some(original), Some(applied)) = (&live.0, &original.0, &applied.0) else {
+            return Ok(Outcome::default());
+        };
+        let target = ServiceState {
+            startup_type: original.startup_type,
+            running: running_after_undo(live, original, applied),
+        };
+        self.bring_to(pc, live, &target)
+    }
+}
+
+/// Services start and stop by themselves, so one that did since is no hand edit and stays as it is.
+fn running_after_undo(
+    live: &ServiceState,
+    original: &ServiceState,
+    applied: &ServiceState,
+) -> Running {
+    if live.running == applied.running && original.running != Running::Unknown {
+        original.running
+    } else {
+        live.running
     }
 }
 
@@ -428,8 +461,30 @@ mod tests {
         let original = wanted.read(&fake.pc()).unwrap();
         wanted.apply(&fake.pc()).unwrap();
         assert!(fake.world().services["x"].running);
-        wanted.undo(&fake.pc(), &original).unwrap();
+        let applied = wanted.read(&fake.pc()).unwrap();
+        wanted.undo(&fake.pc(), &original, &applied).unwrap();
         assert_eq!(*fake.world(), before);
+    }
+
+    #[test]
+    fn a_service_that_stopped_by_itself_is_no_hand_edit() {
+        let fake = FakePc::default();
+        let running = FakeService {
+            startup_type: StartType::Automatic,
+            running: true,
+            driver: false,
+        };
+        fake.world().services.insert("x".into(), running);
+        let wanted = service("x", StartType::Manual, None);
+        let original = wanted.read(&fake.pc()).unwrap();
+        wanted.apply(&fake.pc()).unwrap();
+        let applied = wanted.read(&fake.pc()).unwrap();
+        fake.world().services.get_mut("x").unwrap().running = false;
+        let undone = wanted.undo(&fake.pc(), &original, &applied).unwrap();
+        assert!(undone.changed && undone.changed_by_hand.is_none());
+        let left = fake.world().services["x"].clone();
+        assert_eq!(left.startup_type, StartType::Automatic);
+        assert!(!left.running);
     }
 
     #[test]

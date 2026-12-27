@@ -11,7 +11,7 @@ pub(crate) use value::wide_bytes;
 pub use value::{Data, RawValue};
 
 use crate::Pc;
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Hive {
@@ -169,6 +169,23 @@ impl ValueState {
         })
     }
 
+    pub(crate) fn plan_undo(&self, original: &Self, applied: &Self) -> Undo {
+        let reads_as = |other: &Self| match (&self.value, &other.value) {
+            (Some(live), Some(other)) => live.reads_as(other),
+            (live, other) => live.is_none() && other.is_none(),
+        };
+        if self == original || (self.value.is_some() && self.value == original.value) {
+            Undo::Nothing
+        } else if self.value == original.value || reads_as(applied) {
+            // With no value in either, there are still the empty keys that nix-win made.
+            Undo::PutBack
+        } else if reads_as(original) {
+            Undo::Nothing
+        } else {
+            Undo::ChangedByHand
+        }
+    }
+
     /// The keys to delete again can only be those of the value itself.
     pub(crate) fn check(&self, key: &Key) -> Result<()> {
         let chain = key.chain();
@@ -303,7 +320,17 @@ impl Kind for RegistryValue {
         Ok(self.done())
     }
 
-    fn put_back(&self, pc: &Pc, _: &ValueState, original: &ValueState) -> Result<Outcome> {
+    fn plan_undo(&self, live: &ValueState, original: &ValueState, applied: &ValueState) -> Undo {
+        live.plan_undo(original, applied)
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        _: &ValueState,
+        original: &ValueState,
+        _: &ValueState,
+    ) -> Result<Outcome> {
         original.put_back(&*pc.registry, &self.key, &self.name)?;
         Ok(self.done())
     }

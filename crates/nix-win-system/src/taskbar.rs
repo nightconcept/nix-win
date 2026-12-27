@@ -8,7 +8,7 @@ use crate::Pc;
 use crate::explorer::{Restart, restart_around, restart_explorer};
 use crate::files::{Files, check_missing_folders, missing_folders};
 use crate::registry::{Data, Key, RawValue, RegistryValue};
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::shortcut::{Contents, Link, same_path, saved_form};
 
 const POLICY: &str = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer";
@@ -64,7 +64,8 @@ impl From<Pin> for PinForm {
 /// The setting writes the layout file. [`Taskbar::policy`] gives the two registry values that make
 /// Windows read it, which need an administrator, and [`Taskbar::restart`] then makes Explorer read
 /// it. Windows keeps the pins when the policy goes, so undoing puts the recorded taskbar back while
-/// Explorer is down: undo the policy first.
+/// Explorer is down: undo the policy first. Record the applied state after the restart. Pins that
+/// were added, moved or removed by hand since then stay, and with them the whole taskbar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Taskbar {
@@ -143,14 +144,18 @@ fn files_in(
     Ok(found)
 }
 
-/// Make the files below `root` those of `wanted` instead of those of `live`.
+/// Make the files below `root` those of `wanted` where `live` still has those of `applied`. A
+/// program may have made its shortcut anew since.
 fn put_files(
     files: &dyn Files,
     root: &Path,
     live: &BTreeMap<PathBuf, Contents>,
     wanted: &BTreeMap<PathBuf, Contents>,
+    applied: &BTreeMap<PathBuf, Contents>,
 ) -> Result<()> {
-    for path in live.keys().filter(|path| !wanted.contains_key(*path)) {
+    let ours = |path: &PathBuf| !live.contains_key(path) || live.get(path) == applied.get(path);
+    let unwanted = live.keys().filter(|path| !wanted.contains_key(*path));
+    for path in unwanted.filter(|path| ours(path)) {
         files.remove(&root.join(path))?;
         for folder in path
             .ancestors()
@@ -161,7 +166,7 @@ fn put_files(
         }
     }
     for (path, contents) in wanted {
-        if live.get(path) != Some(contents) {
+        if ours(path) && live.get(path) != Some(contents) {
             files.write(&root.join(path), &contents.0)?;
         }
     }
@@ -207,6 +212,62 @@ fn put_taskband(pc: &Pc, live: &[BandValue], wanted: &[BandValue]) -> Result<()>
     Ok(())
 }
 
+/// Explorer pins what the layout names some time after it starts. An applied state read before
+/// that would make the new pins look like a hand edit.
+fn wait_for_pins(pc: &Pc) -> Result<()> {
+    const QUIET: usize = 3;
+    const LONGEST: usize = 20;
+    let (mut last, mut quiet) = (read_taskband(pc)?, 0);
+    for _ in 0..LONGEST {
+        pc.explorer.wait();
+        let now = read_taskband(pc)?;
+        quiet = if now == last { quiet + 1 } else { 0 };
+        if quiet == QUIET {
+            break;
+        }
+        last = now;
+    }
+    Ok(())
+}
+
+impl TaskbarState {
+    /// What says which pins there are. Explorer also keeps counters and caches in its key, and
+    /// makes shortcuts of its own beside those of the pins.
+    fn pins(&self) -> (Option<&RawValue>, Vec<&PathBuf>) {
+        let list = |value: &&BandValue| value.key.is_empty() && value.name == "Favorites";
+        let pinned = self
+            .pinned
+            .keys()
+            .filter(|path| path.starts_with(PINNED[0]));
+        (
+            self.taskband.iter().find(list).map(|value| &value.value),
+            pinned.collect(),
+        )
+    }
+
+    fn plan_pins(&self, original: &Self, applied: &Self) -> Undo {
+        if (&self.taskband, &self.pinned) == (&original.taskband, &original.pinned) {
+            return Undo::Nothing;
+        }
+        // The same pins as before may still have the marks of the layout beside them.
+        if self.pins() == applied.pins() {
+            Undo::PutBack
+        } else if self.pins() == original.pins() {
+            Undo::Nothing
+        } else {
+            Undo::ChangedByHand
+        }
+    }
+
+    fn plan_files(&self, original: &Self, applied: &Self) -> Undo {
+        match Undo::of(&self.files, &original.files, &applied.files) {
+            // There are still the empty folders that nix-win made.
+            Undo::Nothing if self.missing_folders != original.missing_folders => Undo::PutBack,
+            undo => undo,
+        }
+    }
+}
+
 impl Taskbar {
     /// The registry values that make Windows read the layout file. On Windows 11 they lock neither
     /// Start nor the taskbar: pins can still be added, removed and moved by hand.
@@ -234,7 +295,11 @@ impl Taskbar {
                 "the taskbar pins wait for the Start Layout policy, which isn't set".into(),
             ));
         }
-        Ok(restart_explorer(pc)?.pending())
+        let restarted = restart_explorer(pc)?;
+        if restarted == Restart::Done {
+            wait_for_pins(pc)?;
+        }
+        Ok(restarted.pending())
     }
 
     /// The layout file, for shortcuts below `folder`. The path of a shortcut that isn't ours keeps
@@ -422,20 +487,49 @@ impl Kind for Taskbar {
         })
     }
 
-    fn put_back(&self, pc: &Pc, live: &TaskbarState, original: &TaskbarState) -> Result<Outcome> {
+    fn plan_undo(
+        &self,
+        live: &TaskbarState,
+        original: &TaskbarState,
+        applied: &TaskbarState,
+    ) -> Undo {
+        Undo::of_parts([
+            live.plan_files(original, applied),
+            live.plan_pins(original, applied),
+        ])
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        live: &TaskbarState,
+        original: &TaskbarState,
+        applied: &TaskbarState,
+    ) -> Result<Outcome> {
         if Self::policy_is_on(pc)? && !original.files.contains_key(Path::new(LAYOUT)) {
             return Ok(Outcome {
                 pending: Some("the Start Layout policy still names the taskbar's layout".into()),
                 ..Outcome::default()
             });
         }
-        if (&live.taskband, &live.pinned) != (&original.taskband, &original.pinned) {
+        if live.plan_pins(original, applied) == Undo::PutBack {
+            let mut plan = Undo::PutBack;
             // While it runs, Explorer would write its own pins over these.
             let restarted = restart_around(pc, || {
-                put_taskband(pc, &live.taskband, &original.taskband)?;
-                let root = &pc.folders.pinned;
-                put_files(&*pc.files, root, &live.pinned, &original.pinned)
+                let now = self.read(pc)?;
+                plan = now.plan_pins(original, applied);
+                if plan != Undo::PutBack {
+                    return Ok(());
+                }
+                put_taskband(pc, &now.taskband, &original.taskband)?;
+                let (root, pinned) = (&pc.folders.pinned, &original.pinned);
+                put_files(&*pc.files, root, &now.pinned, pinned, &applied.pinned)
             })?;
+            if plan == Undo::ChangedByHand
+                && let Some(left) = self.left_alone(&plan)
+            {
+                return Ok(left);
+            }
             if restarted != Restart::Done {
                 return Ok(Outcome {
                     pending: restarted.pending(),
@@ -444,7 +538,8 @@ impl Kind for Taskbar {
             }
         }
         let folder = &pc.folders.taskbar;
-        put_files(&*pc.files, folder, &live.files, &original.files)?;
+        let (now, first) = (&live.files, &original.files);
+        put_files(&*pc.files, folder, now, first, &applied.files)?;
         pc.files.remove_folder_if_empty(&folder.join(LINKS))?;
         for folder in original.missing_folders.iter().rev() {
             pc.files.remove_folder_if_empty(folder)?;
@@ -579,22 +674,93 @@ mod tests {
         assert!(fewer.apply(&pc).unwrap().changed);
         assert!(!pc.files.is_file(&folder.join("links\\tool.lnk")).unwrap());
 
-        let waits = fewer.undo(&pc, &original).unwrap();
+        let applied = fewer.read(&pc).unwrap();
+        let waits = fewer.undo(&pc, &original, &applied).unwrap();
         assert!(waits.pending.unwrap().contains("policy") && !waits.changed);
         for (value, original) in policy.iter().rev() {
-            value.undo(&pc, original).unwrap();
+            let applied = value.read(&pc).unwrap();
+            value.undo(&pc, original, &applied).unwrap();
         }
         fake.world().shell.folder_windows = 2;
-        let waits = fewer.undo(&pc, &original).unwrap();
+        let waits = fewer.undo(&pc, &original, &applied).unwrap();
         assert!(waits.pending.unwrap().contains("2 File Explorer windows"));
         assert!(pc.files.is_file(&folder.join(LAYOUT)).unwrap());
 
         fake.world().shell.folder_windows = 0;
-        let done = fewer.undo(&pc, &original).unwrap();
+        // The counters of Explorer go on, and one program renews its shortcut.
+        band(&pc, "", "FavoritesChanges", &[9]);
+        let done = fewer.undo(&pc, &original, &applied).unwrap();
         assert!(done.changed && done.pending.is_none());
         assert_eq!(fewer.read(&pc).unwrap(), original);
         assert_eq!(*fake.world(), world);
         assert_eq!(fake.calls(), ["exit", "start", "exit", "start"]);
+    }
+
+    #[test]
+    fn pins_that_the_user_added_survive_an_undo() {
+        let added: [fn(&Pc); 2] = [
+            |pc| {
+                let link = pc.folders.pinned.join("TaskBar\\Mine.lnk");
+                pc.files.write(&link, b"mine").unwrap();
+            },
+            |pc| band(pc, "", "Favorites", &[3, 4, 5]),
+        ];
+        for add in added {
+            let fake = FakePc::default();
+            let pc = fake.pc();
+            fake.world().shell.taskbar_process = 42;
+            band(&pc, "", "Favorites", &[1]);
+            let wanted = taskbar(&["MSEdge"]);
+            let original = wanted.read(&pc).unwrap();
+            wanted.apply(&pc).unwrap();
+            band(&pc, "", "Favorites", &[3, 4]);
+            let applied = wanted.read(&pc).unwrap();
+            add(&pc);
+            let before = fake.world().clone();
+            let undone = wanted.undo(&pc, &original, &applied).unwrap();
+            assert!(undone.changed_by_hand.is_some() && !undone.changed);
+            assert_eq!(*fake.world(), before);
+            assert!(fake.calls().is_empty());
+        }
+    }
+
+    struct PinsOnExit(FakePc);
+
+    impl crate::Explorer for PinsOnExit {
+        fn shell(&self) -> Result<Shell> {
+            Ok(Shell {
+                taskbar_process: 1,
+                folder_windows: 0,
+            })
+        }
+
+        fn exit(&self, _: u32) -> Result<()> {
+            band(&self.0.pc(), "", "Favorites", &[9]);
+            Ok(())
+        }
+
+        fn start(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn wait(&self) {}
+    }
+
+    #[test]
+    fn a_pin_that_explorer_saves_as_it_exits_survives() {
+        let fake = FakePc::default();
+        let mut pc = fake.pc();
+        pc.explorer = Box::new(PinsOnExit(fake.clone()));
+        let wanted = taskbar(&["MSEdge"]);
+        let original = wanted.read(&pc).unwrap();
+        wanted.apply(&pc).unwrap();
+        band(&pc, "", "Favorites", &[3]);
+        let applied = wanted.read(&pc).unwrap();
+        let undone = wanted.undo(&pc, &original, &applied).unwrap();
+        assert!(undone.changed_by_hand.is_some());
+        let live = wanted.read(&pc).unwrap();
+        assert_eq!(live.pins().0, Some(&RawValue::binary(&[9])));
+        assert_eq!(live.files, applied.files);
     }
 
     #[test]

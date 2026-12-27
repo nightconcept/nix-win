@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::Pc;
 use crate::feature::check_plain_name;
 use crate::registry::{Key, LiveRegistry, Registry};
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::tools::{Tools, succeeded};
 
 pub trait Apps: Send + Sync {
@@ -39,6 +39,15 @@ fn compare(what: &str, live: &[String]) -> Comparison {
         Comparison::Same
     } else {
         Comparison::Differs(format!("{what} ({})", live.join(", ")))
+    }
+}
+
+fn plan_undo(live: &[String], original: &[String], why: impl FnOnce() -> String) -> Undo {
+    match (live.is_empty(), original.is_empty()) {
+        (true, false) => Undo::Impossible(why()),
+        (false, true) => Undo::ChangedByHand,
+        // An app that is back may have another version, and so another full name.
+        (true, true) | (false, false) => Undo::Nothing,
     }
 }
 
@@ -77,14 +86,23 @@ impl Kind for RemoveApp {
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, _: &Pc, live: &Vec<String>, original: &Vec<String>) -> Result<Outcome> {
-        if original.is_empty() || !live.is_empty() {
-            return Ok(Outcome::default());
-        }
-        Ok(Outcome::note(format!(
-            "{} can't be installed again from here; get it from the Store if you want it",
-            self.name
-        )))
+    fn plan_undo(&self, live: &Vec<String>, original: &Vec<String>, _: &Vec<String>) -> Undo {
+        plan_undo(live, original, || {
+            format!(
+                "{} can't be installed again from here; get it from the Store if you want it",
+                self.name
+            )
+        })
+    }
+
+    fn put_back(
+        &self,
+        _: &Pc,
+        _: &Vec<String>,
+        _: &Vec<String>,
+        _: &Vec<String>,
+    ) -> Result<Outcome> {
+        Ok(Outcome::default())
     }
 }
 
@@ -125,14 +143,20 @@ impl Kind for DeprovisionApp {
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, _: &Pc, live: &Vec<String>, original: &Vec<String>) -> Result<Outcome> {
-        if original.is_empty() || !live.is_empty() {
-            return Ok(Outcome::default());
-        }
-        Ok(Outcome::note(format!(
-            "new users of this PC still won't get {}",
-            self.name
-        )))
+    fn plan_undo(&self, live: &Vec<String>, original: &Vec<String>, _: &Vec<String>) -> Undo {
+        plan_undo(live, original, || {
+            format!("new users of this PC still won't get {}", self.name)
+        })
+    }
+
+    fn put_back(
+        &self,
+        _: &Pc,
+        _: &Vec<String>,
+        _: &Vec<String>,
+        _: &Vec<String>,
+    ) -> Result<Outcome> {
+        Ok(Outcome::default())
     }
 }
 
@@ -245,10 +269,16 @@ mod tests {
         assert_eq!(fake.world().installed.len(), 1);
         assert!(fake.world().provisioned.is_empty());
 
-        let undone = user.undo(&pc, &original).unwrap();
+        let none = Vec::new();
+        let undone = user.undo(&pc, &original, &none).unwrap();
         assert!(!undone.changed && undone.notes[0].contains("from the Store"));
-        let undone = new_users.undo(&pc, &original_new).unwrap();
+        let undone = new_users.undo(&pc, &original_new, &none).unwrap();
         assert!(!undone.changed && undone.notes.len() == 1);
-        assert!(user.undo(&pc, &Vec::new()).unwrap().notes.is_empty());
+        assert_eq!(user.undo(&pc, &none, &none).unwrap(), Outcome::default());
+        fake.world().installed.insert("App.A_2_x64__h".into());
+        assert_eq!(
+            user.undo(&pc, &original, &none).unwrap(),
+            Outcome::default()
+        );
     }
 }

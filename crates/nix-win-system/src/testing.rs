@@ -389,6 +389,8 @@ impl Explorer for FakePc {
     fn start(&self) -> Result<()> {
         self.called("start")
     }
+
+    fn wait(&self) {}
 }
 
 impl Announcer for FakePc {

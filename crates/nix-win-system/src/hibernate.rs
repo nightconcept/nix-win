@@ -54,7 +54,7 @@ impl Kind for Hibernate {
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, pc: &Pc, _: &bool, original: &bool) -> Result<Outcome> {
+    fn put_back(&self, pc: &Pc, _: &bool, original: &bool, _: &bool) -> Result<Outcome> {
         pc.power.set_hibernate(*original)?;
         Ok(Outcome::changed())
     }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::Pc;
 use crate::feature::on_off;
 use crate::registry::{Data, Key, RawValue, RegistryValue, ValueState, shown};
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 /// What Task Manager writes for an entry that is turned off: an odd first byte, then the time,
 /// which is left at zero so that the value is the same each time. An even first byte is on.
@@ -245,16 +245,64 @@ impl Kind for Startup {
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, pc: &Pc, _: &StartupState, original: &StartupState) -> Result<Outcome> {
+    fn plan_undo(
+        &self,
+        live: &StartupState,
+        original: &StartupState,
+        applied: &StartupState,
+    ) -> Undo {
+        Undo::of_parts([
+            plan_entry(live, original, applied),
+            plan_approved(live, original, applied),
+        ])
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        live: &StartupState,
+        original: &StartupState,
+        applied: &StartupState,
+    ) -> Result<Outcome> {
         let registry = &*pc.registry;
-        original
-            .approved
-            .put_back(registry, &self.from.approved_key()?, &self.name)?;
-        // Only this source takes a command, so nix-win never wrote the entries of another.
-        if let (StartupSource::Hkcu, StartupEntry::Run(run)) = (self.from, &original.entry) {
-            run.put_back(registry, &Key::parse(USER_RUN)?, &self.name)?;
+        if plan_approved(live, original, applied) == Undo::PutBack {
+            let key = self.from.approved_key()?;
+            original.approved.put_back(registry, &key, &self.name)?;
+        }
+        if plan_entry(live, original, applied) == Undo::PutBack
+            && let (Some(key), StartupEntry::Run(run)) = (self.from.run_key(), &original.entry)
+        {
+            run.put_back(registry, &Key::parse(key)?, &self.name)?;
         }
         Ok(Outcome::changed())
+    }
+}
+
+fn plan_entry(live: &StartupState, original: &StartupState, applied: &StartupState) -> Undo {
+    match (&live.entry, &original.entry, &applied.entry) {
+        // An entry that nix-win never changed belongs to a program, which may change it.
+        (StartupEntry::Run(live), StartupEntry::Run(original), StartupEntry::Run(applied))
+            if live.value.is_some() && original.value == applied.value =>
+        {
+            Undo::Nothing
+        }
+        (StartupEntry::Run(live), StartupEntry::Run(original), StartupEntry::Run(applied)) => {
+            live.plan_undo(original, applied)
+        }
+        _ => Undo::Nothing,
+    }
+}
+
+/// Windows writes a time into its value and makes one for a new entry, so what counts as a hand
+/// edit is that the entry was turned on or off.
+fn plan_approved(live: &StartupState, original: &StartupState, applied: &StartupState) -> Undo {
+    match live
+        .approved
+        .plan_undo(&original.approved, &applied.approved)
+    {
+        Undo::ChangedByHand if live.is_on() == original.is_on() => Undo::Nothing,
+        Undo::ChangedByHand if live.is_on() == applied.is_on() => Undo::PutBack,
+        plan => plan,
     }
 }
 
@@ -342,8 +390,43 @@ mod tests {
         entry.apply(&pc).unwrap();
         assert!(entry.read(&pc).unwrap().is_on());
         assert!(!entry.apply(&pc).unwrap().changed);
-        entry.undo(&pc, &original).unwrap();
+        let applied = entry.read(&pc).unwrap();
+        entry.undo(&pc, &original, &applied).unwrap();
         assert_eq!(*fake.world(), before);
+    }
+
+    #[test]
+    fn what_windows_and_the_program_write_is_no_hand_edit() {
+        let pc = FakePc::default().pc();
+        let ours = Startup {
+            name: "Arke".into(),
+            enable: true,
+            command: Some("arke.exe".into()),
+            from: StartupSource::Hkcu,
+        };
+        let theirs = off("Steam", StartupSource::Hkcu);
+        put(&pc, USER_RUN, "Steam", RawValue::text("steam 1"));
+        let approved = ours.from.approved_key().unwrap().to_string();
+        let mut undone = Vec::new();
+        for entry in [&ours, &theirs] {
+            let original = entry.read(&pc).unwrap();
+            entry.apply(&pc).unwrap();
+            undone.push((entry, original, entry.read(&pc).unwrap()));
+        }
+        put(&pc, &approved, "Arke", RawValue::binary(&TURNED_ON));
+        put(&pc, USER_RUN, "Steam", RawValue::text("steam 2"));
+        put(&pc, &approved, "Steam", RawValue::binary(&[3, 0, 0, 0, 7]));
+        for (entry, original, applied) in &undone {
+            let done = entry.undo(&pc, original, applied).unwrap();
+            assert!(done.changed && done.changed_by_hand.is_none());
+        }
+        assert!(!ours.read(&pc).unwrap().exists());
+        let steam = theirs.read(&pc).unwrap();
+        assert!(steam.is_on());
+        let StartupEntry::Run(run) = steam.entry else {
+            panic!("not in a Run key")
+        };
+        assert_eq!(run.value, Some(RawValue::text("steam 2")));
     }
 
     #[test]

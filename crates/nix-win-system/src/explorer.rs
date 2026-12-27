@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
@@ -19,6 +21,8 @@ pub trait Explorer: Send + Sync {
     fn exit(&self, process: u32) -> Result<()>;
     /// Wait for a taskbar, and start Explorer only when none is coming.
     fn start(&self) -> Result<()>;
+    /// Wait a moment for a new Explorer to pin what the layout names.
+    fn wait(&self);
 }
 
 /// Whether Explorer was restarted.
@@ -89,6 +93,10 @@ impl Explorer for LiveExplorer {
 
     fn start(&self) -> Result<()> {
         self.run("Start-Shell").map(drop)
+    }
+
+    fn wait(&self) {
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 

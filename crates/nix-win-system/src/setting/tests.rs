@@ -8,12 +8,22 @@ fn setting(kind: &str, value: Value) -> Setting {
     serde_json::from_value(json!({ "kind": kind, "value": value })).unwrap()
 }
 
-/// A setting of any kind that can be undone, except those that need files, which have their own
-/// tests.
+/// A setting of any kind that can be undone, but for the taskbar, which also needs Explorer.
 fn random_setting(random: &mut Random) -> Setting {
     let on = random.chance();
     let one_of = |random: &mut Random, items: &[&str]| random.pick(items).to_string();
-    match random.below(8) {
+    match random.below(10) {
+        8 => setting(
+            "fileManager",
+            json!({ "program": one_of(random, &["C:\\arke.exe", "C:\\other.exe"]) }),
+        ),
+        9 => setting(
+            "shortcut",
+            json!({
+                "path": one_of(random, &["C:\\menu\\new\\a.lnk", "C:\\menu\\b.lnk"]),
+                "link": { "target": one_of(random, &["C:\\x.exe", "C:\\y.exe"]) },
+            }),
+        ),
         0 => setting(
             "registry",
             json!({
@@ -98,6 +108,9 @@ fn random_pc(random: &mut Random) -> FakePc {
     };
     world.tasks.insert("\\theirs".into(), theirs);
     drop(world);
+    for file in ["C:\\arke.exe", "C:\\other.exe", "C:\\menu\\b.lnk"] {
+        pc.files.write(file.as_ref(), b"{}").unwrap();
+    }
     if random.chance() {
         let task = json!({
             "path": "\\Mine",
@@ -110,7 +123,11 @@ fn random_pc(random: &mut Random) -> FakePc {
         let earlier = random_setting(random);
         if matches!(
             earlier,
-            Setting::Registry(_) | Setting::Startup(_) | Setting::MachineVariable(_)
+            Setting::Registry(_)
+                | Setting::Startup(_)
+                | Setting::MachineVariable(_)
+                | Setting::FileManager(_)
+                | Setting::Shortcut(_)
         ) {
             earlier.apply(&pc).unwrap();
         }
@@ -118,8 +135,13 @@ fn random_pc(random: &mut Random) -> FakePc {
     fake
 }
 
-/// Property (a) and (b) for the whole PC: a switch that applies some settings, run twice and undone,
-/// leaves everything as it was, and not only what the settings read.
+/// Another setting for the same target, or the same one.
+fn another_form(random: &mut Random, of: &Setting) -> Setting {
+    let mut tries = (0..20).map(|_| random_setting(random));
+    let found = tries.find(|other| other.target() == of.target());
+    found.unwrap_or_else(|| of.clone())
+}
+
 #[test]
 fn applying_and_undoing_any_settings_leaves_the_pc_as_it_was() {
     for seed in 0..5000 {
@@ -152,8 +174,16 @@ fn applying_and_undoing_any_settings_leaves_the_pc_as_it_was() {
             );
         }
         assert_eq!(*fake.world(), applied, "seed {seed}");
-        for (setting, original) in settings.iter().zip(&originals).rev() {
-            setting.undo(&pc, original).unwrap();
+        if random.chance() {
+            for setting in &mut settings {
+                *setting = another_form(random, setting);
+                setting.apply(&pc).unwrap();
+            }
+        }
+        let applied: Vec<Value> = settings.iter().map(|s| s.read(&pc).unwrap()).collect();
+        for ((setting, original), applied) in settings.iter().zip(&originals).zip(&applied).rev() {
+            let undone = setting.undo(&pc, original, applied).unwrap();
+            assert_eq!(undone.changed_by_hand, None, "seed {seed}: {setting:?}");
         }
         for (setting, original) in settings.iter().zip(&originals) {
             assert_eq!(
@@ -223,9 +253,82 @@ fn the_first_original_does_for_any_later_form_of_a_setting() {
             assert_eq!(later.read(&pc).unwrap(), original, "{later:?}");
             first.apply(&pc).unwrap();
             later.apply(&pc).unwrap();
-            later.undo(&pc, &original).unwrap();
+            let applied = later.read(&pc).unwrap();
+            later.undo(&pc, &original, &applied).unwrap();
             assert_eq!(*fake.world(), before, "{first:?}, then {later:?}");
         }
+    }
+}
+
+#[test]
+fn an_edit_by_hand_of_any_kind_survives_an_undo() {
+    let registry = |value: u32| json!({ "key": "HKLM\\SOFTWARE\\X", "name": "V", "value": value });
+    let service = |start: &str| json!({ "name": "a", "startupType": start });
+    let task = |program: &str| json!({ "path": "\\x\\T", "create": { "program": program, "triggers": [{ "type": "logon" }] } });
+    let variable = |value: &str| json!({ "name": "EDITOR", "value": value });
+    let startup = |command: &str| json!({ "name": "App", "command": command });
+    let manager = |program: &str| json!({ "program": program });
+    let link = |target: &str| json!({ "path": "C:\\menu\\a.lnk", "link": { "target": target } });
+    for (kind, ours, by_hand) in [
+        ("registry", registry(1), registry(5)),
+        ("service", service("disabled"), service("manual")),
+        ("scheduledTask", task("a.exe"), task("mine.exe")),
+        ("machineVariable", variable("vim"), variable("mine")),
+        ("startup", startup("app.exe"), startup("app.exe --mine")),
+        (
+            "fileManager",
+            manager("C:\\arke.exe"),
+            manager("C:\\mine.exe"),
+        ),
+        ("shortcut", link("C:\\a.exe"), link("C:\\mine.exe")),
+    ] {
+        let fake = FakePc::default();
+        let pc = fake.pc();
+        for program in ["C:\\arke.exe", "C:\\mine.exe"] {
+            pc.files.write(program.as_ref(), b"").unwrap();
+        }
+        let running = FakeService {
+            startup_type: StartType::Automatic,
+            running: true,
+            driver: false,
+        };
+        fake.world().services.insert("a".into(), running);
+        let (ours, by_hand) = (setting(kind, ours), setting(kind, by_hand));
+        let original = ours.read(&pc).unwrap();
+        ours.apply(&pc).unwrap();
+        let applied = ours.read(&pc).unwrap();
+        by_hand.apply(&pc).unwrap();
+        let before = fake.world().clone();
+        let undone = ours.undo(&pc, &original, &applied).unwrap();
+        assert!(!undone.changed, "{kind}");
+        let why = undone.changed_by_hand.unwrap();
+        assert!(why.contains(&ours.target()), "{why}");
+        assert_eq!(*fake.world(), before, "{kind}");
+    }
+    // One of two states is always the original or ours, unless ours changed nothing.
+    for (kind, on, off) in [
+        (
+            "optionalFeature",
+            json!({ "name": "wsl", "enable": true }),
+            json!({ "name": "wsl", "enable": false }),
+        ),
+        (
+            "hibernate",
+            json!({ "enable": true }),
+            json!({ "enable": false }),
+        ),
+    ] {
+        let fake = FakePc::default();
+        let pc = fake.pc();
+        fake.world().hibernate = true;
+        fake.world().features.insert("wsl".into(), true);
+        let on = setting(kind, on);
+        let same = on.read(&pc).unwrap();
+        setting(kind, off).apply(&pc).unwrap();
+        let before = fake.world().clone();
+        let undone = on.undo(&pc, &same, &same).unwrap();
+        assert!(undone.changed_by_hand.is_some(), "{kind}");
+        assert_eq!(*fake.world(), before, "{kind}");
     }
 }
 
@@ -273,6 +376,8 @@ fn the_administrators_part_is_split_off() {
 fn a_state_of_another_kind_is_refused() {
     let fake = FakePc::default();
     let wanted = setting("hibernate", json!({ "enable": true }));
-    assert!(wanted.undo(&fake.pc(), &json!({ "value": null })).is_err());
+    for (original, applied) in [(json!(null), json!(false)), (json!(true), json!({}))] {
+        assert!(wanted.undo(&fake.pc(), &original, &applied).is_err());
+    }
     assert!(!fake.world().hibernate);
 }

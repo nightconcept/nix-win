@@ -2,8 +2,9 @@
 //! put back.
 //!
 //! [`Setting`] is one wanted setting, in the `kind` and `value` form of a plan entry. Its `read`
-//! gives a JSON state to record before the first `apply`, and `undo` puts that state back. Read
-//! every setting before applying the first, and undo in the reverse order.
+//! gives a JSON state to record before the first `apply` and again after each one. `undo` takes
+//! both, and puts the first back only where the PC still has the last. Read every setting before
+//! applying the first, and undo in the reverse order.
 //!
 //! What needs an administrator goes through [`elevate::run`], in one process for all of it.
 //!
@@ -48,7 +49,7 @@ pub use registry::{
 };
 pub use script::{ActivationScript, LiveScripts, ScriptRun, Scripts};
 pub use service::{LiveServices, Running, Service, ServiceState, Services, StartType};
-pub use setting::{Comparison, Kind, Outcome, Setting};
+pub use setting::{Comparison, Kind, Outcome, Setting, Undo};
 pub use shortcut::{Contents, Link, Shortcut, ShortcutState};
 pub use startup::{Startup, StartupEntry, StartupSource, StartupState};
 pub use task::{

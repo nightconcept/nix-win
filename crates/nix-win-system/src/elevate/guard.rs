@@ -129,7 +129,11 @@ pub fn check(operation: &Operation) -> Result<()> {
         }
         match operation {
             Operation::Apply { .. } => Ok(()),
-            Operation::Undo { original, .. } => setting.check_state(original),
+            Operation::Undo {
+                original, applied, ..
+            } => setting
+                .check_state(original)
+                .and_then(|()| setting.check_state(applied)),
         }
     })()
     .with_context(|| format!("{} can't be done as administrator", setting.target()))

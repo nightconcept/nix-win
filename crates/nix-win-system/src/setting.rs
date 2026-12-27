@@ -31,6 +31,41 @@ pub enum Comparison {
     Runs(String),
 }
 
+/// What undoing a setting would do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undo {
+    /// The PC has the original already.
+    Nothing,
+    PutBack,
+    /// The PC has neither the original nor what nix-win applied. It stays as it is.
+    ChangedByHand,
+    /// There is no way back, for the reason given.
+    Impossible(String),
+}
+
+impl Undo {
+    /// For a state that is one whole.
+    pub(crate) fn of<T: PartialEq>(live: &T, original: &T, applied: &T) -> Self {
+        if live == original {
+            Self::Nothing
+        } else if live == applied {
+            Self::PutBack
+        } else {
+            Self::ChangedByHand
+        }
+    }
+
+    /// For a setting of several parts, which stays whole when one of them was changed by hand.
+    pub(crate) fn of_parts(parts: impl IntoIterator<Item = Undo>) -> Self {
+        parts
+            .into_iter()
+            .fold(Self::Nothing, |all, part| match (&all, &part) {
+                (Self::ChangedByHand, _) | (_, Self::Nothing) => all,
+                _ => part,
+            })
+    }
+}
+
 /// What an `apply` or `undo` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -46,6 +81,9 @@ pub struct Outcome {
     /// again at the next switch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<String>,
+    /// Why `undo` changed nothing: the target is no longer as nix-win left it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_by_hand: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     /// What an activation script printed.
@@ -105,7 +143,18 @@ pub trait Kind: Serialize + DeserializeOwned {
 
     fn write(&self, pc: &Pc, live: &Self::State) -> Result<Outcome>;
 
-    fn put_back(&self, pc: &Pc, live: &Self::State, original: &Self::State) -> Result<Outcome>;
+    fn plan_undo(&self, live: &Self::State, original: &Self::State, applied: &Self::State) -> Undo {
+        Undo::of(live, original, applied)
+    }
+
+    /// Put back the original where `live` still has what nix-win applied.
+    fn put_back(
+        &self,
+        pc: &Pc,
+        live: &Self::State,
+        original: &Self::State,
+        applied: &Self::State,
+    ) -> Result<Outcome>;
 
     fn apply(&self, pc: &Pc) -> Result<Outcome> {
         self.validate()?;
@@ -119,14 +168,31 @@ pub trait Kind: Serialize + DeserializeOwned {
         Ok(outcome)
     }
 
-    fn undo(&self, pc: &Pc, original: &Self::State) -> Result<Outcome> {
+    fn undo(&self, pc: &Pc, original: &Self::State, applied: &Self::State) -> Result<Outcome> {
         self.validate()?;
         self.check_state(original)?;
+        self.check_state(applied)?;
         let live = self.read(pc)?;
-        if live == *original {
-            return Ok(Outcome::default());
+        match self.left_alone(&self.plan_undo(&live, original, applied)) {
+            Some(outcome) => Ok(outcome),
+            None => self.put_back(pc, &live, original, applied),
         }
-        self.put_back(pc, &live, original)
+    }
+
+    /// The outcome of an undo that changes nothing.
+    fn left_alone(&self, undo: &Undo) -> Option<Outcome> {
+        match undo {
+            Undo::PutBack => None,
+            Undo::Nothing => Some(Outcome::default()),
+            Undo::Impossible(why) => Some(Outcome::note(why)),
+            Undo::ChangedByHand => Some(Outcome {
+                changed_by_hand: Some(format!(
+                    "{} is no longer as nix-win left it, so it stays as it is",
+                    self.target()
+                )),
+                ..Outcome::default()
+            }),
+        }
     }
 }
 
@@ -185,9 +251,29 @@ macro_rules! settings {
                 match self { $(Self::$variant(k) => k.apply(pc),)+ }
             }
 
-            /// Puts back what `read` gave before the first `apply`.
-            pub fn undo(&self, pc: &Pc, original: &Value) -> Result<Outcome> {
-                match self { $(Self::$variant(k) => k.undo(pc, &state::<$kind>(original)?),)+ }
+            /// What `undo` would do to a PC of which `read` gives `live`.
+            pub fn plan_undo(
+                &self, live: &Value, original: &Value, applied: &Value,
+            ) -> Result<Undo> {
+                match self { $(Self::$variant(k) => Ok(k.plan_undo(
+                    &state::<$kind>(live)?,
+                    &state::<$kind>(original)?,
+                    &state::<$kind>(applied)?,
+                )),)+ }
+            }
+
+            /// Puts back what `read` gave before the first `apply`, when the PC still has what
+            /// `read` gave after the last one. Anything else was changed by hand and stays.
+            pub fn undo(&self, pc: &Pc, original: &Value, applied: &Value) -> Result<Outcome> {
+                match self { $(Self::$variant(k) => k.undo(
+                    pc,
+                    &state::<$kind>(original)?,
+                    &state::<$kind>(applied)?,
+                ),)+ }
+            }
+
+            pub(crate) fn left_alone(&self, undo: &Undo) -> Option<Outcome> {
+                match self { $(Self::$variant(k) => k.left_alone(undo),)+ }
             }
         }
     };

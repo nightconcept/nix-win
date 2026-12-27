@@ -84,7 +84,7 @@ impl Kind for ActivationScript {
         })
     }
 
-    fn put_back(&self, _: &Pc, _: &(), _: &()) -> Result<Outcome> {
+    fn put_back(&self, _: &Pc, _: &(), _: &(), _: &()) -> Result<Outcome> {
         Ok(Outcome::default())
     }
 }

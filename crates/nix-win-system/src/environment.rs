@@ -8,7 +8,7 @@ use windows::core::w;
 
 use crate::Pc;
 use crate::registry::{Data, Key, RawValue, Registry, ValueState, shown, wide_bytes};
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 
 pub(crate) const MACHINE: &str =
     "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
@@ -120,14 +120,25 @@ impl Kind for MachineVariable {
         Ok(done())
     }
 
-    fn put_back(&self, pc: &Pc, _: &ValueState, original: &ValueState) -> Result<Outcome> {
+    fn plan_undo(&self, live: &ValueState, original: &ValueState, applied: &ValueState) -> Undo {
+        live.plan_undo(original, applied)
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        _: &ValueState,
+        original: &ValueState,
+        _: &ValueState,
+    ) -> Result<Outcome> {
         original.put_back(&*pc.registry, &Key::parse(MACHINE)?, &self.name)?;
         Ok(done())
     }
 }
 
 /// A folder at the end of the machine Path. The entries that were there stay, in their order and
-/// to the letter.
+/// to the letter. A `;` at the end of the Path is no entry: the new one goes right after it, and
+/// undoing leaves the `;` as it was.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachinePathEntry {
@@ -174,7 +185,7 @@ fn with_entry(path: &[u16], entry: &[u16]) -> Vec<u16> {
 
 fn without_entry(path: &[u16], entry: &str, ends_open: bool) -> Vec<u16> {
     let mut entries = split(path);
-    let ours = |found: &Vec<u16>| folded(&String::from_utf16_lossy(found)) == folded(entry);
+    let ours = |found: &Vec<u16>| String::from_utf16_lossy(found) == entry;
     let Some(at) = entries.iter().rposition(ours) else {
         return path.to_vec();
     };
@@ -274,15 +285,27 @@ impl Kind for MachinePathEntry {
         Ok(done())
     }
 
-    fn put_back(&self, pc: &Pc, _: &PathState, original: &PathState) -> Result<Outcome> {
-        let Some(path) = read_path(&*pc.registry)? else {
+    fn plan_undo(&self, live: &PathState, original: &PathState, applied: &PathState) -> Undo {
+        match Undo::of(&live.entries, &original.entries, &applied.entries) {
+            // An apply adds one entry, and only to a Path that has none for the folder.
+            Undo::PutBack if !original.entries.is_empty() || live.entries.len() != 1 => {
+                Undo::ChangedByHand
+            }
+            undo => undo,
+        }
+    }
+
+    fn put_back(
+        &self,
+        pc: &Pc,
+        live: &PathState,
+        original: &PathState,
+        _: &PathState,
+    ) -> Result<Outcome> {
+        let (Some(path), [entry]) = (read_path(&*pc.registry)?, live.entries.as_slice()) else {
             return Ok(Outcome::default());
         };
-        let old = path.units();
-        let new = without_entry(&old, &self.entry, original.ends_open);
-        if !original.entries.is_empty() || new == old {
-            return Ok(Outcome::default());
-        }
+        let new = without_entry(&path.units(), entry, original.ends_open);
         if original.no_path && new.is_empty() {
             pc.registry.delete_value(&Key::parse(MACHINE)?, "Path")?;
         } else {
@@ -358,7 +381,8 @@ mod tests {
             }
             while !originals.is_empty() {
                 let (w, original) = originals.swap_remove(random.below(originals.len()));
-                w.undo(&pc, &original).unwrap();
+                let applied = w.read(&pc).unwrap();
+                w.undo(&pc, &original, &applied).unwrap();
             }
             if world.registry.is_empty() {
                 assert_eq!(path(&pc), None, "seed {seed}");
@@ -375,9 +399,42 @@ mod tests {
         let ours = entry("C:\\new");
         let original = ours.read(&pc).unwrap();
         ours.apply(&pc).unwrap();
+        let applied = ours.read(&pc).unwrap();
         set_path(&pc, EXPAND, "C:\\a;C:\\new;C:\\theirs");
-        ours.undo(&pc, &original).unwrap();
+        ours.undo(&pc, &original, &applied).unwrap();
         assert_eq!(path(&pc), Some((EXPAND, "C:\\a;C:\\theirs".into())));
+    }
+
+    #[test]
+    fn an_entry_spelled_or_repeated_by_hand_stays() {
+        let pc = FakePc::default().pc();
+        set_path(&pc, EXPAND, "C:\\a");
+        let ours = entry("C:\\new");
+        let original = ours.read(&pc).unwrap();
+        ours.apply(&pc).unwrap();
+        let applied = ours.read(&pc).unwrap();
+        for by_hand in ["C:\\New\\;C:\\a", "C:\\new;C:\\a;C:\\new"] {
+            set_path(&pc, EXPAND, by_hand);
+            let left = ours.undo(&pc, &original, &applied).unwrap();
+            assert!(!left.changed && left.changed_by_hand.is_some());
+            assert_eq!(path(&pc), Some((EXPAND, by_hand.into())));
+        }
+        set_path(&pc, EXPAND, "C:\\a");
+        let gone = ours.undo(&pc, &original, &applied).unwrap();
+        assert_eq!(gone, Outcome::default());
+    }
+
+    #[test]
+    fn a_later_spelling_takes_off_the_entry_as_it_was_added() {
+        let pc = FakePc::default().pc();
+        set_path(&pc, EXPAND, "C:\\a;");
+        let original = entry("C:\\New").read(&pc).unwrap();
+        entry("C:\\New").apply(&pc).unwrap();
+        let respelled = entry("c:/new/");
+        assert!(!respelled.apply(&pc).unwrap().changed);
+        let applied = respelled.read(&pc).unwrap();
+        assert!(respelled.undo(&pc, &original, &applied).unwrap().changed);
+        assert_eq!(path(&pc), Some((EXPAND, "C:\\a;".into())));
     }
 
     #[test]
@@ -390,7 +447,8 @@ mod tests {
         ours.apply(&pc).unwrap();
         let units = |pc: &Pc| read_path(&*pc.registry).unwrap().unwrap().units();
         assert_eq!(units(&pc), [&old[..], &[0x3B, 0x45]].concat());
-        ours.undo(&pc, &original).unwrap();
+        let applied = ours.read(&pc).unwrap();
+        ours.undo(&pc, &original, &applied).unwrap();
         assert_eq!(units(&pc), old);
     }
 

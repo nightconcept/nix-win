@@ -84,11 +84,17 @@ impl Kind for OptionalFeature {
         self.set(pc, self.enable)
     }
 
-    fn put_back(&self, pc: &Pc, live: &Found<bool>, original: &Found<bool>) -> Result<Outcome> {
-        match (&live.0, &original.0) {
-            (Some(_), Some(on)) => self.set(pc, *on),
-            _ => Ok(Outcome::note(format!(
-                "the feature {} came or went since; left as it is",
+    fn put_back(
+        &self,
+        pc: &Pc,
+        _: &Found<bool>,
+        original: &Found<bool>,
+        _: &Found<bool>,
+    ) -> Result<Outcome> {
+        match original.0 {
+            Some(on) => self.set(pc, on),
+            None => Ok(Outcome::note(format!(
+                "this Windows had no feature {} before; left as it is",
                 self.name
             ))),
         }

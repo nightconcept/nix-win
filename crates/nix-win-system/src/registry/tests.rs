@@ -146,9 +146,21 @@ fn apply_and_undo(pc: &Pc, seed: u64) {
     assert!(!wanted.apply(pc).unwrap().changed, "seed {seed}");
     assert_eq!(wanted.read(pc).unwrap(), applied, "seed {seed}");
 
-    wanted.undo(pc, &original).unwrap();
+    wanted.undo(pc, &original, &applied).unwrap();
     assert_eq!(wanted.read(pc).unwrap(), original, "seed {seed}");
-    assert!(!wanted.undo(pc, &original).unwrap().changed, "seed {seed}");
+    let again = wanted.undo(pc, &original, &applied).unwrap();
+    assert_eq!(again, Outcome::default(), "seed {seed}");
+
+    let by_hand = RawValue::text("by hand");
+    pc.registry
+        .set(&wanted.key, &wanted.name, &by_hand)
+        .unwrap();
+    let left = wanted.undo(pc, &original, &applied).unwrap();
+    assert!(
+        !left.changed && left.changed_by_hand.is_some(),
+        "seed {seed}"
+    );
+    assert_eq!(wanted.read(pc).unwrap().value, Some(by_hand), "seed {seed}");
 }
 
 #[test]
@@ -190,7 +202,8 @@ fn undoing_in_any_order_removes_the_keys_that_were_made_and_no_others() {
         }
         while !originals.is_empty() {
             let (w, original) = originals.swap_remove(random.below(originals.len()));
-            w.undo(&pc, &original).unwrap();
+            let applied = w.read(&pc).unwrap();
+            w.undo(&pc, &original, &applied).unwrap();
         }
         assert_eq!(*fake.world(), before, "seed {seed}");
     }
@@ -205,7 +218,8 @@ fn a_key_that_holds_something_else_stays() {
     wanted.apply(&pc).unwrap();
     let new = Key::parse("HKLM\\SOFTWARE\\New").unwrap();
     pc.registry.set(&new, "Other", &RawValue::dword(2)).unwrap();
-    wanted.undo(&pc, &original).unwrap();
+    let applied = wanted.read(&pc).unwrap();
+    wanted.undo(&pc, &original, &applied).unwrap();
     assert!(!pc.registry.key_exists(&new.below("Sub")).unwrap());
     assert_eq!(
         pc.registry.get(&new, "Other").unwrap(),
@@ -224,9 +238,11 @@ fn a_value_added_in_a_later_generation_still_removes_the_key() {
     let mut second_original = second.read(&pc).unwrap();
     second_original.inherit_missing_keys(&second.key, &first_original);
     second.apply(&pc).unwrap();
-    first.undo(&pc, &first_original).unwrap();
+    let applied = first.read(&pc).unwrap();
+    first.undo(&pc, &first_original, &applied).unwrap();
     assert!(pc.registry.key_exists(&second.key).unwrap());
-    second.undo(&pc, &second_original).unwrap();
+    let applied = second.read(&pc).unwrap();
+    second.undo(&pc, &second_original, &applied).unwrap();
     assert!(fake.world().registry.is_empty());
 }
 

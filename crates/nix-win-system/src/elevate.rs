@@ -52,10 +52,12 @@ pub enum Operation {
     Apply {
         setting: Setting,
     },
-    /// Put back the state that `read` gave before the setting was first applied.
+    /// Put back the state that `read` gave before the setting was first applied, if the PC still
+    /// has the one it gave after the last time.
     Undo {
         setting: Setting,
         original: Value,
+        applied: Value,
     },
 }
 
@@ -142,11 +144,14 @@ fn settled(pc: &Pc, operation: &Operation) -> Option<OperationResult> {
                 Comparison::Differs(_) | Comparison::Runs(_) => return None,
             }
         }
-        Operation::Undo { setting, original } => {
-            if setting.read(pc).ok()? != *original {
-                return None;
-            }
-            Outcome::default()
+        Operation::Undo {
+            setting,
+            original,
+            applied,
+        } => {
+            let live = setting.read(pc).ok()?;
+            let undo = setting.plan_undo(&live, original, applied).ok()?;
+            setting.left_alone(&undo)?
         }
     };
     Some(OperationResult::Done {
@@ -337,7 +342,11 @@ fn serve_with(
     for (index, operation) in plan.operations.iter().enumerate() {
         let (setting, done) = match operation {
             Operation::Apply { setting } => (setting, setting.apply(&pc)),
-            Operation::Undo { setting, original } => (setting, setting.undo(&pc, original)),
+            Operation::Undo {
+                setting,
+                original,
+                applied,
+            } => (setting, setting.undo(&pc, original, applied)),
         };
         let result = match done {
             Ok(outcome) => {

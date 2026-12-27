@@ -149,7 +149,11 @@ fn operations_are_applied_and_undone_with_one_start_each() {
     );
 
     let undo = settings.into_iter().zip(originals).rev();
-    let undo = undo.map(|(setting, original)| Operation::Undo { setting, original });
+    let undo = undo.map(|(setting, original)| Operation::Undo {
+        applied: setting.read(&pc).unwrap(),
+        setting,
+        original,
+    });
     let undone = bench.results(undo.collect());
     assert!(
         undone
@@ -159,6 +163,52 @@ fn operations_are_applied_and_undone_with_one_start_each() {
     assert_eq!(*fake.world(), before);
     assert_eq!(bench.process.launches.borrow().len(), 2);
     assert_eq!(fake.calls(), ["announce", "announce"]);
+}
+
+#[test]
+fn an_edit_by_hand_survives_the_elevated_step() {
+    let mut bench = bench();
+    let fake = bench.process.fake.clone();
+    let pc = fake.pc();
+    let wanted = vec![service("a"), dword("HKLM\\SOFTWARE\\X", "V")];
+    let settings: Vec<Setting> = wanted.iter().map(|o| o.setting().clone()).collect();
+    let originals: Vec<Value> = settings.iter().map(|s| s.read(&pc).unwrap()).collect();
+    bench.results(wanted);
+    let undo: Vec<Operation> = settings
+        .iter()
+        .zip(&originals)
+        .map(|(setting, original)| Operation::Undo {
+            setting: setting.clone(),
+            original: original.clone(),
+            applied: setting.read(&pc).unwrap(),
+        })
+        .collect();
+    let edit = move || {
+        let mut world = fake.world();
+        let service = world.services.get_mut("a").unwrap();
+        service.startup_type = StartType::Manual;
+        drop(world);
+        let by_hand = json!({ "key": "HKLM\\SOFTWARE\\X", "name": "V", "value": 5 });
+        let by_hand = apply("registry", by_hand);
+        by_hand.setting().apply(&fake.pc()).unwrap();
+        fake.world().clone()
+    };
+    let edited = std::rc::Rc::new(RefCell::new(None));
+    let while_prompted = edited.clone();
+    bench.process.between = Some(Box::new(move |_, _| {
+        *while_prompted.borrow_mut() = Some(edit());
+    }));
+    for launches in [2, 2] {
+        for result in bench.results(undo.clone()) {
+            let OperationResult::Done { outcome, .. } = result else {
+                panic!("{result:?}")
+            };
+            assert!(outcome.changed_by_hand.is_some() && !outcome.changed);
+        }
+        let world = bench.process.fake.world().clone();
+        assert_eq!(Some(world), *edited.borrow());
+        assert_eq!(bench.process.launches.borrow().len(), launches);
+    }
 }
 
 #[test]
@@ -277,9 +327,11 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
         json!({ "do": "run", "setting": hibernate }),
         json!({ "do": "apply", "setting": { "kind": "command", "value": { "line": "calc" } } }),
         json!({ "do": "apply", "setting": hibernate, "then": "calc" }),
-        json!({ "do": "undo", "setting": hibernate }),
-        json!({ "do": "undo", "setting": hibernate, "original": "on" }),
-        json!({ "do": "undo", "setting": hibernate, "original": null }),
+        json!({ "do": "undo", "setting": hibernate, "original": true }),
+        json!({ "do": "undo", "setting": hibernate, "applied": true }),
+        json!({ "do": "undo", "setting": hibernate, "original": "on", "applied": true }),
+        json!({ "do": "undo", "setting": hibernate, "original": null, "applied": true }),
+        json!({ "do": "undo", "setting": hibernate, "original": true, "applied": null }),
         json!({ "do": "apply", "setting": { "kind": "startup", "value": { "name": "x" } } }),
     ] {
         let plan = json!({ "version": 1, "operations": [good, unknown] });
@@ -359,8 +411,13 @@ fn a_damaged_record_of_any_kind_refuses_the_whole_plan() {
         let record = parsed.read(&pc).unwrap();
         parsed.check_state(&record).unwrap();
         let before = bench.process.fake.world().clone();
-        for original in damaged(&record) {
-            let undo = json!({ "do": "undo", "setting": setting, "original": original });
+        let halves = damaged(&record).into_iter().flat_map(|bad| {
+            let as_original = json!({ "original": bad, "applied": record });
+            [as_original, json!({ "original": record, "applied": bad })]
+        });
+        for mut undo in halves {
+            undo["do"] = json!("undo");
+            undo["setting"] = setting.clone();
             let plan = json!({ "version": 1, "operations": [service("a"), undo] });
             let refused = serve_raw(&bench, &plan).unwrap_err().to_string();
             assert!(refused.contains("refused the plan"), "{undo}: {refused}");
@@ -550,7 +607,9 @@ fn protected_places_are_refused() {
 fn a_recorded_state_can_not_reach_anywhere_else() {
     let undo = |kind: &str, value: Value, original: Value| {
         let setting = json!({ "kind": kind, "value": value });
-        let undo = json!({ "do": "undo", "setting": setting, "original": original });
+        let undo = json!({
+            "do": "undo", "setting": setting, "original": original, "applied": original,
+        });
         check(&serde_json::from_value(undo).unwrap())
     };
     let value = json!({ "key": "HKLM\\SOFTWARE\\A\\B", "name": "", "value": 1 });
