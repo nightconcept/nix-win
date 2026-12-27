@@ -26,13 +26,8 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
 
 ## Blocked
 
-- **home-programs**: Program configs that need only core: the PowerShell profile with starship, mise and zoxide hooks, Home Manager's YAML configs such as gh, VS Code settings, and config files placed where Windows programs read them.
-  - merge: allowed
-  - needs: core
-  - blocked: 2026-12-27 stuck 3 times; last at review: repeated round 4 past 2 free: Both older findings are closed. A PowerShell alias whose value writes to a file now prints instead and leaves the file empty, a regression of the last commit.
-  - resume: D:\git\nix-win.home-programs (home-programs)
 - **packages**: Wire `nix-win-packages` into the plan and commands: options, bucket pins from flake.lock, versions.json, `update-versions`.
   - merge: allowed
   - needs: core, packages-lib
-  - blocked: 2026-12-27 stuck 3 times; last at review: repeated rollback-uninstalls-adopted, rollback-omits-winget-dependencies: The seats disagree on one last case: winget misses an installed app, so a rollback may later uninstall the owner's copy. Proposed: a rollback never uninstalls winget apps, which is the owner's call (notes-r5.md).
+  - blocked: 2026-12-27 The owner allowed one round and it is used: Windows' own lists decide. Both reviewers see one rare gap left (a second entry with another name and no folder). He chooses: a small fix, or land with it as a known limit.
   - resume: D:\git\nix-win.packages (packages)
