@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::redact::redact;
@@ -60,6 +60,38 @@ pub enum Source {
         parent: String,
         path: String,
     },
+}
+
+/// A git repository at its locked commit, in a form a plan can hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Repository {
+    pub url: String,
+    pub rev: String,
+    /// The lock's URL has a login, which `url` leaves out.
+    pub has_login: bool,
+}
+
+/// The URL without its login, and whether it had one. ssh keeps the user, which is no secret there.
+fn without_login(url: &str) -> Result<(String, bool)> {
+    let (scheme, rest) = url.split_once("://").context("its URL has no scheme")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(end);
+    let (login, host) = match host.rsplit_once('@') {
+        Some((login, host)) => (Some(login), host),
+        None => (None, host),
+    };
+    let plain = format!("{scheme}://{host}{path}");
+    if redact(&plain) != plain {
+        bail!("its URL has a query or a login that nix-win can't take out");
+    }
+    let user = login.map(|login| login.split(':').next().unwrap_or(login));
+    Ok(match (login, user) {
+        (Some(login), Some(user)) if scheme == "ssh" => {
+            (format!("ssh://{user}@{host}{path}"), user != login)
+        }
+        _ => (plain, login.is_some()),
+    })
 }
 
 impl Lock {
@@ -137,6 +169,31 @@ impl Lock {
             .iter()
             .map(|(input, target)| Ok((input.as_str(), self.resolve(target)?)))
             .collect()
+    }
+
+    /// The repository behind an input, for something that needs git itself and not only the files.
+    pub fn repository(&self, name: &str) -> Result<Repository> {
+        let (url, rev) = match self.source(name)? {
+            Source::Git { url, rev, .. } => (url, rev),
+            Source::Archive {
+                git_url: Some(url),
+                rev: Some(rev),
+                ..
+            } => (url, rev),
+            Source::Archive { .. } => {
+                bail!("the input '{name}' is a tarball, and not a git repository")
+            }
+            Source::Folder(_) | Source::Relative { .. } => {
+                bail!("the input '{name}' is a folder, and not a git repository")
+            }
+        };
+        let (url, has_login) =
+            without_login(&url).with_context(|| format!("the input '{name}' can't be used"))?;
+        Ok(Repository {
+            url,
+            rev,
+            has_login,
+        })
     }
 
     pub fn source(&self, name: &str) -> Result<Source> {
@@ -306,6 +363,53 @@ mod tests {
         assert!(format!("{missing:#}").contains("no node 'b'"));
         let looping = lock(json!({ "root": { "inputs": { "a": ["b"], "b": ["a"] } } }));
         assert!(format!("{:#}", looping.unwrap_err()).contains("follows itself"));
+    }
+
+    #[test]
+    fn a_repository_never_has_a_login() {
+        let repository = |locked: Value| {
+            lock(json!({
+                "root": { "inputs": { "a": "a" } },
+                "a": { "locked": locked, "original": {} },
+            }))
+            .unwrap()
+            .repository("a")
+        };
+        let git = |url: &str| {
+            repository(json!({ "type": "git", "url": url, "rev": REV }))
+                .map(|found| (found.url, found.has_login))
+                .map_err(|e| format!("{e:#}"))
+        };
+        for (url, plain, has_login) in [
+            ("https://h:1/a.git", "https://h:1/a.git", false),
+            ("https://me:s3cret@h/a", "https://h/a", true),
+            ("https://s3cret@h/a", "https://h/a", true),
+            ("ssh://git@h/a", "ssh://git@h/a", false),
+            ("ssh://git:s3cret@h/a", "ssh://git@h/a", true),
+            ("file:///C:/a/b", "file:///C:/a/b", false),
+        ] {
+            assert_eq!(git(url), Ok((plain.to_string(), has_login)), "{url}");
+        }
+        for url in ["https://h/a?token=s3cret", "https://me:s3/cret@h/a"] {
+            let error = git(url).unwrap_err();
+            assert!(error.contains("query or a login"), "{error}");
+            assert!(!error.contains("s3"), "{error}");
+        }
+
+        let github = json!({ "type": "github", "owner": "o", "repo": "r", "rev": REV });
+        let found = repository(github).unwrap();
+        assert_eq!(found.url, "https://github.com/o/r.git");
+        assert_eq!(found.rev, REV);
+        for (locked, what) in [
+            (
+                json!({ "type": "tarball", "url": "https://h/a.tar.gz" }),
+                "tarball",
+            ),
+            (json!({ "type": "path", "path": "C:/a" }), "folder"),
+        ] {
+            let error = repository(locked).unwrap_err().to_string();
+            assert!(error.contains(what), "{error}");
+        }
     }
 
     #[test]

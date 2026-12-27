@@ -11,6 +11,8 @@ let
       path = if node.path != null then node.path else abort "nix-win:fetch:${node.fetch}:";
       sourceInfo = node.info // {
         outPath = path;
+        # For `scoop.buckets`, which needs what is locked and not the files, so it never fetches them.
+        nixWinBucket = node.bucket;
       };
       flake = import (path + "/flake.nix");
       inputs = mapAttrs (_: target: flakes.${target}) node.inputs;

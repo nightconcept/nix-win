@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::fetch::{Fetcher, check_folder};
 use crate::lock::{InputRef, Lock, Source};
 use crate::nova::NovaNix;
+use crate::redact::redact;
 
 const CALL_FLAKE: &str = include_str!("nix/call-flake.nix");
 const DECLARED_INPUTS: &str = include_str!("nix/declared-inputs.nix");
@@ -206,6 +207,7 @@ struct NodeArgs<'a> {
     flake: bool,
     inputs: BTreeMap<&'a str, &'a str>,
     info: Map<String, Value>,
+    bucket: Value,
 }
 
 fn arguments(lock: &Lock, trees: &BTreeMap<String, PathBuf>, host: &str) -> Result<Value> {
@@ -222,6 +224,10 @@ fn arguments(lock: &Lock, trees: &BTreeMap<String, PathBuf>, host: &str) -> Resu
                 flake: node.flake.unwrap_or(true),
                 inputs: lock.inputs_of(name)?,
                 info: source_info(locked),
+                bucket: match lock.repository(name) {
+                    Ok(repository) => serde_json::to_value(repository)?,
+                    Err(e) => json!({ "error": redact(&format!("{e:#}")) }),
+                },
             },
         );
     }
