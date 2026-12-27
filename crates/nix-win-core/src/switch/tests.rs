@@ -16,6 +16,7 @@ use crate::state::Disk;
 use crate::wanted::Want;
 
 mod any_failure;
+mod edits;
 
 /// A PC, everything a switch works with on it, and the state that was saved last.
 struct Bench {

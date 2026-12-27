@@ -291,7 +291,7 @@ impl Engine<'_> {
         };
         for kept in state.settings.iter().rev() {
             let key = kept.setting.key();
-            let taken = self.taken(kept, wanted, &mut changes)?;
+            let taken = self.taken(kept, wanted, target, &mut changes)?;
             if !taken.is_empty() || !is_wanted(wanted, &key) {
                 changes.leaving.insert(key);
                 self.compare_leaving(kept, taken, wanted, &mut changes)
@@ -327,7 +327,13 @@ impl Engine<'_> {
     }
 
     // The places of an earlier setting that another one, or nova-nix, writes from now on.
-    fn taken(&self, kept: &Kept, wanted: &Wanted, changes: &mut Changes) -> Result<Vec<String>> {
+    fn taken(
+        &self,
+        kept: &Kept,
+        wanted: &Wanted,
+        target: Target,
+        changes: &mut Changes,
+    ) -> Result<Vec<String>> {
         let held = held(kept)?;
         let key = kept.setting.key();
         let others = wanted.settings.iter().filter(|w| w.setting.key() != key);
@@ -338,9 +344,17 @@ impl Engine<'_> {
             // The administrator's step gets the record of what it is to apply before it undoes
             // anything.
             if !places.is_empty() && want.setting.needs_admin() {
+                let way = match target {
+                    Target::Config => {
+                        "take both out of the config, switch, and then set the new one".to_string()
+                    }
+                    Target::Generation(number) => format!(
+                        "take what set it out of the config, run win-rebuild switch, and then \
+                         win-rebuild --switch-generation {number}"
+                    ),
+                };
                 changes.refused.push(format!(
-                    "{} has what {} set; take both out of the config, switch, and then set the new \
-                     one ({})",
+                    "{} has what {} set; {way} ({})",
                     want.setting.target(),
                     kept.setting.target(),
                     want.option
