@@ -23,6 +23,7 @@
 //! temporary one with the token. So only one of them may run at a time.
 
 mod bucket;
+mod cache;
 mod compare;
 mod config;
 mod read;
@@ -38,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::redact::{clean, redact};
 use crate::{Cmd, Runner};
 
+pub use cache::Architecture;
 pub use compare::compare;
 
 /// What the config asks for.
@@ -139,6 +141,8 @@ pub struct Observed {
     pub buckets: Vec<ObservedBucket>,
     /// The programs running from each app's folder, by app name in lower case.
     pub running: BTreeMap<String, BTreeSet<String>>,
+    /// What Scoop installs apps for.
+    pub architecture: Architecture,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -158,6 +162,8 @@ pub struct Installed {
     pub broken: bool,
     /// `None` when its installed manifest can't be read.
     pub depends: Option<Vec<String>>,
+    /// What it was installed for, when that is not what Scoop installs for now. An update keeps to it.
+    pub architecture: Option<Architecture>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,10 +197,8 @@ pub struct Manifest {
     pub depends: Vec<String>,
     /// The apps Scoop unpacks this one with, such as `7zip`.
     pub helpers: Vec<String>,
-    /// The addresses for every architecture.
-    pub urls: Vec<String>,
-    /// How many files a download fetches at least.
-    pub files: usize,
+    /// What a download fetches; empty for an architecture the app doesn't support.
+    pub urls: BTreeMap<Architecture, Vec<String>>,
 }
 
 /// What to change, as decided by [`compare`], with the state it was decided for. Nothing else makes one,
@@ -202,7 +206,6 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     plan: crate::Plan,
-    /// What each app that gets another version needs, in lower case.
     needs: Needs,
     buckets: Vec<Bucket>,
     observed: Observed,

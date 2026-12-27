@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::{Bucket, Checkout, Manifest, Scoop};
+use super::{Architecture, Bucket, Checkout, Manifest, Scoop};
 use crate::run::{run, run_ok};
 use crate::{Cmd, Output};
 
@@ -189,7 +189,6 @@ impl Scoop<'_> {
         Ok(manifests)
     }
 
-    /// Put the bucket at its locked commit, on its branch when the remote branch has that commit.
     pub(super) fn pin(&self, bucket: &Bucket) -> Result<()> {
         let folder = self.setup.bucket_dir(&bucket.name);
         let rev = bucket.rev.as_str();
@@ -273,22 +272,35 @@ fn next_object(output: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 impl Manifest {
+    /// The one Scoop keeps in the folder of an installed version.
+    pub(super) fn installed(folder: &Path) -> Option<Self> {
+        let read = |file| std::fs::read(folder.join(file)).ok();
+        Self::parse(&read("scoop-manifest.json").or_else(|| read("manifest.json"))?)
+    }
+
     pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
         let text = String::from_utf8_lossy(bytes);
         let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
         let generic = strings(&value["url"])?;
-        let mut urls = generic.clone();
-        let mut files = Vec::new();
         let mut scripts = install_scripts(&value)?;
         for (_, architecture) in value["architecture"].as_object().into_iter().flatten() {
-            let own = strings(&architecture["url"])?;
-            files.push(if own.is_empty() { &generic } else { &own }.len());
-            urls.extend(own);
             scripts += &install_scripts(architecture)?;
         }
-        if files.is_empty() {
-            files.push(generic.len());
+        // Scoop's own rule. It takes 32bit instead on Windows 10, where these downloads count as missing.
+        let knows_arm = ["\"arm64\"", "'arm64'"]
+            .iter()
+            .any(|arm| text.contains(arm));
+        let mut by_architecture = BTreeMap::new();
+        for architecture in Architecture::ALL {
+            let from = match architecture {
+                Architecture::Arm64 if !knows_arm => Architecture::X64,
+                own => own,
+            };
+            let own = strings(&value["architecture"][from.name()]["url"])?;
+            let urls = if own.is_empty() { &generic } else { &own };
+            by_architecture.insert(architecture, urls.clone());
         }
+        let urls: Vec<_> = by_architecture.values().flatten().collect();
         let uses = |function: &str| scripts.contains(&format!("{function} "));
         let innosetup = !matches!(value["innosetup"], Value::Null | Value::Bool(false));
         let helpers = [
@@ -311,8 +323,7 @@ impl Manifest {
                 .filter(|(_, needed)| *needed)
                 .map(|(helper, _)| helper.to_string())
                 .collect(),
-            urls,
-            files: files.into_iter().filter(|&n| n > 0).min().unwrap_or(0),
+            urls: by_architecture,
         })
     }
 }
@@ -371,8 +382,18 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.version, "1.0");
         assert_eq!(manifest.depends, ["main/dep"]);
-        assert_eq!(manifest.urls, ["https://a", "https://b", "https://c"]);
-        assert_eq!(manifest.files, 2);
+        let urls = |manifest: &Manifest| manifest.urls.values().cloned().collect::<Vec<_>>();
+        let two = ["https://b", "https://c"];
+        assert_eq!(urls(&manifest), [&["https://a"][..], &two, &two]);
+        let arm = Manifest::parse(
+            br#"{"version":"1.0","architecture":{"arm64":{"url":"https://arm"},
+                 "64bit":{"url":"https://b"}}}"#,
+        );
+        let none: &[&str] = &[];
+        assert_eq!(
+            urls(&arm.unwrap()),
+            [none, &["https://b"], &["https://arm"]]
+        );
         assert_eq!(Manifest::parse(b"{}"), None);
         assert_eq!(Manifest::parse(b"nonsense"), None);
         let odd = br#"{"version":"1.0","depends":{"main":"dep"}}"#;

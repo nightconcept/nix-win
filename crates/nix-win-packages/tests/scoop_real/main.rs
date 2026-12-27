@@ -6,8 +6,8 @@ mod sandbox;
 use std::fs;
 use std::path::Path;
 
-use nix_win_packages::scoop::{App, Bucket, Cleanup, Desired, Plan, compare};
-use nix_win_packages::{Activation, Cmd, Report, Runner, SystemRunner};
+use nix_win_packages::scoop::{App, Bucket, Cleanup, Desired, Plan, Scoop, compare};
+use nix_win_packages::{Activation, Cmd, Output, Report, Runner, SystemRunner};
 use sandbox::{Manifest, Sandbox, State};
 
 fn desired(url: &str, rev: &str, apps: &[&str]) -> Desired {
@@ -228,6 +228,58 @@ fn an_app_stays_whole_when_what_it_needs_is_gone() {
             sandbox,
             &[("updated", Some("2.0")), ("replaced", Some("2.0"))],
         );
+    });
+}
+
+/// Runs everything, but says of each command that it succeeded, as a Scoop that ends a failed download
+/// with 0 does.
+struct AlwaysZero;
+
+impl Runner for AlwaysZero {
+    fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+        let output = SystemRunner.run(cmd)?;
+        let is_scoop = cmd.args.iter().any(|arg| arg.contains("scoop.ps1"));
+        let code = if is_scoop { 0 } else { output.code };
+        Ok(Output { code, ..output })
+    }
+}
+
+#[test]
+fn another_file_in_the_cache_does_not_pass_for_the_download() {
+    isolated(|sandbox| {
+        sandbox.publish(&Manifest::new("updated", "1.0"));
+        let first = sandbox.commit("one");
+        for name in ["updated", "moved"] {
+            sandbox.publish(&Manifest::new(name, "2.0"));
+            sandbox.withdraw(&format!("{name}-2.0.exe"));
+        }
+        let second = sandbox.commit("two");
+        let url = sandbox.bucket_url();
+        assert_done(
+            sandbox,
+            &desired(&url, &first, &["updated"]),
+            Activation::Switch,
+        );
+        sandbox.add_other_bucket("moved");
+        let by_hand = SystemRunner.run(&sandbox.command(&["install", "other/moved", "-u"]));
+        assert!(by_hand.unwrap().success());
+        for name in ["updated", "moved"] {
+            let stale = sandbox
+                .path("cache")
+                .join(format!("{name}#2.0#0000000.exe"));
+            fs::write(stale, "").unwrap();
+        }
+
+        let wanted = desired(&url, &second, &["updated", "moved"]);
+        let scoop = Scoop {
+            runner: &AlwaysZero,
+            ..sandbox.scoop()
+        };
+        let report = scoop.apply(&plan(sandbox, &wanted, Activation::Switch));
+        let names: Vec<_> = report.problems.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["updated", "moved"], "{:?}", report.problems);
+        assert_versions(sandbox, &[("updated", Some("1.0")), ("moved", Some("1.0"))]);
+        assert_eq!(sandbox.source("moved").as_deref(), Some("other"));
     });
 }
 

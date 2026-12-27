@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::bucket::Index;
 use super::{
-    Bucket, Checkout, Desired, Installed, Manifest, Observed, ObservedBucket, Scoop, app_key,
-    is_under, valid_name,
+    Architecture, Bucket, Checkout, Desired, Installed, Manifest, Observed, ObservedBucket, Scoop,
+    app_key, is_under, valid_name,
 };
 use crate::Cmd;
 use crate::redact::clean;
@@ -40,6 +40,8 @@ fn parse_export(output: &str, root: &Path) -> Result<(Vec<Installed>, Vec<String
         .into_iter()
         .map(|app| {
             let has = |what| app.info.split(',').any(|part| part.trim() == what);
+            let mut info = app.info.split(',');
+            let architecture = info.find_map(|part| Architecture::parse(part.trim()));
             let bucket = app.source.as_deref().and_then(|source| {
                 if valid_name(source) {
                     return Some(source.to_string());
@@ -57,6 +59,7 @@ fn parse_export(output: &str, root: &Path) -> Result<(Vec<Installed>, Vec<String
                 version: app.version,
                 bucket,
                 depends: None,
+                architecture,
             }
         })
         .collect();
@@ -194,11 +197,14 @@ impl Scoop<'_> {
                 _ => true,
             });
         }
+        // Where Scoop itself looks.
+        let is_arm = std::env::var_os("ProgramFiles(Arm)").is_some_and(|path| !path.is_empty());
         Ok(Observed {
             apps,
             unlisted,
             buckets,
             running: self.running()?,
+            architecture: Architecture::of_scoop(config.get("default_architecture"), is_arm),
         })
     }
 
@@ -219,13 +225,8 @@ impl Scoop<'_> {
 
     fn installed_depends(&self, app: &Installed) -> Option<Vec<String>> {
         let version = app.version.as_deref().filter(|v| valid_name(v));
-        let folder = self
-            .setup
-            .app_dir(&app.name)
-            .join(version.unwrap_or("current"));
-        let read = |file| std::fs::read(folder.join(file)).ok();
-        let bytes = read("scoop-manifest.json").or_else(|| read("manifest.json"))?;
-        Some(Manifest::parse(&bytes)?.depends)
+        let folder = self.setup.app_dir(&app.name);
+        Some(Manifest::installed(&folder.join(version.unwrap_or("current")))?.depends)
     }
 
     pub(super) fn running(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
@@ -360,6 +361,8 @@ mod tests {
         assert_eq!(app("git").version.as_deref(), Some("2.44.0"));
         assert_eq!(app("git").bucket.as_deref(), Some("main"));
         assert!(app("t3code").held && !app("git").held);
+        assert_eq!(app("t3code").architecture, Some(Architecture::X86));
+        assert_eq!(app("vlc").architecture, None);
         assert!(app("vlc").global);
         assert!(app("plex").failed);
         assert_eq!(app("opencode").bucket.as_deref(), Some("main"));

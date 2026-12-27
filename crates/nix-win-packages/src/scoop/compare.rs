@@ -714,7 +714,7 @@ pub(super) fn list<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
 mod tests {
     use super::*;
     use crate::Change;
-    use crate::scoop::ObservedBucket;
+    use crate::scoop::{Architecture, ObservedBucket};
 
     const REV: &str = "0123456789012345678901234567890123456789";
 
@@ -1522,6 +1522,7 @@ mod tests {
             apps,
             buckets,
             running: running.collect(),
+            architecture: Architecture::X64,
             unlisted: Vec::new(),
         };
         let wanted = if random.chance(10) {
