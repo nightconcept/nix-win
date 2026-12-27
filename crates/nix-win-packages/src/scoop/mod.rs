@@ -434,6 +434,27 @@ fn closure<'a>(
 }
 
 impl Observed {
+    /// The files that a change of an app downloads, and for which architecture. Both the plan and the
+    /// download ask here.
+    fn downloads<'m>(
+        &self,
+        name: &str,
+        action: &Action,
+        manifest: &'m Manifest,
+    ) -> Result<(Architecture, &'m [String])> {
+        // Scoop updates an app for the architecture it was installed for.
+        let installed = match action {
+            Action::Update { .. } | Action::Downgrade { .. } => self.installed(name),
+            _ => None,
+        };
+        let own = installed.and_then(|app| app.architecture);
+        let architecture = own.unwrap_or(self.architecture);
+        match manifest.urls.get(&architecture) {
+            Some(urls) if !urls.is_empty() => Ok((architecture, urls)),
+            _ => bail!("it has no download for {}", architecture.name()),
+        }
+    }
+
     fn installed(&self, app: &str) -> Option<&Installed> {
         let mut apps = self.apps.iter();
         apps.find(|installed| !installed.global && installed.name.eq_ignore_ascii_case(app))

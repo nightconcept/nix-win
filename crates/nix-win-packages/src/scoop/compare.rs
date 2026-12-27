@@ -186,7 +186,12 @@ impl<'a> Walk<'a> {
         self.keep_unpackers();
         for (app, needs) in &self.needs {
             if let Some(need) = needs.iter().find(|need| self.behind.contains(*need)) {
-                let why = format!("it needs {need}, which can't be put as declared");
+                // Once this app waits, nothing visits a need that is neither declared nor installed.
+                let is_named =
+                    self.declared.contains_key(need) || self.observed.installed(need).is_some();
+                let reason = self.waiting.get(need).filter(|_| !is_named);
+                let reason = reason.map_or(String::new(), |why| format!(": {why}"));
+                let why = format!("it needs {need}, which can't be put as declared{reason}");
                 self.found.entry(app.clone()).or_insert(why);
             }
         }
@@ -259,9 +264,10 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn visit_needs(&mut self, key: &str, name: &str, manifest: &Manifest, changes: bool) {
+    /// `action` is how the app itself changes, if it does.
+    fn visit_needs(&mut self, key: &str, name: &str, manifest: &Manifest, action: Option<&Action>) {
         let mut references = manifest.depends.clone();
-        if changes {
+        if action.is_some() {
             let helpers = manifest.helpers.iter();
             let missing =
                 helpers.filter(|helper| *helper != key && self.unpacker(helper).is_none());
@@ -282,20 +288,19 @@ impl<'a> Walk<'a> {
                 self.found.entry(key.to_string()).or_insert(problem);
             }
         }
-        if changes {
+        if let Some(action) = action {
             self.needs.insert(key.to_string(), needs);
-            if let Some(why) = self.missing_token(key, manifest) {
+            if let Some(why) = self.why_no_download(key, action, manifest) {
                 self.found.entry(key.to_string()).or_insert(why);
             }
         }
     }
 
-    fn missing_token(&self, key: &str, manifest: &Manifest) -> Option<String> {
-        let installed = self.observed.installed(key);
-        let own = installed.and_then(|app| app.architecture);
-        let urls = manifest
-            .urls
-            .get(&own.unwrap_or(self.observed.architecture))?;
+    fn why_no_download(&self, key: &str, action: &Action, manifest: &Manifest) -> Option<String> {
+        let urls = match self.observed.downloads(key, action, manifest) {
+            Ok((_, urls)) => urls,
+            Err(error) => return Some(error.to_string()),
+        };
         let mut hosts = self.observed.without_token.iter();
         let host = hosts.find(|host| host.serves_any(urls))?;
         let file = host.token_file.display();
@@ -420,11 +425,11 @@ impl<'a> Walk<'a> {
             return;
         };
         let Some(app) = working else {
-            self.visit_needs(key, name, manifest, true);
             let install = Action::Install {
                 version: Some(manifest.version.clone()),
                 needed_by: declared.is_none().then(|| needed_by.to_string()),
             };
+            self.visit_needs(key, name, manifest, Some(&install));
             self.plan.push(SCOOP, name, Some(bucket), install);
             if declared.is_some_and(|app| app.hold == Some(true)) {
                 self.plan.push(SCOOP, name, None, Action::Hold);
@@ -540,7 +545,7 @@ impl<'a> Walk<'a> {
             self.stay(app);
             return;
         }
-        self.visit_needs(&key, name, manifest, action.is_some());
+        self.visit_needs(&key, name, manifest, action.as_ref());
         if action.is_none() {
             // The bucket can change what a version needs without a new version.
             self.stay(app);
@@ -767,6 +772,9 @@ mod tests {
         Manifest {
             version: version.into(),
             depends: depends.iter().map(ToString::to_string).collect(),
+            urls: Architecture::ALL
+                .map(|architecture| (architecture, vec!["https://h/x".to_string()]))
+                .into(),
             ..Manifest::default()
         }
     }
@@ -1390,6 +1398,46 @@ mod tests {
                 assert!(line.contains(need) && line.contains(problem), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn a_version_without_a_download_for_this_pc_is_a_problem_and_no_change() {
+        let arm_only = |version: &str| Manifest {
+            urls: BTreeMap::from([(Architecture::Arm64, vec!["https://h/x".to_string()])]),
+            ..manifest(version, &[])
+        };
+        for (version, from) in [
+            (None, "main"),
+            (Some("1.0"), "main"),
+            (Some("3.0"), "main"),
+            (Some("2.0"), "extras"),
+        ] {
+            let app = version.map(|version| installed("app", version, from));
+            let mut observed = Observed {
+                apps: app.into_iter().collect(),
+                buckets: vec![bucket("main", REV, &[("app", arm_only("2.0"))])],
+                ..Observed::default()
+            };
+            let desired = desired(&["app"], Cleanup::None);
+            let why = ["app: it has no download for 64bit"];
+            assert_eq!(switch(&desired, &observed), why, "{version:?}");
+
+            // An update keeps the architecture, and an app that is installed anew gets the PC's.
+            for app in &mut observed.apps {
+                app.architecture = Some(Architecture::Arm64);
+            }
+            let is_update = version.is_some() && from == "main";
+            assert_eq!(switch(&desired, &observed) != why, is_update, "{version:?}");
+        }
+        let need = [("app", manifest("2.0", &["lib"])), ("lib", arm_only("1"))];
+        let observed = Observed {
+            buckets: vec![bucket("main", REV, &need)],
+            ..Observed::default()
+        };
+        assert_eq!(
+            switch(&desired(&["app"], Cleanup::None), &observed),
+            ["app: it needs lib, which can't be put as declared: it has no download for 64bit"]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::compare::list;
 use super::config::{Paused, TokenConfig, recover};
 use super::read::Record;
-use super::{Architecture, Manifest, Plan, Scoop, cache, is_nightly};
+use super::{Manifest, Plan, Scoop, cache, is_nightly};
 use crate::run::{check, run};
 use crate::{Action, Change, Manager, Output, Report};
 
@@ -179,13 +179,10 @@ impl Scoop<'_> {
     fn download(&self, change: &Change, plan: &Plan) -> Result<()> {
         const WHAT: &str = "the download";
         let app = reference(change);
-        let architecture = architecture(change, plan);
-        let mut cmd = self.command(["download", &app, "-u", "-a", architecture.name()]);
         let manifest = manifest(change, plan).context("its manifest is not known")?;
-        let urls = manifest.urls.get(&architecture);
-        let urls = urls
-            .filter(|urls| !urls.is_empty())
-            .with_context(|| format!("it has no download for {}", architecture.name()))?;
+        let observed = &plan.observed;
+        let (architecture, urls) = observed.downloads(&change.name, &change.action, manifest)?;
+        let mut cmd = self.command(["download", &app, "-u", "-a", architecture.name()]);
         let private = self.setup.private_hosts.iter();
         let private: Vec<_> = private.filter(|host| host.serves_any(urls)).collect();
         let output = if private.is_empty() {
@@ -346,16 +343,6 @@ fn reference(change: &Change) -> String {
     }
 }
 
-/// Scoop updates an app for the architecture it was installed for.
-fn architecture(change: &Change, plan: &Plan) -> Architecture {
-    let installed = match change.action {
-        Action::Update { .. } | Action::Downgrade { .. } => plan.observed.installed(&change.name),
-        _ => None,
-    };
-    let own = installed.and_then(|app| app.architecture);
-    own.unwrap_or(plan.observed.architecture)
-}
-
 fn manifest<'a>(change: &Change, plan: &'a Plan) -> Option<&'a Manifest> {
     let source = change.source.as_deref()?;
     let mut buckets = plan.observed.buckets.iter();
@@ -388,8 +375,8 @@ mod tests {
 
     use super::*;
     use crate::scoop::{
-        App, Bucket, Checkout, Cleanup, Desired, Installed, Observed, ObservedBucket, PrivateHost,
-        Setup, compare,
+        App, Architecture, Bucket, Checkout, Cleanup, Desired, Installed, Observed, ObservedBucket,
+        PrivateHost, Setup, compare,
     };
     use crate::testing::{Fake, exit, ok};
     use crate::{Activation, Cmd};
