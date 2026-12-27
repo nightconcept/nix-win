@@ -593,7 +593,7 @@ fn a_folder_that_others_can_write_or_a_link_is_not_used() {
     );
     let link = temp.path().join("link");
     let made = std::process::Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
+        .args(["/d", "/c", "mklink", "/J"])
         .args([&link, &temp.path().join("real")])
         .output()
         .unwrap();

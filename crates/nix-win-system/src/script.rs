@@ -239,7 +239,7 @@ mod tests {
             for (text, code, output) in [
                 ("'caf\u{e9} \u{1F600}'", 0, "caf\u{e9} \u{1F600}"),
                 ("'before'\nexit 5\n'after'", 5, "before"),
-                ("cmd /c exit 3\n'went on'", 0, "went on"),
+                ("cmd /d /c exit 3\n'went on'", 0, "went on"),
                 ("throw 'broken'", 1, "broken"),
                 ("[Console]::Error.WriteLine('to stderr')", 0, "to stderr"),
                 ("", 0, ""),
