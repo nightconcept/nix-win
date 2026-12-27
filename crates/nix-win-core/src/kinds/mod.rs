@@ -36,6 +36,7 @@ pub trait Applier: Send + Sync {
     /// What the PC has now, in a form that a generation can record and `undo` can put back.
     fn read(&self, entry: &Entry) -> Result<Value>;
 
+    /// Doesn't look at the PC. `build` gives null for `live`, to find what is `NotApplied`.
     fn compare(&self, entry: &Entry, live: &Value, plan_dir: &Path) -> Result<Comparison>;
 
     fn apply(&self, entry: &Entry, plan_dir: &Path) -> Result<()>;

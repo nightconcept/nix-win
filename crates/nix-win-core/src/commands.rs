@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 
 use crate::flake::{self, FlakeRef};
 use crate::kinds::{Appliers, Comparison};
@@ -11,6 +12,8 @@ use crate::plan::{Built, Plan, pc_file};
 
 /// Names another cache folder, for tests and development.
 pub const CACHE_OVERRIDE: &str = "NIX_WIN_CACHE";
+
+const NOT_APPLIED: &str = "In the config, but not implemented yet:";
 
 /// Where win-rebuild runs, read once at its start.
 pub struct Environment {
@@ -69,6 +72,16 @@ impl<'a> Session<'a> {
 
     /// Evaluate the config and write its plan. Gives the plan's path.
     pub fn build(&self, flake: &FlakeRef) -> Result<PathBuf> {
+        let path = self.write_plan(flake)?;
+        let not_applied = self.not_applied(&path)?;
+        if !not_applied.is_empty() {
+            let list = indented(&not_applied.join("\n"));
+            (self.say)(&format!("{NOT_APPLIED}\n{}", list.trim_end()));
+        }
+        Ok(path)
+    }
+
+    fn write_plan(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let Environment {
             cache, computer, ..
         } = &self.environment;
@@ -91,7 +104,7 @@ impl<'a> Session<'a> {
 
     /// Every change a switch would make, as text.
     pub fn dry_activate(&self, flake: &FlakeRef) -> Result<String> {
-        let path = self.build(flake)?;
+        let path = self.write_plan(flake)?;
         let plan = Plan::read(&path)?;
         let mut out = String::new();
         if let (Some(user), Some(profile)) = (&plan.user, &self.environment.profile) {
@@ -106,14 +119,15 @@ impl<'a> Session<'a> {
         out.push_str("Your settings, by nova-nix:\n");
         out.push_str(&indented(&self.pc_changes(&path)?));
 
-        let (changes, not_applied) = self.own_changes(&path)?;
+        let changes = self.own_changes(&path)?;
+        let not_applied = self.not_applied(&path)?;
         out.push_str("\nEverything else, by win-rebuild:\n");
         out.push_str(&match changes.as_slice() {
             [] => "  no changes\n".to_string(),
             changes => indented(&changes.join("\n")),
         });
         if !not_applied.is_empty() {
-            out.push_str("\nIn the config, but not implemented yet:\n");
+            out.push_str(&format!("\n{NOT_APPLIED}\n"));
             out.push_str(&indented(&not_applied.join("\n")));
         }
         Ok(out)
@@ -133,10 +147,24 @@ impl<'a> Session<'a> {
         Ok(format!("{text}{errors}"))
     }
 
-    fn own_changes(&self, path: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    /// What the plan has that no applier can apply yet. Doesn't look at the PC.
+    fn not_applied(&self, path: &Path) -> Result<Vec<String>> {
         let plan = Plan::read(path)?;
         let dir = path.parent().context("the plan has no folder")?;
-        let (mut changes, mut not_applied) = (Vec::new(), Vec::new());
+        let mut found = Vec::new();
+        for entry in plan.own_part(&self.appliers, dir)? {
+            let applier = self.appliers.get(&entry.kind)?;
+            if let Ok(Comparison::NotApplied(text)) = applier.compare(entry, &Value::Null, dir) {
+                found.push(format!("{text} ({})", entry.option));
+            }
+        }
+        Ok(found)
+    }
+
+    fn own_changes(&self, path: &Path) -> Result<Vec<String>> {
+        let plan = Plan::read(path)?;
+        let dir = path.parent().context("the plan has no folder")?;
+        let mut changes = Vec::new();
         for entry in plan.own_part(&self.appliers, dir)? {
             let applier = self.appliers.get(&entry.kind)?;
             let comparison = applier
@@ -148,17 +176,11 @@ impl<'a> Session<'a> {
             } else {
                 ""
             };
-            match comparison {
-                Comparison::Same => {}
-                Comparison::Differs(text) => {
-                    changes.push(format!("{text}{admin} ({})", entry.option));
-                }
-                Comparison::NotApplied(text) => {
-                    not_applied.push(format!("{text} ({})", entry.option));
-                }
+            if let Comparison::Differs(text) = comparison {
+                changes.push(format!("{text}{admin} ({})", entry.option));
             }
         }
-        Ok((changes, not_applied))
+        Ok(changes)
     }
 }
 

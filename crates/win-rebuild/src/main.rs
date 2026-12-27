@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use nix_win_core::commands::{Environment, Session};
 use nix_win_core::flake::FlakeRef;
 use nix_win_core::kinds::Appliers;
+use nix_win_core::redact::redact;
 
 /// Set up this PC from a Nix flake.
 #[derive(Parser)]
@@ -36,8 +37,17 @@ struct FlakeArgs {
     show_trace: bool,
 }
 
+// Everything win-rebuild writes goes through these two, so that no URL shows a login.
+fn print_out(text: &str) {
+    print!("{}", redact(text));
+}
+
+fn print_err(text: &str) {
+    eprint!("{}", redact(text));
+}
+
 fn run(cli: Cli) -> Result<()> {
-    let say = |text: &str| eprintln!("{text}");
+    let say = |text: &str| print_err(&format!("{text}\n"));
     let start = |args: &FlakeArgs| -> Result<_> {
         let flake = FlakeRef::parse(&args.flake)?;
         let mut environment = Environment::of_this_pc()?;
@@ -48,15 +58,15 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Build(args) => {
             let (flake, session) = start(&args)?;
-            println!("{}", session.build(&flake)?.display());
+            print_out(&format!("{}\n", session.build(&flake)?.display()));
         }
         Command::Check(args) => {
             let (flake, session) = start(&args)?;
-            println!("{}", session.check(&flake)?.display());
+            print_out(&format!("{}\n", session.check(&flake)?.display()));
         }
         Command::DryActivate(args) => {
             let (flake, session) = start(&args)?;
-            print!("{}", session.dry_activate(&flake)?);
+            print_out(&session.dry_activate(&flake)?);
         }
         Command::Switch(_) => {
             bail!("switch is not implemented yet. dry-activate lists what it would change")
@@ -66,10 +76,23 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Help and the version come this way too.
+        Err(e) => {
+            let text = e.render().to_string();
+            if e.use_stderr() {
+                print_err(&text);
+            } else {
+                print_out(&text);
+            }
+            return ExitCode::from(e.exit_code() as u8);
+        }
+    };
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            print_err(&format!("error: {e:#}\n"));
             ExitCode::FAILURE
         }
     }

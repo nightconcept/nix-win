@@ -10,7 +10,6 @@ use serde_json::{Map, Value, json};
 use crate::fetch::Fetcher;
 use crate::lock::{InputRef, Lock, Source};
 use crate::nova::NovaNix;
-use crate::redact::redact;
 
 const CALL_FLAKE: &str = include_str!("nix/call-flake.nix");
 const DECLARED_INPUTS: &str = include_str!("nix/declared-inputs.nix");
@@ -31,6 +30,11 @@ impl FlakeRef {
             None => (text, None),
         };
         let path = path.strip_prefix("path:").unwrap_or(path);
+        // A drive is one letter. The URL isn't repeated, since it may hold a login.
+        let scheme = path.split(':').next().unwrap_or("");
+        if scheme.len() > 1 && scheme.len() < path.len() {
+            bail!("--flake takes a folder on this PC, such as .#host, and not a URL");
+        }
         let path = Path::new(if path.is_empty() { "." } else { path });
         if !path.join("flake.nix").is_file() {
             bail!(
@@ -128,7 +132,7 @@ fn run(
         let errors = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             for line in errors.lines().filter(|line| !line.trim().is_empty()) {
-                say(&redact(line));
+                say(line);
             }
             return serde_json::from_slice(&output.stdout)
                 .context("nova-nix gave an answer that isn't JSON");
@@ -164,12 +168,12 @@ fn explained(errors: &str, show_trace: bool) -> String {
         .rposition(|line| line.trim_start().starts_with("error:"))
         .unwrap_or(0);
     if show_trace || last == 0 {
-        return redact(&lines.join("\n"));
+        return lines.join("\n");
     }
     let message: Vec<&str> = lines[last..].iter().map(|line| line.trim()).collect();
     format!(
         "{}\n(--show-trace shows what led to it)",
-        redact(&message.join("\n"))
+        message.join("\n")
     )
 }
 
@@ -544,5 +548,21 @@ mod tests {
         assert_eq!(flake.host.as_deref(), Some("celes"));
         assert_eq!(flake.dir, dir.path());
         assert_eq!(FlakeRef::parse(&format!("{path}#")).unwrap().host, None);
+    }
+
+    #[test]
+    fn a_url_is_refused_without_repeating_it() {
+        for url in [
+            "git+https://me:s3cret@forge.example/a.git#pc",
+            "https://s3cret@h/x",
+            "https://me:x#s3cret@h/x",
+            "github:o/r?token=s3cret",
+        ] {
+            let err = FlakeRef::parse(url).err().unwrap().to_string();
+            assert!(
+                err.contains("not a URL") && !err.contains("s3cret"),
+                "{err}"
+            );
+        }
     }
 }
