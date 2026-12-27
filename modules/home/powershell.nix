@@ -29,42 +29,63 @@ let
       } } catch { Write-Error -ErrorRecord $_ -ErrorAction Continue } } while ($false)
     '';
 
-  # An alias that is there already, such as PowerShell's own `gc`, would hide the function.
+  # An alias that is there already, such as PowerShell's own `gc`, would hide the function. It goes
+  # last, since the first use of Set-Item brings in more of them, such as `gcb`.
   removeAlias = name: "Remove-Alias -Name ${quote name} -Force -ErrorAction Ignore\n";
   # Without the scope, PowerShell takes the names `.`, `..` and `\` for a folder.
   function =
     name: body:
-    removeAlias name
-    + "Set-Item -LiteralPath ${quote "Function:global:${name}"} -Value ${block body} -Force\n";
+    "Set-Item -LiteralPath ${quote "Function:global:${name}"} -Value ${block body} -Force\n"
+    + removeAlias name;
 
   words = text: lib.filter lib.isString (builtins.split "[[:space:]]+" (lib.trim text));
-  programOf = command: lib.head (words command);
+  programOf = command: lib.head (builtins.split "[[:space:];|&]" command);
   isOwnProgram = name: command: lib.toLower (programOf command) == lib.toLower name;
-  ownNames = import ./powershell-names.nix;
 
   isStatement =
     command:
-    builtins.match "(break|continue|do|exit|for|foreach|if|return|switch|throw|try|while)([^a-z0-9_.-].*)?" (
+    builtins.match "(break|continue|do|exit|for|if|return|switch|throw|try|while)([^a-z0-9_.-].*)?|foreach[[:space:]]*[(].*" (
       lib.toLower command
     ) != null;
 
-  # A function gets what is piped to it in $input, and has to hand it on. Without that test, a
-  # program with nothing piped to it would get an empty input in place of the console.
-  call = command: ''
-    if ($MyInvocation.ExpectingInput) { $input | ${command} @args
-    } else { ${command} @args
+  # The commands that PowerShell has before the profile makes aliases of the same names. A profile
+  # that is loaded again must not find those.
+  keepOwnCommands = ''
+    if (!$global:nixWinOwn) {
+    Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility
+    $global:nixWinOwn = @{}
+    Get-ChildItem Function:, Alias: | ForEach-Object { $global:nixWinOwn[$_.Name] = $_.ResolvedCommand ?? $_ }
     }
   '';
 
+  # What is left of a command line without its texts and blocks.
+  bare =
+    text:
+    lib.concatStrings (
+      lib.filter lib.isString (builtins.split "\"[^\"]*\"|'[^']*'|[{][^{}]*[}]" text)
+    );
+
+  # A function gets what is piped to it in $input, and has to hand it on. Without that test, a
+  # program with nothing piped to it would get an empty input in place of the console.
+  call =
+    choice: text:
+    let
+      # An option at the end can take its value from what is typed, but only as a part of $args.
+      ends = builtins.match "(.*[[:space:]])(-[A-Za-z][A-Za-z0-9]*)" text;
+      command = if ends == null then text else lib.head ends;
+      begin =
+        choice + lib.optionalString (ends != null) "$args = & { , $args } ${lib.last ends} @args\n";
+    in
+    ''
+      ${begin}if ($MyInvocation.ExpectingInput) { $input | ${command} @args
+      } else { ${command} @args
+      }
+    '';
+
   optionsOf =
     command:
-    let
-      unquoted = lib.concatStrings (
-        lib.filter lib.isString (builtins.split "\"[^\"]*\"|'[^']*'" command)
-      );
-    in
     lib.filter (word: lib.hasPrefix "-" word && word != "--") (
-      words (lib.head (builtins.split "[|;&]" unquoted))
+      words (lib.head (builtins.split "[|;&]" (bare command)))
     );
 
   # In `ls = "ls -Force"` the second `ls` is what it was without the alias, as in Bash: PowerShell's
@@ -74,34 +95,29 @@ let
     let
       program = programOf text;
       rest = lib.removePrefix program text;
-      own = ownNames.${lib.toLower name} or null;
-      ownCall = call "${own}${rest}";
-      ownCommand = quote (lib.head (words own));
       options = map (option: quote (lib.head (builtins.match "-([^:]*).*" option))) (optionsOf rest);
-      programCall = ''
-        $nixWinProgram = Get-Command -Name ${quote program} -CommandType Application, Cmdlet, ExternalScript -TotalCount 1 -ErrorAction Ignore
-        if ($nixWinProgram) {
-        ${call "& $nixWinProgram${rest}"}} else {
+      # Some options, such as `-File`, are there only for a path on a drive. Not every command takes a path.
+      choice = ''
+        $nixWinCommand = $global:nixWinOwn[${quote name}]
+        $nixWinOptions = @($nixWinCommand.Parameters.Keys; try { $ExecutionContext.InvokeCommand.GetCommand($nixWinCommand.Name, 'Cmdlet', @($HOME)).Parameters.Keys } catch { })
+        if (!$nixWinCommand -or @(${lib.concatStringsSep ", " options}).Where({ $_ -notin $nixWinOptions })) {
+        $nixWinCommand = $ExecutionContext.InvokeCommand.GetCommand(${quote program}, 'Application, Cmdlet, ExternalScript')
+        }
+        if (!$nixWinCommand) {
         ${
           if words text == [ "mkdir" "-p" ] then
-            call "New-Item -ItemType Directory -Force"
+            "$nixWinCommand = { [CmdletBinding(SupportsShouldProcess)] param([switch]$p, [Parameter(ValueFromRemainingArguments)]$Path) New-Item -ItemType Directory -Force -Path ($Path | ForEach-Object { $_ }) }"
           else
-            "throw ${quote "the alias ${name} is '${text}', which needs a program named ${program}, and none is on Path"}\n"
-        }}
+            "throw ${quote "the alias ${name} is '${text}', which needs a program named ${program}, and none is on Path"}"
+        }
+        }
       '';
+      # Set-Item would change the function that `keepOwnCommands` kept.
+      removeFunction = lib.optionalString (
+        builtins.match "[./\\]*" name == null
+      ) "Remove-Item -LiteralPath ${quote "Function:${name}"} -Force -ErrorAction Ignore\n";
     in
-    if own == null then
-      programCall
-    else if options == [ ] then
-      ownCall
-    else
-      # Some options, such as `-File`, are there only for a path on a drive.
-      ''
-        $nixWinOptions = @(Get-Command -Name ${ownCommand}; Get-Command -Name ${ownCommand} -ArgumentList $HOME -ErrorAction Ignore).Parameters.Keys
-        if (!@(${lib.concatStringsSep ", " options}).Where({ $_ -notin $nixWinOptions })) {
-        ${ownCall}} else {
-        ${programCall}}
-      '';
+    removeFunction + function name (call choice "& $nixWinCommand${rest}");
 
   alias =
     name: command:
@@ -114,8 +130,11 @@ let
       function name text
     else if builtins.match "[A-Za-z0-9_.:/\\~-]+" text != null then
       removeAlias name + "Set-Alias -Name ${quote name} -Value ${quote text}\n"
+    else if isOwnProgram name text then
+      callOwnName name text
     else
-      function name (if isOwnProgram name text then callOwnName name text else call text);
+      # Without the `&`, PowerShell reads its alias `foreach` as a keyword.
+      function name (call "" (lib.optionalString (lib.toLower (programOf text) == "foreach") "& " + text));
 
   sameNames =
     option: names:
@@ -132,7 +151,8 @@ let
       "${lib.showOption [ "programs" "powershell" "shellAliases" name ]} is '${command}', which isn't a command; to run what a variable or a text names, write `& ` before it";
 
   interactive =
-    lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases)
+    lib.optionalString (cfg.shellAliases != { }) keepOwnCommands
+    + lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases)
     + run cfg.interactiveShellInit
     + lib.concatMapStrings run cfg.hooks;
 

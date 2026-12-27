@@ -510,7 +510,15 @@ fn an_alias_can_have_the_name_of_what_it_runs() {
           rm = "rm";
           cat = "cat -totalcount 1 -ErrorAction:Stop";
           sort = "sort -Descending -- | where.exe --x";
-          pwd = "pwd -StackName mine";
+          pwd = "pwd -PSProvider FileSystem";
+          gl = "gl -P";
+          gtz = "gtz -Id";
+          help = "help -Name";
+          man = "man -Full";
+          "cd.." = "cd..; Write-Output up";
+          foreach = "foreach -Parallel";
+          each = "foreach";
+          where = "where { $_ -gt 1 }";
         };
     "#;
     let code = "[void](mkdir a/b); (Get-Item a/b).Attributes = 'Directory, Hidden'; \
@@ -521,6 +529,17 @@ fn an_alias_can_have_the_name_of_what_it_runs() {
     assert_eq!(
         session(settings, code),
         "b\nTrue\nFalse\nb\nx\nx\nTrue\nb\nprogram -p e\nFalse\n"
+    );
+    let code = "(mkdir f/g 'h i').Name; (mkdir j, k).Name; \
+                (pwd).Path -eq $PWD.Path; try { gl } catch { \"$_\" }; \
+                (gtz UTC).Id; \
+                function show { 'paged' }; $env:PAGER = 'show'; help Get-Item; man Get-Item; cd..; cd work; \
+                1, 2 | foreach { $_ * 2 } | Sort-Object; 3 | each { $_ }; 1, 2 | where; \
+                Set-Content mkdir.cmd '@echo program %*'; $env:Path = \"$PWD;$env:Path\"; mkdir e; \
+                . (Join-Path $PWD ../profile.ps1); (ls f).Name";
+    assert_eq!(
+        session(settings, code),
+        "g\nh i\nj\nk\nTrue\nthe alias gl is 'gl -P', which needs a program named gl, and none is on Path\nUTC\npaged\npaged\nup\n2\n4\n3\n2\nprogram -p e\ng\n"
     );
 }
 
