@@ -476,6 +476,17 @@ const POLICIES: &str = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer";
 
 const ENVIRONMENT: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
 
+const RUN: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+// Those for Arke include those for any other program.
+fn all_values_of_a_file_manager() -> Vec<RegistryValue> {
+    let arke = json!({ "program": "C:\\arke.exe" });
+    match setting("fileManager", arke) {
+        Setting::FileManager(arke) => arke.values().unwrap(),
+        _ => unreachable!(),
+    }
+}
+
 fn put(pc: &Pc, key: &str, name: &str, text: &str) {
     let value = RawValue::text(text);
     let key = Key::parse(key).unwrap();

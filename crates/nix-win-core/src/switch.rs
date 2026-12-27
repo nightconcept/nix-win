@@ -669,9 +669,10 @@ impl Work<'_, '_> {
             .collect()
     }
 
-    // What had one of these places and couldn't be put back.
-    fn holder(&self, places: &[String]) -> Result<Option<&Setting>> {
-        for kept in &self.open.state.settings {
+    // What had one of these places and couldn't be put back, other than the setting of this key.
+    fn holder(&self, places: &[String], key: &str) -> Result<Option<&Setting>> {
+        let settings = self.open.state.settings.iter();
+        for kept in settings.filter(|kept| kept.setting.key() != key) {
             if held(kept)?.iter().any(|place| places.contains(place)) {
                 return Ok(Some(&kept.setting));
             }
@@ -707,7 +708,7 @@ impl Work<'_, '_> {
     ) -> Result<bool> {
         self.undo_users(leaving, false)?;
         // nova-nix would take the value for the user's own, and put it back one day.
-        if self.holder(&wanted.user_places)?.is_some() {
+        if self.holder(&wanted.user_places, "")?.is_some() {
             return Ok(false);
         }
         if wanted.by_nova_nix > 0 || self.open.state.nova_nix {
@@ -811,8 +812,8 @@ impl Work<'_, '_> {
         let (setting, pc) = (&want.setting, self.engine.pc);
         let key = setting.key();
         let is_left = leaving.contains(&key) && self.open.state.kept(&key).is_some();
-        let holder = self.holder(&setting.places())?;
-        if is_left || holder.is_some_and(|holder| holder.key() != key) {
+        let holder = self.holder(&setting.places(), &key)?;
+        if is_left || holder.is_some() {
             let holder = holder.unwrap_or(setting).target();
             let why = format!("{}: {holder} isn't put back yet", setting.target());
             self.done.problems.push(why);

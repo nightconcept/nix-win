@@ -9,8 +9,6 @@ use super::*;
 
 const TARGETS: usize = 24;
 
-const RUN: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-
 const APPROVED: &str =
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
