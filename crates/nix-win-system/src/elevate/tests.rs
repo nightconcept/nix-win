@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::json;
 
@@ -138,7 +138,7 @@ fn operations_are_applied_and_undone_with_one_start_each() {
             panic!("{result:?}");
         };
         assert!(outcome.changed);
-        assert_eq!(*after, Some(setting.read(&pc).unwrap()));
+        assert_eq!(*after, After::State(setting.read(&pc).unwrap()));
     }
     assert_eq!(bench.process.launches.borrow().len(), 1);
     assert_eq!(fake.calls(), ["announce"]);
@@ -263,7 +263,7 @@ fn the_normal_process_never_writes_what_needs_an_administrator() {
         let ran = run_with(&pc, vec![operation], &bench.process, &bench.process.store());
         let done = OperationResult::Done {
             outcome: Outcome::default(),
-            after: Some(json!(true)),
+            after: After::State(json!(true)),
         };
         assert_eq!(ran.unwrap(), Elevated::Ran(vec![done]));
         assert_eq!(writes.load(Ordering::Relaxed), 0);
@@ -302,10 +302,12 @@ fn one_failure_does_not_stop_or_hide_the_others() {
         .map(|r| matches!(r, OperationResult::Failed { .. }))
         .collect();
     assert_eq!(failed, [false, true, false, true, false, false]);
-    assert!(matches!(&results[1], OperationResult::Failed { error } if error.contains("driver")));
-    assert!(
-        matches!(&results[3], OperationResult::Failed { error } if error.contains("exit code 5"))
-    );
+    for (index, why) in [(1, "driver"), (3, "exit code 5")] {
+        let OperationResult::Failed { error, .. } = &results[index] else {
+            panic!("{:?}", results[index])
+        };
+        assert!(error.contains(why), "{error}");
+    }
     let OperationResult::Done { outcome, .. } = &results[4] else {
         panic!("{:?}", results[4])
     };
@@ -314,7 +316,55 @@ fn one_failure_does_not_stop_or_hide_the_others() {
     assert_eq!(world.services["b"].startup_type, StartType::Disabled);
 }
 
-/// Property (d): whatever is done to the plan after it was hashed, nothing runs.
+/// Hibernation that changes and then reports an error.
+struct Halfway {
+    on: AtomicBool,
+    readable: bool,
+}
+
+impl Power for Halfway {
+    fn can_hibernate(&self) -> Result<bool> {
+        let on = self.on.load(Ordering::Relaxed);
+        if on && !self.readable {
+            bail!("can't be read now");
+        }
+        Ok(on)
+    }
+
+    fn set_hibernate(&self, on: bool) -> Result<()> {
+        self.on.store(on, Ordering::Relaxed);
+        bail!("failed after the write")
+    }
+}
+
+#[test]
+fn a_failure_tells_what_is_there_afterwards() {
+    for readable in [true, false] {
+        let bench = bench();
+        let plan = Plan {
+            version: VERSION,
+            operations: vec![apply("hibernate", json!({ "enable": true }))],
+        };
+        let pc = Pc {
+            power: Box::new(Halfway {
+                on: AtomicBool::new(false),
+                readable,
+            }),
+            ..bench.process.fake.pc()
+        };
+        let plan = serde_json::to_value(plan).unwrap();
+        let results = serve_raw_with(&bench, &plan, pc).unwrap();
+        let OperationResult::Failed { error, after } = &results[0] else {
+            panic!("{results:?}")
+        };
+        assert!(error.contains("failed after the write"));
+        match after {
+            After::State(state) => assert!(readable && *state == json!(true)),
+            After::Unreadable(why) => assert!(!readable && why.contains("can't be read now")),
+        }
+    }
+}
+
 #[test]
 fn a_plan_that_changed_after_hashing_is_refused() {
     for seed in 0..60 {
@@ -345,6 +395,10 @@ fn a_plan_that_changed_after_hashing_is_refused() {
 }
 
 fn serve_raw(bench: &Bench, plan: &Value) -> Result<Vec<OperationResult>> {
+    serve_raw_with(bench, plan, bench.process.fake.pc())
+}
+
+fn serve_raw_with(bench: &Bench, plan: &Value, pc: Pc) -> Result<Vec<OperationResult>> {
     let bytes = serde_json::to_vec(plan)?;
     let file = bench._temp.path().join("plan.json");
     std::fs::write(&file, &bytes)?;
@@ -355,9 +409,7 @@ fn serve_raw(bench: &Bench, plan: &Value) -> Result<Vec<OperationResult>> {
         user: own_sid()?,
     };
     let store = bench.process.store();
-    serve_with(&job, &store, &bench.process.me, |_| {
-        Ok(bench.process.fake.pc())
-    })?;
+    serve_with(&job, &store, &bench.process.me, |_| Ok(pc))?;
     let count = plan["operations"].as_array().map_or(0, Vec::len);
     parse_results(
         &store.read_results(&job.run, &job.user)?,
@@ -571,7 +623,10 @@ fn the_plan_is_gone_after_the_run() {
 fn a_process_that_ends_early_leaves_the_rest_unknown() {
     let done = Line::Operation {
         index: 0,
-        result: OperationResult::Failed { error: "x".into() },
+        result: OperationResult::Failed {
+            error: "x".into(),
+            after: After::Unreadable("y".into()),
+        },
     };
     let accepted = Line::Accepted {
         sha256: "ab".into(),

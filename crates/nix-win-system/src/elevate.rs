@@ -82,14 +82,34 @@ struct Plan {
 pub enum OperationResult {
     Done {
         outcome: Outcome,
-        /// What `read` gives now.
-        after: Option<Value>,
+        after: After,
     },
+    /// It may have changed a part before it failed, which `after` then shows.
     Failed {
         error: String,
+        after: After,
     },
-    /// The administrator process ended before it reported on this one. It may have begun it.
+    /// The administrator process ended before it reported on this one. It may have begun it, so
+    /// read the setting again.
     Unknown,
+}
+
+/// The state after an operation, to record as the applied one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum After {
+    State(Value),
+    /// It couldn't be read, for this reason.
+    Unreadable(String),
+}
+
+impl After {
+    fn read(setting: &Setting, pc: &Pc) -> Self {
+        match setting.read(pc) {
+            Ok(state) => Self::State(state),
+            Err(error) => Self::Unreadable(format!("{error:#}")),
+        }
+    }
 }
 
 /// How the elevated step ended.
@@ -151,7 +171,7 @@ fn settled(pc: &Pc, operation: &Operation) -> Option<OperationResult> {
     };
     Some(OperationResult::Done {
         outcome,
-        after: Some(live),
+        after: After::State(live),
     })
 }
 
@@ -343,18 +363,17 @@ fn serve_with(
                 applied,
             } => (setting, setting.undo(&pc, original, applied)),
         };
+        let after = After::read(setting, &pc);
         let result = match done {
             Ok(outcome) => {
                 environment_changed |= outcome.environment_changed;
-                OperationResult::Done {
-                    outcome,
-                    after: setting.read(&pc).ok(),
-                }
+                OperationResult::Done { outcome, after }
             }
             Err(error) => {
                 all_worked = false;
                 OperationResult::Failed {
                     error: format!("{error:#}"),
+                    after,
                 }
             }
         };
