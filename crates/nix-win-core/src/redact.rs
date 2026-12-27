@@ -3,12 +3,28 @@
 /// Drop the user part and the query of every URL in `text`.
 pub fn redact(text: &str) -> String {
     let ends_url = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | '`');
-    text.split_inclusive(ends_url)
+    drop_logins(text)
+        .split_inclusive(ends_url)
         .map(|part| {
             let word = part.trim_end_matches(ends_url);
             format!("{}{}", redact_word(word), &part[word.len()..])
         })
         .collect()
+}
+
+/// A login may hold a quote, which would otherwise end the URL before its @.
+fn drop_logins(text: &str) -> String {
+    let mut parts = text.split("://");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        let host_end = part
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(part.len());
+        let user_end = part[..host_end].rfind('@').map_or(0, |at| at + 1);
+        out.push_str("://");
+        out.push_str(&part[user_end..]);
+    }
+    out
 }
 
 fn redact_word(word: &str) -> String {
@@ -91,6 +107,8 @@ mod tests {
             "cut off: https://me:s3cret… (12 more)",
             "https://me:s3#cret@h/x",
             "https://me:s3?cret@h/x",
+            "https://me:a's3cret@h/x",
+            "'https://me:a\"s3cret@h/x'",
         ] {
             let shown = redact(text);
             assert!(!shown.contains("cret") && !shown.contains("s3"), "{shown}");
