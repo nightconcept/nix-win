@@ -102,6 +102,10 @@ impl StartupState {
 }
 
 impl Startup {
+    pub(crate) fn approved_key(&self) -> Result<Key> {
+        self.from.approved_key()
+    }
+
     /// The `Run` value of an entry with a `command`.
     pub fn run_value(&self) -> Result<Option<RegistryValue>> {
         let (Some(key), Some(command)) = (self.from.run_key(), &self.command) else {

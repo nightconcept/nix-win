@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, RPC_E_CHANGED_MODE};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PWSTR;
@@ -81,4 +83,22 @@ impl Drop for Com {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+pub fn is_elevated() -> Result<bool> {
+    let token = own_token()?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut size = size_of::<TOKEN_ELEVATION>() as u32;
+    // SAFETY: `size` is that of `elevation`, and both outlive the call.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size,
+            &mut size,
+        )
+    }
+    .context("read the process token")?;
+    Ok(elevation.TokenIsElevated != 0)
 }

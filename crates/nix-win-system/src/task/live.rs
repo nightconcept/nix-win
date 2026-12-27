@@ -175,7 +175,7 @@ mod tests {
             let ours = task.to_xml("S-1-5-18");
             let theirs = through_windows(&ours);
             for xml in [&ours, &theirs] {
-                assert!(super::super::definition::is_ours(xml), "{xml}");
+                assert!(super::super::is_ours(xml), "{xml}");
                 assert_eq!(TaskDefinition::from_xml(xml).as_ref(), Some(&task), "{xml}");
             }
             let by_hand = theirs.replace(

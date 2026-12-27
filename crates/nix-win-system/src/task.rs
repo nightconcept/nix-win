@@ -4,6 +4,7 @@ mod live;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use definition::is_ours;
 pub use definition::{Day, RunLevel, TaskDefinition, Trigger};
 pub use live::LiveTasks;
 
@@ -112,7 +113,7 @@ impl Kind for ScheduledTask {
 
     fn read(&self, pc: &Pc) -> Result<TaskState> {
         if let Some(found) = pc.tasks.get(&self.path)? {
-            let own = definition::is_ours(&found.xml);
+            let own = is_ours(&found.xml);
             return Ok(TaskState {
                 task: Some(TaskFound {
                     enabled: found.enabled,

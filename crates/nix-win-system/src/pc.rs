@@ -1,6 +1,6 @@
 //! The PC as the settings see it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -18,7 +18,7 @@ use crate::registry::{LiveRegistry, Registry};
 use crate::script::{LiveScripts, Scripts};
 use crate::service::{LiveServices, Services};
 use crate::task::{LiveTasks, Tasks};
-use crate::tools::Tools;
+use crate::tools::{Tools, administrator_environment};
 use crate::win::own_sid;
 
 /// Everything a setting may read or change.
@@ -83,6 +83,28 @@ impl Pc {
             scripts: Box::new(LiveScripts::new(tools(), std::env::temp_dir(), false)),
             folders: Folders::live()?,
             user_sid: own_sid()?,
+        })
+    }
+}
+
+impl Pc {
+    /// This PC, for the administrator process. It starts programs by their full path with an
+    /// environment of its own, keeps its files in `folder`, which only administrators can write,
+    /// and follows no registry links. Settings are for the user with the SID `user`, who may be
+    /// another than the administrator.
+    pub(crate) fn administrator(user: &str, folder: &Path) -> Result<Self> {
+        let environment = administrator_environment(folder)?;
+        let tools = || Tools {
+            environment: Some(environment.clone()),
+        };
+        Ok(Self {
+            registry: Box::new(LiveRegistry::new().refusing_links()),
+            features: Box::new(LiveFeatures::new(tools())),
+            apps: Box::new(LiveApps::new(tools())),
+            power: Box::new(LivePower::new(tools())),
+            scripts: Box::new(LiveScripts::new(tools(), folder.to_path_buf(), true)),
+            user_sid: user.to_string(),
+            ..Self::live()?
         })
     }
 }

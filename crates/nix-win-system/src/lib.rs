@@ -5,9 +5,12 @@
 //! gives a JSON state to record before the first `apply`, and `undo` puts that state back. Read
 //! every setting before applying the first, and undo in the reverse order.
 //!
+//! What needs an administrator goes through [`elevate::run`], in one process for all of it.
+//!
 //! Everything reaches Windows through the traits in [`Pc`]. `testing` has a PC in memory.
 
 mod app;
+pub mod elevate;
 mod environment;
 mod explorer;
 mod feature;
