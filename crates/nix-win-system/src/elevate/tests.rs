@@ -466,6 +466,34 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
 }
 
 #[test]
+fn undoing_a_script_says_that_nothing_goes_back() {
+    let bench = bench();
+    let pc = bench.process.fake.pc();
+    let before = bench.process.fake.world().clone();
+    for admin in [false, true] {
+        let value = json!({ "name": "x", "text": "x", "admin": admin });
+        let script = apply("activationScript", value);
+        let mut record = script.record(&pc, None).unwrap();
+        let note = "can't undo a script";
+        let undone = script.undo(&pc, &mut record).unwrap();
+        assert!(!undone.changed && undone.notes[0].contains(note));
+        if admin {
+            let undo = Operation::Undo {
+                setting: script,
+                record,
+            };
+            let undone = results(bench.run_operations(vec![undo]));
+            let OperationResult::Done { outcome, .. } = &undone[0] else {
+                panic!("{undone:?}");
+            };
+            assert!(!outcome.changed && outcome.notes[0].contains(note));
+        }
+    }
+    assert!(bench.process.launches.borrow().is_empty());
+    assert_eq!(*bench.process.fake.world(), before);
+}
+
+#[test]
 fn undoing_a_startup_entry_of_everyone_leaves_its_command() {
     let bench = bench();
     let pc = bench.process.fake.pc();

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::Pc;
 use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, Registry};
-use crate::setting::{Comparison, Kind, Outcome};
+use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::tools::{Tools, system32};
 
 pub struct ScriptRun {
@@ -88,6 +88,13 @@ impl Kind for ActivationScript {
             output: Some(run.output),
             ..Outcome::changed()
         })
+    }
+
+    fn plan_undo(&self, _: &(), _: &Record<()>) -> Undo {
+        Undo::Impossible(format!(
+            "what the activation script {} did stays; nix-win can't undo a script",
+            self.name
+        ))
     }
 
     fn put_back(&self, _: &Pc, _: &(), _: &Record<()>) -> Result<Outcome> {
