@@ -198,6 +198,47 @@ fn apps_come_from_locked_buckets_that_are_never_fetched() {
 
 #[test]
 #[ignore = "needs the network and nixpkgs"]
+fn a_version_that_an_overlay_chooses_is_kept() {
+    let github = json!({ "type": "github", "owner": "ScoopInstaller", "repo": "Main" });
+    let build = |packages: &str| {
+        let module = r#"
+        { inputs, ... }:
+        {
+          scoop.enable = true;
+          scoop.buckets = { inherit (inputs) main; versions = inputs.main; };
+          nixpkgs.overlays = [
+            (_final: prev: {
+              nodejs = prev.nodejs_22;
+              go = prev.go_1_26;
+              ripgrep = prev.ripgrep.overrideAttrs { version = "0.0.1"; };
+            })
+          ];
+          home-manager.users.example = { pkgs, ... }: {
+            home.stateVersion = "26.11";
+            home.packages = [ PACKAGES ];
+          };
+        }
+        "#;
+        let main = [("main", github.clone())];
+        let dir = flake_with(&main, &module.replace("PACKAGES", packages));
+        win_rebuild("build", dir.path())
+    };
+    let plan = plan_of(&build("pkgs.nodejs pkgs.ripgrep"));
+    let mut apps = values(&plan, "package", "app");
+    apps.sort_by_key(Value::to_string);
+    assert_eq!(apps, ["main/ripgrep", "versions/nodejs22"]);
+
+    let text = errors(&build("pkgs.go pkgs.lz4"));
+    for part in [
+        "home.packages has go_1_26, and nix-win knows no Scoop app of that version; set scoop.names.go_1_26 to one, such as \"main/go\"",
+        "home.packages has lz4, and nix-win knows no Scoop app for it; set scoop.names.lz4 to one, such as \"main/lz4\"",
+    ] {
+        assert!(text.contains(part), "{part} in {text}");
+    }
+}
+
+#[test]
+#[ignore = "needs the network and nixpkgs"]
 fn what_cannot_be_installed_stops_the_build() {
     let dir = flake_with(
         &[(

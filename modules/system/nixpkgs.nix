@@ -22,6 +22,14 @@ let
     # Some packages check their arguments with these types too.
     lib = prev.lib.extend (import ../../lib/overlay.nix);
 
+    # The version a package has before the config's own overlays. See home.packages.
+    nixWinVersionOf =
+      name:
+      let
+        version = builtins.tryEval (prev.${name} or { }).version or null;
+      in
+      if version.success then version.value else null;
+
     formats = lib.mapAttrs (
       name: make:
       if dataFormats ? ${name} && lib.isFunction make then
