@@ -3,12 +3,15 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use nix_win_packages::SystemRunner;
 use serde_json::Value;
 
 use crate::flake::{self, FlakeRef};
 use crate::kinds::{Appliers, Comparison};
 use crate::nova::{NovaNix, OVERRIDE};
-use crate::plan::{Built, Plan, pc_file};
+use crate::packages::{self, Goal, Packages, Updated, Wanted};
+use crate::plan::{Built, Entry, Plan, pc_file};
+use crate::run_lock::RunLock;
 
 /// Names another cache folder, for tests and development.
 pub const CACHE_OVERRIDE: &str = "NIX_WIN_CACHE";
@@ -81,13 +84,17 @@ impl<'a> Session<'a> {
         Ok(path)
     }
 
-    fn write_plan(&self, flake: &FlakeRef) -> Result<PathBuf> {
+    fn evaluate(&self, flake: &FlakeRef) -> Result<Value> {
         let Environment {
             cache, computer, ..
         } = &self.environment;
-        let value = flake::evaluate(flake, computer, &self.nova, cache, self.say)?;
-        let built = Built::from_evaluation(value, &self.appliers)?;
-        let path = built.write(&cache.join("plans"), &self.appliers)?;
+        flake::evaluate(flake, computer, &self.nova, cache, self.say)
+    }
+
+    fn write_plan(&self, flake: &FlakeRef) -> Result<PathBuf> {
+        let built = Built::from_evaluation(self.evaluate(flake)?, &self.appliers)?;
+        let plans = self.environment.cache.join("plans");
+        let path = built.write(&plans, &self.appliers)?;
         for note in &built.plan.notes {
             (self.say)(&format!("note: {note}"));
         }
@@ -99,7 +106,27 @@ impl<'a> Session<'a> {
         let path = self.build(flake)?;
         self.pc_changes(&path)?;
         self.own_changes(&path)?;
+        let wanted = Wanted::of_plan(&Plan::read(&path)?)?;
+        if !wanted.counts().is_empty() {
+            let changes = self.with_packages(|packages| packages.compare(&wanted, Goal::Switch))?;
+            for problem in changes.problems() {
+                (self.say)(&problem.to_string());
+            }
+        }
         Ok(path)
+    }
+
+    /// Lock the newest versions of the config's winget and npm packages. Installs nothing.
+    pub fn update_versions(&self, flake: &FlakeRef) -> Result<Updated> {
+        let evaluated = self.evaluate(flake)?;
+        self.with_packages(|packages| packages.update_versions(&evaluated, &flake.dir))?
+    }
+
+    fn with_packages<T>(&self, work: impl FnOnce(&Packages) -> T) -> Result<T> {
+        let cache = &self.environment.cache;
+        let lock = RunLock::take(cache, self.say)?;
+        let var = |name: &str| std::env::var(name).ok();
+        Ok(work(&Packages::new(cache, &SystemRunner, &var, &lock)))
     }
 
     /// Every change a switch would make, as text.
@@ -130,6 +157,34 @@ impl<'a> Session<'a> {
             out.push_str(&format!("\n{NOT_APPLIED}\n"));
             out.push_str(&indented(&not_applied.join("\n")));
         }
+        out.push_str(&self.package_changes(&Wanted::of_plan(&plan)?)?);
+        Ok(out)
+    }
+
+    fn package_changes(&self, wanted: &Wanted) -> Result<String> {
+        let counts = wanted.counts();
+        if counts.is_empty() {
+            return Ok(String::new());
+        }
+        (self.say)("Looking at the installed apps");
+        let changes = self.with_packages(|packages| packages.compare(wanted, Goal::Switch))?;
+        let counts: Vec<_> = counts
+            .iter()
+            .map(|(manager, count)| format!("{count} from {manager}"))
+            .collect();
+        let mut out = format!(
+            "\nApps, by win-rebuild (declared: {}; the ones not listed stay as they are):\n",
+            counts.join(", ")
+        );
+        out.push_str(&match changes.lines().as_slice() {
+            [] => "  no changes\n".to_string(),
+            lines => indented(&lines.join("\n")),
+        });
+        let problems: Vec<_> = changes.problems().map(ToString::to_string).collect();
+        if !problems.is_empty() {
+            out.push_str("\nWhat a switch couldn't do, so it would end with an error:\n");
+            out.push_str(&indented(&problems.join("\n")));
+        }
         Ok(out)
     }
 
@@ -147,12 +202,19 @@ impl<'a> Session<'a> {
         Ok(format!("{text}{errors}"))
     }
 
+    /// The entries win-rebuild applies one by one.
+    fn single_entries<'p>(&self, plan: &'p Plan, dir: &Path) -> Result<Vec<&'p Entry>> {
+        let mut entries = plan.own_part(&self.appliers, dir)?;
+        entries.retain(|entry| !packages::KINDS.contains(&entry.kind.as_str()));
+        Ok(entries)
+    }
+
     /// What the plan has that no applier can apply yet. Doesn't look at the PC.
     fn not_applied(&self, path: &Path) -> Result<Vec<String>> {
         let plan = Plan::read(path)?;
         let dir = path.parent().context("the plan has no folder")?;
         let mut found = Vec::new();
-        for entry in plan.own_part(&self.appliers, dir)? {
+        for entry in self.single_entries(&plan, dir)? {
             let applier = self.appliers.get(&entry.kind)?;
             if let Ok(Comparison::NotApplied(text)) = applier.compare(entry, &Value::Null, dir) {
                 found.push(format!("{text} ({})", entry.option));
@@ -165,7 +227,7 @@ impl<'a> Session<'a> {
         let plan = Plan::read(path)?;
         let dir = path.parent().context("the plan has no folder")?;
         let mut changes = Vec::new();
-        for entry in plan.own_part(&self.appliers, dir)? {
+        for entry in self.single_entries(&plan, dir)? {
             let applier = self.appliers.get(&entry.kind)?;
             let comparison = applier
                 .read(entry)

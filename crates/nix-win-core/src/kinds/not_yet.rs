@@ -12,16 +12,13 @@ pub const KINDS: &[&str] = &[
     "hibernate",
     "machinePathEntry",
     "machineVariable",
-    "npm",
     "optionalFeature",
     "registry",
     "removeApp",
     "scheduledTask",
-    "scoop",
     "service",
     "startup",
     "taskbar",
-    "winget",
 ];
 
 pub struct NotYet(pub &'static str);

@@ -23,6 +23,8 @@ enum Command {
     Check(FlakeArgs),
     /// List every change a switch would make, and make none
     DryActivate(FlakeArgs),
+    /// Lock the newest versions of the winget and npm packages in the config; installs nothing
+    UpdateVersions(FlakeArgs),
     /// Apply the config (not implemented yet)
     Switch(FlakeArgs),
 }
@@ -67,6 +69,18 @@ fn run(cli: Cli) -> Result<()> {
         Command::DryActivate(args) => {
             let (flake, session) = start(&args)?;
             print_out(&session.dry_activate(&flake)?);
+        }
+        Command::UpdateVersions(args) => {
+            let (flake, session) = start(&args)?;
+            let updated = session.update_versions(&flake)?;
+            print_out(&updated.text);
+            if !updated.problems.is_empty() {
+                let problems: Vec<_> = updated.problems.iter().map(ToString::to_string).collect();
+                bail!(
+                    "these keep the version they had:\n  {}",
+                    problems.join("\n  ")
+                );
+            }
         }
         Command::Switch(_) => {
             bail!("switch is not implemented yet. dry-activate lists what it would change")

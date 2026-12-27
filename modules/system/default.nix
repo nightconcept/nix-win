@@ -16,6 +16,7 @@
     ./scheduled-tasks.nix
     ./scoop.nix
     ./services.nix
+    ./versions.nix
     ./winget.nix
   ];
 }

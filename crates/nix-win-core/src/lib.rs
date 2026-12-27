@@ -5,6 +5,7 @@ pub mod kinds;
 pub mod lock;
 pub mod nar;
 pub mod nova;
+pub mod packages;
 pub mod plan;
 pub mod render;
 pub mod run_lock;

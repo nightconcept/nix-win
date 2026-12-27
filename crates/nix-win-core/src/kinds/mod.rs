@@ -93,7 +93,9 @@ impl Appliers {
         appliers.register(Box::new(file::FileApplier));
         appliers.register(Box::new(session::VariableApplier));
         appliers.register(Box::new(session::PathEntryApplier));
-        appliers.register(Box::new(package::PackageApplier));
+        for kind in crate::packages::KINDS {
+            appliers.register(Box::new(package::PackageApplier(kind)));
+        }
         appliers.register(Box::new(editor_extension::EditorExtensionApplier));
         appliers
     }

@@ -6,7 +6,8 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
 ```
 
 `win-rebuild` holds no Nix parser. Everything it writes is in `%LOCALAPPDATA%\nix-win`:
-`trees` (inputs, by `narHash`), `nova-nix`, `plans`, `store` (only if someone's Nix code fetches) and `tmp`.
+`trees` (inputs, by `narHash`), `nova-nix`, `plans`, `store` (only if someone's Nix code fetches), `packages`
+(the package managers' scratch), `tmp` and `lock` (held by a run that reads or changes apps).
 `switch` isn't written yet, so nothing else on the PC changes.
 
 ## Parts
@@ -18,8 +19,11 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
 | `core/src/nova.rs` | The pinned nova-nix: download, evaluate, `pc switch --dry-run` |
 | `core/src/plan.rs`, `render.rs` | The plan on disk, and TOML and JSON files |
 | `core/src/kinds/` | The `Applier` trait and the appliers |
+| `core/src/packages/` | Scoop, winget and npm apps of a plan: compare, apply, `update-versions` |
+| `crates/nix-win-packages` | How each package manager is read and driven; knows no plan and no Nix |
 | `core/src/commands.rs`, `crates/win-rebuild` | The commands |
 | `lib/`, `modules/system`, `modules/home` | `windowsSystem`, the options, and their entries |
+| `data/scoop-names.nix` | Which Scoop app stands for which nixpkgs package |
 
 (`core` is `crates/nix-win-core`.)
 
@@ -89,7 +93,8 @@ older `win-rebuild` would read wrongly. Any other version is refused.
 | `file` | `path` below the profile or in full, and `text` or `sha256` | nova-nix; win-rebuild outside the profile |
 | `variable` | `name`, `value`, `expand` | nova-nix |
 | `pathEntry` | `entry` | nova-nix |
-| `package` | `name`, from nixpkgs | nobody yet: listed as not implemented |
+| `package` | `name` from nixpkgs, and the Scoop `app` | win-rebuild, with Scoop's apps |
+| `scoop`, `winget`, `npm` | `settings`, or one `app` | win-rebuild, each manager as a whole |
 | `editorExtension` | `editor` (`vscode`, `cursor`, ...), `profile`, `id`, `version` | nobody yet: listed as not implemented |
 
 Every other kind has its options and entries in `modules/`, and `kinds/not_yet.rs` stops the build when one is set.
@@ -109,4 +114,16 @@ Every other kind has its options and entries in `modules/`, and `kinds/not_yet.r
    depends on `nix-win-core` is registered in `win-rebuild`'s `main.rs`. One that wraps a crate without that
    dependency can go in `kinds/`, registered in `Appliers::standard`; then take its kind out of `not_yet.rs`.
 
-A package manager gets one entry with `settings` (cleanup, buckets, names, data to keep) and one for each `app`.
+## Apps
+
+A package manager gets one entry with `settings` (cleanup, buckets, data to keep) and one for each `app`. What
+happens to one app depends on all of them, so they don't go through `Applier`: `Wanted::of_plan` collects them,
+and `Packages` compares and applies them. `kinds/package.rs` only lets their entries into a plan.
+
+- **Buckets** are flake inputs. `call-flake.nix` gives each input `nixWinBucket`, the URL without its login and
+  the commit, straight from `flake.lock`. So the build doesn't fetch a bucket.
+- **Names.** `modules/home/packages.nix` turns a `home.packages` entry into a Scoop app with `scoop.names`, then
+  `data/scoop-names.nix`. A package in neither stops the build.
+- **Versions** of winget and npm apps are in the user's file that `nix-win.versionsFile` names.
+  `win-rebuild update-versions` writes the newest ones there; a build only reads it.
+- **Tokens** for a private bucket stay in the file that `scoop.tokenFiles` names. The plan holds its path only.

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fetch::move_into_place;
 use crate::kinds::{Appliers, Prepare};
+use crate::packages::Wanted;
 
 /// Raised by any change an older win-rebuild would read wrongly.
 pub const PLAN_VERSION: u64 = 1;
@@ -169,6 +170,7 @@ impl Built {
             }
         }
         errors.extend(files_inside_files(&entries, prepare.home().ok()));
+        errors.extend(Wanted::of_entries(&entries).1);
         if !errors.is_empty() {
             bail!(
                 "this config can't be applied:\n  - {}",
@@ -321,7 +323,11 @@ mod tests {
             text_file("b", "D:/b", "out"),
             entry("variable", "v", json!({ "name": "V", "value": "$HOME/x" })),
             entry("pathEntry", "p", json!({ "entry": "$HOME/bin" })),
-            entry("package", "k", json!({ "name": "git" })),
+            entry(
+                "npm",
+                "k",
+                json!({ "settings": { "cleanup": "none", "versionsFile": null } })
+            ),
         ])))
         .unwrap();
         let cache = tempfile::tempdir().unwrap();

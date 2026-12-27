@@ -1,4 +1,11 @@
-{ lib, manager }:
+{
+  lib,
+  manager,
+  cleanups ? [
+    "none"
+    "uninstall"
+  ],
+}:
 let
   inherit (lib) mkOption types;
 in
@@ -6,20 +13,18 @@ in
   options = {
     enable = lib.mkEnableOption "apps from ${manager}";
     onActivation.cleanup = mkOption {
-      type = types.enum [
-        "none"
-        "uninstall"
-        "zap"
-      ];
+      type = types.enum cleanups;
       default = "none";
       description = "What happens to ${manager} apps that aren't declared.";
     };
   };
 
+  # `apps` are the values for the option `list`, and `settings` what the manager gets besides them.
   plan =
     {
       cfg,
       list,
+      apps ? cfg.${list},
       settings ? { },
     }:
     {
@@ -44,7 +49,7 @@ in
             option = [ manager list ];
             value = { inherit app; };
           }
-        ) cfg.${list}
+        ) apps
       );
 
       notes = lib.optional (

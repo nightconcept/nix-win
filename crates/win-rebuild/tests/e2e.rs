@@ -48,6 +48,7 @@ fn flake_with(home: &str) -> (tempfile::TempDir, String) {
     let nix_win = dir.path().join("nix-win");
     copy(&repo().join("lib"), &nix_win.join("lib"));
     copy(&repo().join("modules"), &nix_win.join("modules"));
+    copy(&repo().join("data"), &nix_win.join("data"));
     std::fs::copy(repo().join("flake.nix"), nix_win.join("flake.nix")).unwrap();
     for name in ["flake.nix", "flake.lock"] {
         let text = std::fs::read_to_string(repo().join("example").join(name)).unwrap();
@@ -78,7 +79,11 @@ fn copy(from: &Path, to: &Path) {
 #[ignore = "needs the network and nixpkgs"]
 fn the_example_builds_and_its_changes_are_listed() {
     let flake = format!("{}#example", repo().join("example").display());
-    let plan = plan_of(&flake);
+    let output = win_rebuild("build", &flake);
+    let notes = String::from_utf8_lossy(&output.stderr);
+    let note = "home.packages has starship, git, which nothing installs";
+    assert!(notes.contains(note), "{notes}");
+    let plan = plan_at(&succeeded(&output));
     let text = |path| value_of(&plan, "path", path)["text"].as_str().unwrap();
     assert_eq!(text(".hello"), "Hello from Windows, example.\n");
     assert_eq!(
@@ -90,16 +95,9 @@ fn the_example_builds_and_its_changes_are_listed() {
         "add_newline = false\n\n[character]\nsuccess_symbol = \"[❯](green)\"\n"
     );
     assert_eq!(value_of(&plan, "name", "EDITOR")["value"], "code --wait");
-    value_of(&plan, "name", "git");
-    value_of(&plan, "name", "starship");
 
     let changes = succeeded(&win_rebuild("dry-activate", &flake));
-    for part in [
-        "nothing was changed",
-        "starship.toml",
-        "EDITOR",
-        "install git",
-    ] {
+    for part in ["nothing was changed", "starship.toml", "EDITOR"] {
         assert!(changes.contains(part), "{part} in {changes}");
     }
     succeeded(&win_rebuild("check", &flake));
