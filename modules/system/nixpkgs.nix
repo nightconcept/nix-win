@@ -8,6 +8,14 @@ let
   inherit (lib) mkOption types;
   cfg = config.nixpkgs;
 
+  dataFormats = {
+    json = "json";
+    toml = "toml";
+    yaml = "yaml";
+    yaml_1_1 = "yaml";
+    yaml_1_2 = "yaml";
+  };
+
   # A file that a build makes from data can't be read here. This keeps the data beside the
   # derivation, and win-rebuild writes the file.
   keepData = _final: prev: {
@@ -16,19 +24,20 @@ let
 
     formats = lib.mapAttrs (
       name: make:
-      if (name == "json" || name == "toml") && lib.isFunction make then
+      if dataFormats ? ${name} && lib.isFunction make then
         args:
         let
           format = make args;
         in
+        # Tags turn some of the texts into other types.
         format
-        // {
+        // lib.optionalAttrs (!(args.tags or false)) {
           generate =
             fileName: value:
             format.generate fileName value
             // {
               nixWinData = {
-                format = name;
+                format = dataFormats.${name};
                 json = builtins.toJSON value;
               };
             };

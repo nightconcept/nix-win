@@ -123,6 +123,7 @@ fn every_source_of_a_file_is_read() {
             "a.json".source = (pkgs.formats.json { }).generate "a.json" { b = [ 1 null ]; };
             "a.toml".source = (pkgs.formats.toml { }).generate "a.toml" { b.c = "é"; };
             "a.ini".source = (pkgs.formats.ini { }).generate "a.ini" { b.c = 1; };
+            "a.yaml".source = (pkgs.formats.yaml_1_2 { }).generate "a.yaml" { b = [ "no" 1 ]; };
           };
           home.file.".run" = { text = "x"; executable = true; };
           home.file.".shell".source = pkgs.writeShellScript "shell" "echo hi";
@@ -166,6 +167,7 @@ fn every_source_of_a_file_is_read() {
     );
     assert_eq!(text(".config/a.toml"), "[b]\nc = \"é\"\n");
     assert_eq!(text(".config/a.ini"), "[b]\nc=1\n");
+    assert_eq!(text(".config/a.yaml"), "\"b\":\n  - \"no\"\n  - 1\n");
     assert_eq!(text("D:/nix-win-example/outside"), "out\n");
     assert!(value_of(&plan, "path", "folder/raw")["sha256"].is_string());
     assert!(value_of(&plan, "path", "from-input")["sha256"].is_string());
@@ -193,6 +195,8 @@ fn what_windows_cannot_have_stops_the_build() {
           home.file.".toml".source =
             ((lib.hm.generators.mkDAGOrderedTomlFormat { inherit pkgs; }).generate "c" { a = 1; }).overrideAttrs
               (old: { buildCommand = old.buildCommand + "check-jsonschema x; echo b >> $out"; });
+          home.file.".tags".source = (pkgs.formats.yaml { tags = true; }).generate "tags" { a = 1; };
+          home.file.".lua".source = (pkgs.formats.lua { }).generate "lua" { a = 1; };
           home.file.".mine" = lib.mkIf true { text = "x"; onChange = lib.mkForce "echo x"; };
           xdg.configFile."mine" = { text = "x"; onChange = "echo x"; };
           home.sessionVariablesExtra = "export A=1";
@@ -219,6 +223,8 @@ fn what_windows_cannot_have_stops_the_build() {
         "home.file.\".hook\" is made by a build",
         "home.file.\".both\" is made by a build",
         "home.file.\".toml\" is made by a build",
+        "home.file.\".tags\" is made by a build",
+        "home.file.\".lua\" is made by a build",
         "home.file.\".mine\".onChange is Bash",
         "xdg.configFile.mine.onChange is Bash",
         "home.sessionVariablesExtra is Bash",

@@ -28,7 +28,10 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
 - **Home Manager** is its own shared NixOS/nix-darwin module with a changed `lib`, in `lib/overlay.nix`:
   `types.path` and submodules take `C:/...`.
 - **No builds.** A file has to come from `writeTextFile` as nixpkgs has it, from data (`pkgs.formats.toml` and
-  `json`) or from a path outside the store. `modules/home/files.nix` decides, and names any other file as an error.
+  `json`, and `yaml` without tags) or from a path outside the store. `modules/home/files.nix` decides, and names any
+  other file as an error. Of nixpkgs' other formats, `ini`, `keyValue`, `gitIni`, `php`, `plist` and `systemd` are
+  text; `lua`, `xml`, `hocon`, `hcl1`, `javaProperties`, `pythonVars`, `configobj`, `libconfig`, `nixConf`, `cdn` and
+  `elixirConf` need a build. YAML is written with every text quoted, which reads the same in YAML 1.1 and 1.2.
 - **Stale locks.** `flake.rs` compares flake.lock with flake.nix before the evaluation. A `follows` that an
   input's own flake may declare is checked after it, when that input is here.
 - **Output.** Everything is printed by `print_out` and `print_err` in `win-rebuild`'s `main.rs`, which take logins
