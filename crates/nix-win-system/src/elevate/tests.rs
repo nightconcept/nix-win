@@ -1,8 +1,11 @@
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
 use super::*;
+use crate::hibernate::Power;
 use crate::service::StartType;
 use crate::testing::{FakePc, FakeService, Random};
 
@@ -220,6 +223,52 @@ fn nothing_to_do_starts_nothing() {
         matches!(&missing[0], OperationResult::Done { outcome, .. } if outcome.notes.len() == 1)
     );
     assert!(bench.process.launches.borrow().is_empty());
+}
+
+/// Hibernation that another program turns off right after the first look at it.
+#[derive(Default)]
+struct TurnedOff {
+    reads: AtomicUsize,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Power for TurnedOff {
+    fn can_hibernate(&self) -> Result<bool> {
+        Ok(self.reads.fetch_add(1, Ordering::Relaxed) == 0)
+    }
+
+    fn set_hibernate(&self, _: bool) -> Result<()> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn the_normal_process_never_writes_what_needs_an_administrator() {
+    let bench = bench();
+    let on = || apply("hibernate", json!({ "enable": true }));
+    let undo = Operation::Undo {
+        setting: on().setting().clone(),
+        original: json!(true),
+        applied: json!(false),
+    };
+    for operation in [on(), undo] {
+        let power = TurnedOff::default();
+        let writes = power.writes.clone();
+        let pc = Pc {
+            user_sid: own_sid().unwrap(),
+            power: Box::new(power),
+            ..bench.process.fake.pc()
+        };
+        let ran = run_with(&pc, vec![operation], &bench.process, &bench.process.store());
+        let done = OperationResult::Done {
+            outcome: Outcome::default(),
+            after: Some(json!(true)),
+        };
+        assert_eq!(ran.unwrap(), Elevated::Ran(vec![done]));
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        assert!(bench.process.launches.borrow().is_empty());
+    }
 }
 
 #[test]

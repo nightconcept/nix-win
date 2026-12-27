@@ -526,7 +526,7 @@ impl Kind for Taskbar {
                 put_files(&*pc.files, root, &now.pinned, pinned, &applied.pinned)
             })?;
             if plan == Undo::ChangedByHand
-                && let Some(left) = self.left_alone(&plan)
+                && let Some(left) = self.nothing_to_undo(&plan)
             {
                 return Ok(left);
             }

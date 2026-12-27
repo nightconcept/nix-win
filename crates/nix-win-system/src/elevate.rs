@@ -35,7 +35,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::Pc;
 use crate::registry::Hive;
-use crate::setting::{Comparison, Outcome, Setting};
+use crate::setting::{Outcome, Setting};
 use crate::tools::system32;
 use crate::win::{Com, Handle, is_elevated, own_sid};
 use store::Store;
@@ -134,29 +134,24 @@ pub fn run(pc: &Pc, operations: Vec<Operation>, arguments: &[&str]) -> Result<El
     run_with(pc, operations, &launcher, &Store::of_administrators()?)
 }
 
-/// The result of an operation for which nothing has to change.
+/// The result of an operation for which nothing has to change. It is worked out from one read:
+/// applying or undoing here would write without administrator rights if the PC changed since.
 fn settled(pc: &Pc, operation: &Operation) -> Option<OperationResult> {
+    let live = operation.setting().read(pc).ok()?;
     let outcome = match operation {
-        Operation::Apply { setting } => {
-            let live = setting.read(pc).ok()?;
-            match setting.compare(&live).ok()? {
-                Comparison::Same | Comparison::NotHere(_) => setting.apply(pc).ok()?,
-                Comparison::Differs(_) | Comparison::Runs(_) => return None,
-            }
-        }
+        Operation::Apply { setting } => setting.nothing_to_apply(&live).ok()??,
         Operation::Undo {
             setting,
             original,
             applied,
         } => {
-            let live = setting.read(pc).ok()?;
             let undo = setting.plan_undo(&live, original, applied).ok()?;
-            setting.left_alone(&undo)?
+            setting.nothing_to_undo(&undo)?
         }
     };
     Some(OperationResult::Done {
         outcome,
-        after: operation.setting().read(pc).ok(),
+        after: Some(live),
     })
 }
 

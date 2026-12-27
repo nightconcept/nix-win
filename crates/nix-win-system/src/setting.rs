@@ -159,13 +159,23 @@ pub trait Kind: Serialize + DeserializeOwned {
     fn apply(&self, pc: &Pc) -> Result<Outcome> {
         self.validate()?;
         let live = self.read(pc)?;
-        let mut outcome = match self.compare(&live) {
-            Comparison::Same => Outcome::default(),
-            Comparison::NotHere(why) => Outcome::note(why),
-            Comparison::Differs(_) | Comparison::Runs(_) => self.write(pc, &live)?,
-        };
+        if let Some(outcome) = self.nothing_to_apply(&live) {
+            return Ok(outcome);
+        }
+        let mut outcome = self.write(pc, &live)?;
         outcome.notes.extend(self.remark(&live));
         Ok(outcome)
+    }
+
+    /// The outcome of an apply that changes nothing.
+    fn nothing_to_apply(&self, live: &Self::State) -> Option<Outcome> {
+        let mut outcome = match self.compare(live) {
+            Comparison::Same => Outcome::default(),
+            Comparison::NotHere(why) => Outcome::note(why),
+            Comparison::Differs(_) | Comparison::Runs(_) => return None,
+        };
+        outcome.notes.extend(self.remark(live));
+        Some(outcome)
     }
 
     fn undo(&self, pc: &Pc, original: &Self::State, applied: &Self::State) -> Result<Outcome> {
@@ -173,14 +183,14 @@ pub trait Kind: Serialize + DeserializeOwned {
         self.check_state(original)?;
         self.check_state(applied)?;
         let live = self.read(pc)?;
-        match self.left_alone(&self.plan_undo(&live, original, applied)) {
+        match self.nothing_to_undo(&self.plan_undo(&live, original, applied)) {
             Some(outcome) => Ok(outcome),
             None => self.put_back(pc, &live, original, applied),
         }
     }
 
     /// The outcome of an undo that changes nothing.
-    fn left_alone(&self, undo: &Undo) -> Option<Outcome> {
+    fn nothing_to_undo(&self, undo: &Undo) -> Option<Outcome> {
         match undo {
             Undo::PutBack => None,
             Undo::Nothing => Some(Outcome::default()),
@@ -272,8 +282,14 @@ macro_rules! settings {
                 ),)+ }
             }
 
-            pub(crate) fn left_alone(&self, undo: &Undo) -> Option<Outcome> {
-                match self { $(Self::$variant(k) => k.left_alone(undo),)+ }
+            pub(crate) fn nothing_to_apply(&self, live: &Value) -> Result<Option<Outcome>> {
+                match self {
+                    $(Self::$variant(k) => Ok(k.nothing_to_apply(&state::<$kind>(live)?)),)+
+                }
+            }
+
+            pub(crate) fn nothing_to_undo(&self, undo: &Undo) -> Option<Outcome> {
+                match self { $(Self::$variant(k) => k.nothing_to_undo(undo),)+ }
             }
         }
     };
