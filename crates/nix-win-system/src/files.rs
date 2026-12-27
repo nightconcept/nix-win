@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -13,6 +15,10 @@ pub trait Files: Send + Sync {
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     /// Delete a file. One that isn't there is fine.
     fn remove(&self, path: &Path) -> Result<()>;
+    /// When a file was last written, as a FILETIME, or `None` when it isn't there.
+    fn written_at(&self, path: &Path) -> Result<Option<u64>>;
+    /// Move that time on by the smallest step, which is 100 nanoseconds.
+    fn make_newer(&self, path: &Path) -> Result<()>;
     fn is_file(&self, path: &Path) -> Result<bool>;
     fn is_folder(&self, path: &Path) -> Result<bool>;
     /// Every file below a folder, by its path below that folder.
@@ -71,6 +77,22 @@ impl Files for LiveFiles {
             }
             _ => Ok(()),
         }
+    }
+
+    fn written_at(&self, path: &Path) -> Result<Option<u64>> {
+        match std::fs::metadata(path) {
+            Ok(found) => Ok(Some(found.last_write_time())),
+            Err(e) if e.kind() == NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read the time of {}", path.display())),
+        }
+    }
+
+    fn make_newer(&self, path: &Path) -> Result<()> {
+        let step = || {
+            let file = std::fs::File::options().write(true).open(path)?;
+            file.set_modified(file.metadata()?.modified()? + Duration::from_nanos(100))
+        };
+        step().with_context(|| format!("set the time of {}", path.display()))
     }
 
     fn is_file(&self, path: &Path) -> Result<bool> {
@@ -154,11 +176,17 @@ mod tests {
                 [at("a"), at("a\\b")]
             );
             assert_eq!(files.read(&file).unwrap(), None);
+            assert_eq!(files.written_at(&file).unwrap(), None);
+            assert!(files.make_newer(&file).is_err());
             files.remove(&file).unwrap();
             files.write(&file, b"1").unwrap();
             files.write(&at("a\\d.txt"), b"2").unwrap();
             assert!(missing_folders(files, &file).unwrap().is_empty());
             assert_eq!(files.read(&at("A\\B\\C.txt")).unwrap().unwrap(), b"1");
+            let written = files.written_at(&file).unwrap().unwrap();
+            files.make_newer(&file).unwrap();
+            assert_eq!(files.written_at(&file).unwrap(), Some(written + 1));
+            assert_eq!(files.read(&file).unwrap().unwrap(), b"1");
             assert!(files.is_file(&file).unwrap() && !files.is_file(&at("a")).unwrap());
             assert!(files.is_folder(&at("a")).unwrap() && !files.is_folder(&file).unwrap());
             let listed: Vec<PathBuf> = files.list(&at("a")).unwrap().into_keys().collect();

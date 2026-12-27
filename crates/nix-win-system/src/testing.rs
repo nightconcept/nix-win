@@ -57,7 +57,16 @@ pub struct FakePc(
     Arc<Mutex<World>>,
     Arc<Mutex<Vec<&'static str>>>,
     Arc<Mutex<Refusal>>,
+    Arc<Mutex<Times>>,
 );
+
+/// When each file was last written. It isn't part of the world, so putting a file back makes the
+/// same PC again.
+#[derive(Debug, Default)]
+struct Times {
+    now: u64,
+    of: BTreeMap<String, u64>,
+}
 
 #[derive(Debug, Default)]
 struct Refusal {
@@ -207,6 +216,11 @@ fn path_id(path: &Path) -> String {
 }
 
 impl FakePc {
+    /// Give a file another time of its last write, such as that of a copy that was put back.
+    pub fn set_written_at(&self, path: &Path, time: u64) {
+        self.3.lock().unwrap().of.insert(path_id(path), time);
+    }
+
     /// Make a folder and those above it.
     pub fn add_folder(&self, path: impl AsRef<Path>) {
         let mut world = self.world();
@@ -231,12 +245,28 @@ impl Files for FakePc {
         self.add_folder(path.parent().context("not a file")?);
         let file = (path.to_path_buf(), bytes.to_vec());
         self.world().files.insert(path_id(path), file);
+        let mut times = self.3.lock().unwrap();
+        times.now += 10;
+        let now = times.now;
+        times.of.insert(path_id(path), now);
         Ok(())
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
         self.wrote()?;
         self.world().files.remove(&path_id(path));
+        self.3.lock().unwrap().of.remove(&path_id(path));
+        Ok(())
+    }
+
+    fn written_at(&self, path: &Path) -> Result<Option<u64>> {
+        Ok(self.3.lock().unwrap().of.get(&path_id(path)).copied())
+    }
+
+    fn make_newer(&self, path: &Path) -> Result<()> {
+        self.wrote()?;
+        let mut times = self.3.lock().unwrap();
+        *times.of.get_mut(&path_id(path)).context("no such file")? += 1;
         Ok(())
     }
 
