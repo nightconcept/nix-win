@@ -5,12 +5,14 @@
     ../plan-options.nix
 
     ./files.nix
+    ./file-locations.nix
     ./session.nix
     ./packages.nix
     ./unsupported.nix
 
     ./activation.nix
     ./file-manager.nix
+    ./editor-extensions.nix
     ./powershell.nix
     ./powershell-hooks.nix
     ./startup.nix

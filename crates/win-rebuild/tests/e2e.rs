@@ -398,6 +398,153 @@ fn shell_hooks_are_turned_off_as_in_home_manager() {
     );
 }
 
+const PROGRAMS: &str = r#"
+    programs.gh = {
+      enable = true;
+      settings = { git_protocol = "ssh"; aliases.co = "pr checkout"; };
+    };
+    programs.ghostty = { enable = true; settings.font-size = 12; themes.dusk.background = "111111"; };
+    programs.vscode = {
+      enable = true;
+      profiles.default = {
+        userSettings."editor.tabSize" = 2;
+        keybindings = [ { key = "ctrl+k"; command = "x"; } ];
+        extensions = [ pkgs.vscode-extensions.bbenoist.nix pkgs.vscode-extensions.ms-python.python ]
+          ++ pkgs.vscode-utils.extensionsFromVscodeMarketplace [
+            { name = "go"; publisher = "golang"; version = "0.46.1"; sha256 = ""; }
+          ];
+      };
+    };
+"#;
+
+#[test]
+#[ignore = "needs the network and nixpkgs"]
+fn files_land_where_windows_programs_read_them() {
+    let (_dir, flake) = flake_with(&format!(
+        r#"
+        {{ pkgs, ... }}:
+        {{
+          home.stateVersion = "26.11";
+          {PROGRAMS}
+          programs.vscode.argvSettings.a = 1;
+          home.shellAliases.x = "y";
+          home.file.".vscode/extensions/own/a".text = "own";
+          xdg.configFile = {{
+            "known/a/b".text = "b";
+            "known/a.txt".text = "a";
+            "full/a".text = "a";
+            "stays/a".text = "a";
+            "new/a".text = "a";
+          }};
+          windows.fileLocations = {{
+            ".config/known" = "AppData/Local/Known";
+            ".config/known/a.txt" = "a.ini";
+            ".config/full" = "D:/full";
+            ".config/stays" = null;
+            ".config/ghostty/themes" = "themes";
+          }};
+        }}
+        "#
+    ));
+    let output = win_rebuild("build", &flake);
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    let plan = plan_at(&succeeded(&output));
+    let text = |path: &str| {
+        let value = value_of(&plan, "path", path);
+        value["text"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        text("AppData/Roaming/GitHub CLI/config.yml"),
+        "\"aliases\":\n  \"co\": \"pr checkout\"\n\"git_protocol\": \"ssh\"\n\"version\": \"1\"\n"
+    );
+    assert_eq!(
+        text("AppData/Local/ghostty/config.ghostty"),
+        "font-size = 12\n"
+    );
+    assert_eq!(text("themes/dusk"), "background = 111111\n");
+    let code = "scoop/persist/vscode/data";
+    let settings = "{\n  \"editor.tabSize\": 2\n}\n";
+    assert_eq!(
+        text(&format!("{code}/user-data/User/settings.json")),
+        settings
+    );
+    assert!(text(&format!("{code}/user-data/User/keybindings.json")).contains("ctrl+k"));
+    assert_eq!(text(&format!("{code}/argv.json")), "{\n  \"a\": 1\n}\n");
+    for path in [
+        "AppData/Local/Known/a/b",
+        "a.ini",
+        "D:/full/a",
+        ".config/stays/a",
+        ".config/new/a",
+    ] {
+        text(path);
+    }
+    assert!(
+        said.contains("set windows.fileLocations.\".config/new\""),
+        "{said}"
+    );
+    assert_eq!(
+        said.matches("nix-win doesn't know where").count(),
+        1,
+        "{said}"
+    );
+    assert!(said.contains("home.shellAliases does nothing"), "{said}");
+
+    let python = value_of(&plan, "id", "ms-python.python");
+    assert_eq!(python["editor"], "vscode");
+    assert_eq!(python["profile"], "default");
+    assert!(python["version"].is_string());
+    assert_eq!(value_of(&plan, "id", "golang.go")["version"], "0.46.1");
+    assert!(
+        said.contains("install the vscode extension bbenoist.Nix"),
+        "{said}"
+    );
+    assert_eq!(text(".vscode/extensions/own/a"), "own");
+    assert!(
+        !plan.to_string().contains("extensions-immutable"),
+        "{plan:#}"
+    );
+    assert!(!plan.to_string().contains("extensions/golang"), "{plan:#}");
+    let changes = succeeded(&win_rebuild("dry-activate", &flake));
+    for part in ["GitHub CLI", "config.ghostty", "extension golang.go 0.46.1"] {
+        assert!(changes.contains(part), "{part} in {changes}");
+    }
+}
+
+#[test]
+#[ignore = "needs the network and nixpkgs"]
+fn files_stay_for_programs_that_follow_xdg() {
+    let (_dir, flake) = flake_with(&format!(
+        r#"
+        {{ pkgs, ... }}:
+        {{
+          home.stateVersion = "26.11";
+          xdg.enable = true;
+          {PROGRAMS}
+          programs.bat = {{ enable = true; config.theme = "x"; }};
+          programs.ghostty.installBatSyntax = false;
+          programs.vscode.package = null;
+          programs.vscode.profiles.work = {{
+            userSettings.b = 1;
+            extensions = [ pkgs.vscode-extensions.bbenoist.nix ];
+          }};
+        }}
+        "#
+    ));
+    let plan = plan_of(&flake);
+    for path in [
+        ".config/gh/config.yml",
+        ".config/ghostty/config",
+        "AppData/Roaming/bat/config",
+        "AppData/Roaming/Code/User/settings.json",
+        "AppData/Roaming/Code/User/profiles/work/settings.json",
+    ] {
+        value_of(&plan, "path", path);
+    }
+    value_of(&plan, "profile", "work");
+    assert!(!plan.to_string().contains("extensions.json"), "{plan:#}");
+}
+
 #[test]
 #[ignore = "needs the network and nixpkgs"]
 fn an_error_in_a_program_names_it() {

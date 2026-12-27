@@ -34,6 +34,10 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   `elixirConf` need a build. YAML is written with every text quoted, which reads the same in YAML 1.1 and 1.2.
 - **Bash is never evaluated.** An `onChange` of Home Manager is found by its definition, not its text: the text often
   names a program, and nova-nix takes up to a minute for that or fails.
+- **Where files go.** `modules/home/file-locations.nix` has the programs that read another folder on Windows, and
+  `windows.fileLocations` adds to it or changes it: `".config/x" = "AppData/Roaming/x"`, or null for a file that is right
+  where it is. A file below an XDG folder with no location gets a note. VS Code, VSCodium, Cursor and Windsurf use
+  Scoop's portable folder, unless their `package` is null and `scoop.apps` doesn't have them.
 - **The PowerShell profile** is a file entry made in `modules/home/powershell.nix`, below `xdg.userDirs.documents`. All
   code in it is quoted, so a mistake fails alone. The hooks of starship, mise and zoxide (`powershell-hooks.nix`) have
   `enablePowerShellIntegration`, as Home Manager has for its shells. Aliases, `interactiveShellInit` and the hooks are
@@ -73,6 +77,7 @@ older `win-rebuild` would read wrongly. Any other version is refused.
 | `variable` | `name`, `value`, `expand` | nova-nix |
 | `pathEntry` | `entry` | nova-nix |
 | `package` | `name`, from nixpkgs | nobody yet: listed as not implemented |
+| `editorExtension` | `editor` (`vscode`, `cursor`, ...), `profile`, `id`, `version` | nobody yet: listed as not implemented |
 
 Every other kind has its options and entries in `modules/`, and `kinds/not_yet.rs` stops the build when one is set.
 

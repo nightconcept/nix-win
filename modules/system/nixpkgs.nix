@@ -45,6 +45,13 @@ let
       else
         make
     ) prev.formats;
+
+    # An extension is only named here. For Windows, those with a program inside have no version.
+    vscode-extensions =
+      if prev.stdenv.hostPlatform.isWindows then
+        prev.buildPackages.vscode-extensions
+      else
+        prev.vscode-extensions;
   };
 in
 {

@@ -7,7 +7,9 @@
   ...
 }:
 let
-  files = lib.filterAttrs (_: file: file.enable) config.home.file;
+  files = lib.filterAttrs (
+    name: file: file.enable && !(lib.elem name config.nix-win.files.handled)
+  ) config.home.file;
 
   textFile = pkgs.writeText "text" "";
   # Its check reads the file and doesn't change it.
@@ -144,18 +146,33 @@ let
         && !(lib.hasPrefix "${nix-win.home-manager}/modules/misc/xdg" (toString def.file))
       ) (lib.getAttrFromPath path options).definitionsWithLocations;
     in
-    map (hookName path) (hooks path definitions mayHaveHook)
+    map (hookName path) (
+      lib.subtractLists config.nix-win.files.handled (hooks path definitions mayHaveHook)
+    )
   ) fileOptions;
+
+  unknownFolders = lib.unique (
+    lib.filter (folder: folder != null) (
+      lib.mapAttrsToList (_: file: config.nix-win.files.unknownFolder file.target) files
+    )
+  );
 in
 {
-  nix-win.plan = {
+  options.nix-win.files.handled = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ ];
+    internal = true;
+    description = "Names in `home.file` that another module puts in the plan in its own way.";
+  };
+
+  config.nix-win.plan = {
     entries = lib.mapAttrsToList (
       name: file:
       lib.nixWin.entry {
         kind = "file";
         option = [ "home" "file" name ];
         value = {
-          path = file.target;
+          path = config.nix-win.files.locate file.target;
           contents = contentsOf file;
         };
       }
@@ -171,6 +188,10 @@ in
 
     notes =
       map (option: "${option} is Bash, so it doesn't run on Windows") skippedHooks
+      ++ map (
+        folder:
+        "nix-win doesn't know where the program of ${folder} reads it on Windows; if that is another place, set windows.fileLocations.\"${folder}\""
+      ) unknownFolders
       ++ lib.mapAttrsToList (
         name: _: "home.file.\"${name}\".executable does nothing: a file on Windows runs by its extension"
       ) (lib.filterAttrs (_: file: file.executable == true) files);

@@ -1,5 +1,6 @@
 //! The kinds of plan entry, each behind one interface.
 
+mod editor_extension;
 mod file;
 mod not_yet;
 mod package;
@@ -93,6 +94,7 @@ impl Appliers {
         appliers.register(Box::new(session::VariableApplier));
         appliers.register(Box::new(session::PathEntryApplier));
         appliers.register(Box::new(package::PackageApplier));
+        appliers.register(Box::new(editor_extension::EditorExtensionApplier));
         appliers
     }
 
