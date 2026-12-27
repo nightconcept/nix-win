@@ -82,7 +82,7 @@ fn read_this_pc() {
     };
     let observed = winget.read(&wanted).unwrap();
     println!("winget: {} packages", observed.packages.len());
-    for change in winget::compare(&wanted, &observed).unwrap().changes {
+    for change in &winget::compare(&wanted, &observed).unwrap().changes {
         println!("  would: {change}");
     }
     println!("  latest: {:?}", winget.latest(&wanted));

@@ -2,13 +2,14 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::run::{run, run_ok};
-use crate::{Action, Change, Cmd, Latest, Manager, Output, Plan, Problem, Report, Runner, version};
+use crate::{Action, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version};
 
 const WINGET: Manager = Manager::Winget;
 
@@ -38,7 +39,7 @@ const SHARED: [&str; 11] = [
 #[serde(deny_unknown_fields)]
 pub struct Desired {
     pub packages: Vec<Package>,
-    /// Packages to uninstall when present.
+    /// Packages to uninstall when present, also when `packages` is empty.
     #[serde(default)]
     pub absent: Vec<String>,
     #[serde(default)]
@@ -87,6 +88,19 @@ pub struct Installed {
     pub source: String,
 }
 
+/// What to change, as decided by [`compare`]. Nothing else makes one, so [`Winget::apply`] never gets
+/// another manager's changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan(crate::Plan);
+
+impl Deref for Plan {
+    type Target = crate::Plan;
+
+    fn deref(&self) -> &crate::Plan {
+        &self.0
+    }
+}
+
 fn valid_text(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphanumeric())
         && !text.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"')
@@ -122,14 +136,18 @@ impl Desired {
     }
 }
 
-/// What to change so that `observed` becomes `desired`. With no package declared, only `absent` ones are
-/// removed.
+/// What to change so that `observed` becomes `desired`. With no package declared, or one whose installed
+/// version winget can't tell, only `absent` ones are removed.
 pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     desired.validate()?;
-    let mut plan = Plan::default();
+    let mut plan = crate::Plan::default();
+    let mut unknown = None;
     for package in &desired.packages {
         let mut installed = observed.packages.iter();
         let installed = installed.find(|i| i.id.eq_ignore_ascii_case(&package.id));
+        if installed.is_some_and(|installed| installed.version.is_none()) {
+            unknown = unknown.or(Some(package.id.as_str()));
+        }
         let action = match installed {
             None => Some(Action::Install {
                 version: package.version.clone(),
@@ -148,6 +166,7 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
             plan.push(WINGET, &installed.id, source, Action::Uninstall);
         } else if desired.cleanup == Cleanup::Uninstall
             && !desired.packages.is_empty()
+            && unknown.is_none()
             && !desired.packages.iter().any(|package| is(&package.id))
         {
             let id = installed.id.to_lowercase();
@@ -167,8 +186,11 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     if desired.cleanup == Cleanup::Uninstall && desired.packages.is_empty() {
         let why = "no packages are declared, so none are removed".into();
         plan.push(WINGET, "undeclared packages", None, Action::Leave { why });
+    } else if let (Cleanup::Uninstall, Some(id)) = (desired.cleanup, unknown) {
+        let message = format!("none are removed, because winget can't tell the version of {id}");
+        plan.problem(WINGET, "undeclared packages", message);
     }
-    Ok(plan)
+    Ok(Plan(plan))
 }
 
 fn compare_version(package: &Package, installed: Option<&str>) -> Option<Action> {
@@ -225,6 +247,14 @@ fn known_version(version: &str) -> Option<String> {
     known.then(|| version.to_string())
 }
 
+/// One id can be installed more than once, and the newest is the one that counts.
+fn is_newer(found: Option<&str>, seen: Option<&str>) -> bool {
+    match (found, seen) {
+        (Some(found), Some(seen)) => version::compare(found, seen).is_gt(),
+        (found, _) => found.is_some(),
+    }
+}
+
 fn parse_export(text: &str) -> Result<Vec<Installed>> {
     let export: Export = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .context("winget export gave no list of packages")?;
@@ -236,17 +266,11 @@ fn parse_export(text: &str) -> Result<Vec<Installed>> {
                 version: package.version.as_deref().and_then(known_version),
                 source: source.source_details.name.clone(),
             };
-            // One id can be installed more than once; the newest is the one that counts.
             match packages.iter_mut().find(|p| p.id == found.id) {
-                Some(seen) => {
-                    let newer = match (&found.version, &seen.version) {
-                        (Some(a), Some(b)) => version::compare(a, b).is_gt(),
-                        (found, _) => found.is_some(),
-                    };
-                    if newer {
-                        *seen = found;
-                    }
+                Some(seen) if is_newer(found.version.as_deref(), seen.version.as_deref()) => {
+                    *seen = found;
                 }
+                Some(_) => {}
                 None => packages.push(found),
             }
         }
@@ -254,11 +278,11 @@ fn parse_export(text: &str) -> Result<Vec<Installed>> {
     Ok(packages)
 }
 
-/// The version `winget list --id <id> --exact` shows, as `Some(None)` when it is unknown and `None` when
-/// the id is not in the table.
+/// `Some(None)` is an installed package of unknown version.
 ///
 /// Finds the id's own column instead of the headers, which are translated and padded by width.
 fn parse_list(output: &str, id: &str) -> Option<Option<String>> {
+    let mut seen: Option<Option<String>> = None;
     for line in output.split(['\n', '\r']) {
         let mut words = line.split_whitespace().skip(1);
         let is_id = |word: &str| match word.strip_suffix('…') {
@@ -268,13 +292,19 @@ fn parse_list(output: &str, id: &str) -> Option<Option<String>> {
             None => word.eq_ignore_ascii_case(id),
         };
         if words.any(is_id) {
-            return Some(words.next().and_then(known_version));
+            let found = words.next().and_then(known_version);
+            if seen
+                .as_ref()
+                .is_none_or(|seen| is_newer(found.as_deref(), seen.as_deref()))
+            {
+                seen = Some(found);
+            }
         }
     }
-    None
+    seen
 }
 
-/// The newest version in the table of `winget show --versions`, which lists them newest first.
+/// winget lists the newest version first.
 fn parse_versions(output: &str) -> Option<String> {
     let mut lines = output.split(['\n', '\r']).map(str::trim);
     lines.find(|line| line.len() > 2 && line.bytes().all(|b| b == b'-'))?;
@@ -352,7 +382,8 @@ impl Winget<'_> {
         Ok(Observed { packages })
     }
 
-    /// Carry out a plan. One package that fails doesn't stop the others.
+    /// Carry out a plan. One package that fails doesn't stop the others. winget is asked for the version
+    /// after each change, and one that is missing, unknown or not the wanted one is a problem.
     pub fn apply(&self, plan: &Plan) -> Report {
         let mut report = match Report::begin(plan) {
             Ok(report) => report,
@@ -372,7 +403,11 @@ impl Winget<'_> {
             Action::Update { to, .. } | Action::Downgrade { to, .. } => Some(to.as_str()),
             Action::Uninstall => {
                 args.extend(["uninstall", "--id", id, "--exact", "--silent"]);
-                return self.finish(&args, "winget uninstall");
+                let restart = self.finish(&args, "winget uninstall")?;
+                if self.installed_version(id)?.is_some() {
+                    bail!("winget said it worked, but it is still installed{restart}");
+                }
+                return Ok(());
             }
             other => bail!("winget can't do {other:?}"),
         };
@@ -383,24 +418,28 @@ impl Winget<'_> {
         if matches!(change.action, Action::Downgrade { .. }) {
             args.push("--force");
         }
-        self.finish(&args, "winget install")?;
-
-        // An installer that registers an older version would be run again by every switch.
-        if let (Some(wanted), Some(Some(now))) = (wanted, self.installed_version(id)?)
-            && version::compare(&now, wanted).is_lt()
-        {
-            bail!("winget installed {wanted}, but Windows still reports {now}");
+        let restart = self.finish(&args, "winget install")?;
+        match (self.installed_version(id)?, wanted) {
+            (None, _) => bail!("winget said it worked, but it is not installed{restart}"),
+            (Some(None), Some(wanted)) => bail!(
+                "winget said it worked, but can't tell its version, so it may not be \
+                 {wanted}{restart}"
+            ),
+            (Some(Some(now)), Some(wanted)) if version::compare(&now, wanted).is_ne() => {
+                bail!("winget said it worked, but it is at {now}, not at {wanted}{restart}")
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
-    fn finish(&self, args: &[&str], what: &str) -> Result<()> {
+    fn finish(&self, args: &[&str], what: &str) -> Result<&'static str> {
         let cmd = self.command(args.iter().copied());
         let output: Output = run(self.runner, &cmd, what)?;
-        if !output.success() && output.code != NEEDS_RESTART {
-            bail!("{what} failed ({:#x}): {}", output.code, output.reason());
+        match output.code {
+            0 => Ok(""),
+            NEEDS_RESTART => Ok("; Windows must restart to finish it"),
+            code => bail!("{what} failed ({code:#x}): {}", output.reason()),
         }
-        Ok(())
     }
 
     /// The newest version of every declared package that has a fixed one.
@@ -466,7 +505,10 @@ mod tests {
             packages: observed.to_vec(),
         };
         let plan = compare(desired, &observed).unwrap();
-        plan.changes.iter().map(ToString::to_string).collect()
+        let changes = plan.changes.iter().map(ToString::to_string);
+        changes
+            .chain(plan.problems.iter().map(ToString::to_string))
+            .collect()
     }
 
     #[test]
@@ -534,6 +576,19 @@ mod tests {
                 "winget: leave undeclared packages: no packages are declared, so none are removed",
             ]
         );
+        let mut unknown = observed.clone();
+        unknown[0].version = None;
+        for version in [Some("1"), None] {
+            desired.packages = vec![package("A.Kept", version)];
+            let lines = lines(&desired, &unknown);
+            assert!(!lines.contains(&"winget: uninstall A.Extra".to_string()));
+            assert!(lines.contains(&"winget: uninstall Microsoft.OneDrive".to_string()));
+            assert_eq!(
+                lines.last().unwrap(),
+                "winget: undeclared packages: none are removed, because winget can't tell the \
+                 version of A.Kept"
+            );
+        }
         desired.absent = vec!["a.kept".into()];
         desired.packages = vec![package("A.Kept", None)];
         let error = compare(&desired, &Observed::default()).unwrap_err();
@@ -586,6 +641,8 @@ mod tests {
         assert_eq!(parse_list(cut, id), Some(None));
         let limit = "Name Id Version\n---\nUbisoft Connect Ubisoft.Connect < 175.4 175.4 winget\n";
         assert_eq!(parse_list(limit, "Ubisoft.Connect"), Some(None));
+        let twice = "Name Id Version\n---\nOne Twice.App 1.9\nTwo Twice.App 1.10\n";
+        assert_eq!(parse_list(twice, "Twice.App"), Some(Some("1.10".into())));
     }
 
     fn winget<'a>(runner: &'a Fake, scratch: &std::path::Path) -> Winget<'a> {
@@ -660,6 +717,7 @@ mod tests {
             ("install", "A.Gone") => exit(NOT_FOUND, "No version found matching: 1.0"),
             ("install", "A.Restart") => exit(NEEDS_RESTART, ""),
             ("list", "A.Stuck") => ok("Name Id Version\n---\nStuck A.Stuck 0.9\n"),
+            ("list", "A.Down") => ok("Name Id Version\n---\nDown A.Down 1.0\n"),
             ("list", _) => exit(NOT_FOUND, ""),
             _ => ok(""),
         });
@@ -693,13 +751,60 @@ mod tests {
         assert!(lines.contains(&format!(
             "winget uninstall --id A.Bad --exact --silent {end}"
         )));
-        assert_eq!(report.done.len(), 3);
+        assert_eq!(report.done.len(), 2);
         let error = report.into_result().unwrap_err().to_string();
         assert_eq!(
             error,
             "winget: A.Gone: winget install failed (0x8a150014): No version found matching: 1.0\n\
-             winget: A.Stuck: winget installed 1.0, but Windows still reports 0.9"
+             winget: A.Restart: winget said it worked, but it is not installed; Windows must \
+             restart to finish it\n\
+             winget: A.Stuck: winget said it worked, but it is at 0.9, not at 1.0"
         );
+    }
+
+    #[test]
+    fn success_is_what_winget_lists_afterwards() {
+        let temp = tempfile::tempdir().unwrap();
+        let wanted = |version: Option<&str>| Desired {
+            packages: vec![Package {
+                allow_downgrade: true,
+                ..package("A.App", version)
+            }],
+            ..Desired::default()
+        };
+        let removed = Desired {
+            absent: vec!["A.App".into()],
+            ..Desired::default()
+        };
+        let after = |desired: &Desired, before: &[Installed], list: Option<&'static str>| {
+            let runner = Fake::new(move |cmd| match (cmd.args[0].as_str(), list) {
+                ("list", None) => exit(NOT_FOUND, ""),
+                ("list", Some(now)) => ok(&format!("Name Id Version\n---\nApp A.App {now}\n")),
+                _ => ok(""),
+            });
+            let packages = before.to_vec();
+            let plan = compare(desired, &Observed { packages }).unwrap();
+            let report = winget(&runner, temp.path()).apply(&plan);
+            assert_eq!(report.done.len() + report.problems.len(), 1);
+            let error = report.into_result().err();
+            error.map_or(String::new(), |error| error.to_string())
+        };
+        let newer = [installed("A.App", Some("3.0"))];
+        for (desired, before, list, reason) in [
+            (&wanted(Some("1.0")), &newer[..], Some("1.0"), ""),
+            (&wanted(Some("1.0")), &newer, None, "not installed"),
+            (&wanted(Some("1.0")), &newer, Some("Unknown"), "can't tell"),
+            (&wanted(Some("1.0")), &newer, Some("3.0"), "it is at 3.0"),
+            (&wanted(Some("1.0")), &[], Some("1.1"), "it is at 1.1"),
+            (&wanted(None), &[], None, "not installed"),
+            (&wanted(None), &[], Some("Unknown"), ""),
+            (&removed, &newer, None, ""),
+            (&removed, &newer, Some("3.0"), "still installed"),
+        ] {
+            let error = after(desired, before, list);
+            assert_eq!(error.is_empty(), reason.is_empty(), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

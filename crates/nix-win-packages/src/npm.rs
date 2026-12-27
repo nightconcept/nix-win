@@ -1,6 +1,7 @@
 //! Global npm packages at exact versions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -8,12 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::run::{run, run_ok};
-use crate::{Action, Change, Cmd, Latest, Manager, Plan, Problem, Report, Runner, version};
+use crate::{Action, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version};
 
 const NPM: Manager = Manager::Npm;
 
-/// Packages that come with Node.
-const BUNDLED: [&str; 2] = ["npm", "corepack"];
+const BUNDLED_WITH_NODE: [&str; 2] = ["npm", "corepack"];
 
 /// What the config asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,14 +43,33 @@ pub enum Cleanup {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observed {
     pub packages: Vec<Installed>,
+    /// Packages npm itself says are missing.
+    pub missing: Vec<String>,
+    /// Why the list may not be whole, such as npm's own error. A package that is not in it is then
+    /// neither installed nor removed.
+    pub incomplete: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub name: String,
-    pub version: String,
+    /// `None` when npm can't tell.
+    pub version: Option<String>,
     /// Linked to a folder with `npm link`.
     pub linked: bool,
+}
+
+/// What to change, as decided by [`compare`]. Nothing else makes one, so [`Npm::apply`] never gets
+/// another manager's changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan(crate::Plan);
+
+impl Deref for Plan {
+    type Target = crate::Plan;
+
+    fn deref(&self) -> &crate::Plan {
+        &self.0
+    }
 }
 
 fn valid_name(name: &str) -> bool {
@@ -68,7 +87,6 @@ fn valid_name(name: &str) -> bool {
     }
 }
 
-/// One version, not a range or a tag such as `^1.0` or `latest`.
 fn is_exact(version: &str) -> bool {
     let core = version.split(['-', '+']).next().unwrap_or_default();
     let numbers: Vec<_> = core.split('.').collect();
@@ -81,6 +99,11 @@ fn is_exact(version: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))
 }
 
+/// npm drops the part after `+`, so a package locked with one reports its version without it.
+fn same_version(a: &str, b: &str) -> bool {
+    a.split('+').next() == b.split('+').next()
+}
+
 impl Desired {
     /// Refuse malformed names and versions that are not exact.
     pub fn validate(&self) -> Result<()> {
@@ -89,7 +112,7 @@ impl Desired {
             if !valid_name(name) {
                 bail!("npm: invalid package name {name:?}");
             }
-            if BUNDLED.contains(&name.as_str()) {
+            if BUNDLED_WITH_NODE.contains(&name.as_str()) {
                 bail!("npm: {name} comes with Node, so nix-win can't manage it");
             }
             if !names.insert(name) {
@@ -103,23 +126,41 @@ impl Desired {
     }
 }
 
-/// What to change so that `observed` becomes `desired`. Nothing is removed when no package is declared.
+/// What to change so that `observed` becomes `desired`. Nothing is removed when no package is declared or
+/// when npm's list may not be whole.
 pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     desired.validate()?;
-    let mut plan = Plan::default();
+    let mut plan = crate::Plan::default();
     for Package { name, version } in &desired.packages {
         let action = match observed.packages.iter().find(|p| p.name == *name) {
-            None => Action::Install {
-                version: Some(version.clone()),
-                needed_by: None,
+            None => match &observed.incomplete {
+                Some(why) if !observed.missing.contains(name) => {
+                    let message =
+                        format!("npm can't tell if it is installed, so it is left: {why}");
+                    plan.problem(NPM, name, message);
+                    continue;
+                }
+                _ => Action::Install {
+                    version: Some(version.clone()),
+                    needed_by: None,
+                },
             },
             Some(installed) if installed.linked => Action::Leave {
                 why: "it is linked to a folder; `npm uninstall -g` it to get the locked version"
                     .into(),
             },
-            Some(installed) if installed.version == *version => continue,
-            Some(installed) => {
-                let (from, to) = (installed.version.clone(), version.clone());
+            Some(Installed { version: None, .. }) => {
+                let message = "npm can't tell its version, so it is left as it is";
+                plan.problem(NPM, name, message);
+                continue;
+            }
+            Some(Installed {
+                version: Some(now), ..
+            }) => {
+                if same_version(now, version) {
+                    continue;
+                }
+                let (from, to) = (now.clone(), version.clone());
                 if version::compare(&from, &to).is_gt() {
                     Action::Downgrade { from, to }
                 } else {
@@ -130,58 +171,72 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
         plan.push(NPM, name, None, action);
     }
     if desired.cleanup == Cleanup::Uninstall {
-        if desired.packages.is_empty() {
-            let why = "no packages are declared, so none are removed".into();
-            plan.push(NPM, "undeclared packages", None, Action::Leave { why });
-            return Ok(plan);
-        }
-        for installed in &observed.packages {
-            let name = installed.name.as_str();
-            let declared = desired.packages.iter().any(|p| p.name == name);
-            if !declared && !BUNDLED.contains(&name) {
-                let action = if installed.linked {
-                    Action::Leave {
-                        why: "it is linked to a folder".into(),
-                    }
-                } else {
-                    Action::Uninstall
-                };
-                plan.push(NPM, name, None, action);
-            }
-        }
+        remove(desired, observed, &mut plan);
     }
-    Ok(plan)
+    Ok(Plan(plan))
 }
 
-fn parse_list(output: &str) -> Result<Vec<Installed>> {
+fn remove(desired: &Desired, observed: &Observed, plan: &mut crate::Plan) {
+    const ALL: &str = "undeclared packages";
+    if desired.packages.is_empty() {
+        let why = "no packages are declared, so none are removed".into();
+        return plan.push(NPM, ALL, None, Action::Leave { why });
+    }
+    if let Some(why) = &observed.incomplete {
+        return plan.problem(NPM, ALL, format!("none are removed: {why}"));
+    }
+    let mut unknown = observed.packages.iter().filter(|p| p.version.is_none());
+    if let Some(package) = unknown.next() {
+        let name = &package.name;
+        let message = format!("none are removed: npm can't tell the version of {name}");
+        return plan.problem(NPM, ALL, message);
+    }
+    for installed in &observed.packages {
+        let name = installed.name.as_str();
+        let declared = desired.packages.iter().any(|p| p.name == name);
+        if !declared && !BUNDLED_WITH_NODE.contains(&name) {
+            let action = if installed.linked {
+                Action::Leave {
+                    why: "it is linked to a folder".into(),
+                }
+            } else {
+                Action::Uninstall
+            };
+            plan.push(NPM, name, None, action);
+        }
+    }
+}
+
+fn parse_list(output: &str) -> Result<Observed> {
     let list: Value = serde_json::from_str(output).context("npm ls gave no JSON")?;
     let list = list.as_object().context("npm ls gave no JSON object")?;
     if let Some(error) = list.get("error") {
         let summary = error["summary"].as_str().unwrap_or("no reason given");
         bail!("npm ls failed: {}", crate::redact(summary));
     }
+    let mut observed = Observed::default();
     // npm leaves the list out when nothing is installed.
     let Some(dependencies) = list.get("dependencies") else {
-        return Ok(Vec::new());
+        return Ok(observed);
     };
     let dependencies = dependencies
         .as_object()
         .context("npm ls gave no list of packages")?;
-    let mut packages = Vec::new();
     for (name, package) in dependencies {
         if package["missing"] == true {
+            observed.missing.push(name.clone());
             continue;
         }
-        let version = package["version"].as_str();
-        packages.push(Installed {
+        let version = package["version"].as_str().filter(|v| !v.is_empty());
+        observed.packages.push(Installed {
             name: name.clone(),
-            version: version.unwrap_or_default().into(),
+            version: version.map(Into::into),
             linked: package["resolved"]
                 .as_str()
                 .is_some_and(|from| from.starts_with("file:")),
         });
     }
-    Ok(packages)
+    Ok(observed)
 }
 
 /// `npm view` gives a string, or a list with one from npm 12 on.
@@ -193,6 +248,34 @@ fn parse_view(output: &str) -> Result<String> {
     };
     let version = version.and_then(Value::as_str);
     Ok(version.context("npm view gave no version")?.to_string())
+}
+
+fn wanted_version(change: &Change) -> Result<Option<&str>> {
+    match &change.action {
+        Action::Install {
+            version: Some(version),
+            ..
+        } => Ok(Some(version)),
+        Action::Update { to, .. } | Action::Downgrade { to, .. } => Ok(Some(to)),
+        Action::Uninstall => Ok(None),
+        other => bail!("npm can't do {other:?}"),
+    }
+}
+
+fn expect_changed(change: &Change, now: &Observed) -> Result<()> {
+    let installed = now.packages.iter().find(|p| p.name == change.name);
+    let version = installed.map(|p| p.version.as_deref());
+    match (wanted_version(change)?, version, &now.incomplete) {
+        (Some(wanted), Some(Some(version)), _) if same_version(version, wanted) => Ok(()),
+        (Some(wanted), Some(Some(version)), _) => {
+            bail!("npm said it worked, but it is at {version}, not at {wanted}")
+        }
+        (Some(_), Some(None), _) => bail!("npm said it worked, but can't tell its version"),
+        (Some(_), None, _) => bail!("npm said it worked, but it is not installed"),
+        (None, Some(_), _) => bail!("npm said it worked, but it is still installed"),
+        (None, None, Some(why)) => bail!("npm said it worked, but can't confirm it: {why}"),
+        (None, None, None) => Ok(()),
+    }
 }
 
 /// Reads and changes the global packages of one npm.
@@ -211,39 +294,52 @@ impl Npm<'_> {
     pub fn read(&self) -> Result<Observed> {
         let cmd = self.command(["ls", "-g", "--depth=0", "--json"]);
         let output = run(self.runner, &cmd, "npm ls").context("npm")?;
-        // npm also exits with 1 for a broken peer dependency, and lists everything all the same.
-        let packages = parse_list(&output.text()).context("npm")?;
-        if !output.success() && packages.is_empty() {
-            bail!("npm: npm ls failed: {}", output.reason());
+        let mut observed = parse_list(&output.text()).context("npm")?;
+        if !output.success() {
+            let errors = Output {
+                stdout: Vec::new(),
+                ..output
+            };
+            let reason = errors.reason();
+            if observed.packages.is_empty() {
+                bail!("npm: npm ls failed: {reason}");
+            }
+            // npm exits with 1 for a broken peer dependency too, and still lists the packages.
+            observed.incomplete = Some(format!("npm ls failed: {reason}"));
         }
-        Ok(Observed { packages })
+        Ok(observed)
     }
 
-    /// Carry out a plan. One package that fails doesn't stop the others.
+    /// Carry out a plan. One package that fails doesn't stop the others. npm's list is read again at the
+    /// end, and a package that is not as the plan wants it there is a problem.
     pub fn apply(&self, plan: &Plan) -> Report {
         let mut report = match Report::begin(plan) {
             Ok(report) => report,
             Err(blocked) => return blocked,
         };
-        for change in plan.changes.iter().filter(|change| change.is_change()) {
-            report.record(change, self.apply_one(change));
+        let changes = plan.changes.iter().filter(|change| change.is_change());
+        let results: Vec<_> = changes
+            .map(|change| (change, self.apply_one(change)))
+            .collect();
+        if results.is_empty() {
+            return report;
+        }
+        let now = self.read();
+        for (change, result) in results {
+            let result = result.and_then(|()| match &now {
+                Ok(now) => expect_changed(change, now),
+                Err(error) => bail!("npm said it worked, but can't confirm it: {error:#}"),
+            });
+            report.record(change, result);
         }
         report
     }
 
     fn apply_one(&self, change: &Change) -> Result<()> {
         let name = change.name.as_str();
-        let version = match &change.action {
-            Action::Install {
-                version: Some(version),
-                ..
-            } => version,
-            Action::Update { to, .. } | Action::Downgrade { to, .. } => to,
-            Action::Uninstall => {
-                let cmd = self.command(["uninstall", "-g", name, "--no-fund", "--no-audit"]);
-                return run_ok(self.runner, &cmd, "npm uninstall").map(drop);
-            }
-            other => bail!("npm can't do {other:?}"),
+        let Some(version) = wanted_version(change)? else {
+            let cmd = self.command(["uninstall", "-g", name, "--no-fund", "--no-audit"]);
+            return run_ok(self.runner, &cmd, "npm uninstall").map(drop);
         };
         let package = format!("{name}@{version}");
         let cmd = self.command(["install", "-g", &package, "--no-fund", "--no-audit"]);
@@ -297,9 +393,22 @@ mod tests {
         "mine":{"version":"1.0.0","resolved":"file:../src/mine"},"gone":{"missing":true}}}"#;
 
     fn lines(desired: &Desired, list: &str) -> Vec<String> {
-        let packages = parse_list(list).unwrap();
-        let plan = compare(desired, &Observed { packages }).unwrap();
-        plan.changes.iter().map(ToString::to_string).collect()
+        plan_lines(desired, &parse_list(list).unwrap())
+    }
+
+    fn plan_lines(desired: &Desired, observed: &Observed) -> Vec<String> {
+        let plan = compare(desired, observed).unwrap();
+        let changes = plan.changes.iter().map(ToString::to_string);
+        changes
+            .chain(plan.problems.iter().map(ToString::to_string))
+            .collect()
+    }
+
+    fn npm(runner: &Fake) -> Npm<'_> {
+        Npm {
+            runner,
+            program: "npm".into(),
+        }
     }
 
     #[test]
@@ -325,6 +434,102 @@ mod tests {
             lines(&desired(&[], Cleanup::Uninstall), LIST),
             ["npm: leave undeclared packages: no packages are declared, so none are removed"]
         );
+    }
+
+    #[test]
+    fn a_list_that_may_not_be_whole_removes_nothing_and_hides_nothing() {
+        let wanted = desired(&[("known", "2.0.0"), ("new", "1.0.0")], Cleanup::Uninstall);
+        let list = r#"{"dependencies":{"known":{"version":"1.0.0"},"extra":{"version":"1.0.0"},
+                       "new":{"missing":true}}}"#;
+        let runner = Fake::new(|_| Output {
+            code: 1,
+            stdout: list.into(),
+            stderr: b"npm error missing: new, required by known".into(),
+        });
+        let observed = npm(&runner).read().unwrap();
+        assert_eq!(
+            plan_lines(&wanted, &observed),
+            [
+                "npm: update known 1.0.0 -> 2.0.0",
+                "npm: install new 1.0.0",
+                "npm: undeclared packages: none are removed: npm ls failed: npm error missing: \
+                 new, required by known",
+            ]
+        );
+        let mut unlisted = observed.clone();
+        unlisted.missing.clear();
+        assert!(plan_lines(&wanted, &unlisted)[1].contains("can't tell if it is installed"));
+
+        for entry in ["null", "{}", r#"{"version":null}"#, r#"{"version":""}"#] {
+            let list = format!(
+                r#"{{"dependencies":{{"known":{entry},"new":{{"version":"1.0.0"}},
+                    "extra":{{"version":"1.0.0"}}}}}}"#
+            );
+            assert_eq!(
+                lines(&wanted, &list),
+                [
+                    "npm: known: npm can't tell its version, so it is left as it is",
+                    "npm: undeclared packages: none are removed: npm can't tell the version of \
+                     known",
+                ],
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_label_that_npm_drops_is_not_another_version() {
+        let wanted = desired(&[("a", "1.2.3+build")], Cleanup::None);
+        let list = r#"{"dependencies":{"a":{"version":"1.2.3"}}}"#;
+        assert!(lines(&wanted, list).is_empty());
+    }
+
+    #[test]
+    fn success_is_what_npm_lists_afterwards() {
+        let install = desired(&[("a", "2.0.0")], Cleanup::Uninstall);
+        let before = parse_list(r#"{"dependencies":{"a":{"version":"3.0.0"}}}"#).unwrap();
+        let downgrade = compare(&install, &before).unwrap();
+        let extra = r#"{"dependencies":{"a":{"version":"2.0.0"},"b":{"version":"1.0.0"}}}"#;
+        let uninstall = compare(&install, &parse_list(extra).unwrap()).unwrap();
+        let after = |plan: &Plan, code: i32, list: &'static str| {
+            let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
+                "ls" => exit(code, list),
+                _ => ok(""),
+            });
+            let report = npm(&runner).apply(plan);
+            assert_eq!(report.done.len() + report.problems.len(), 1);
+            report
+                .into_result()
+                .err()
+                .map_or(String::new(), |e| e.to_string())
+        };
+        let right = r#"{"dependencies":{"a":{"version":"2.0.0"}}}"#;
+        assert_eq!(after(&downgrade, 0, right), "");
+        assert_eq!(after(&uninstall, 0, right), "");
+        for (plan, code, list, reason) in [
+            (&downgrade, 0, "{}", "not installed"),
+            (
+                &downgrade,
+                0,
+                r#"{"dependencies":{"a":{}}}"#,
+                "can't tell its version",
+            ),
+            (
+                &downgrade,
+                0,
+                r#"{"dependencies":{"a":{"version":"3.0.0"}}}"#,
+                "it is at 3.0.0, not at 2.0.0",
+            ),
+            (&downgrade, 0, "", "can't confirm it"),
+            (&uninstall, 0, extra, "still installed"),
+            (&uninstall, 1, right, "can't confirm it"),
+        ] {
+            let error = after(plan, code, list);
+            assert!(
+                error.starts_with("npm: ") && error.contains(reason),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -356,12 +561,7 @@ mod tests {
     fn a_failed_read_is_an_error_and_an_empty_one_is_not() {
         let read = |code, text: &'static str| {
             let runner = Fake::new(move |_| exit(code, text));
-            let program = "npm".into();
-            let npm = Npm {
-                runner: &runner,
-                program,
-            };
-            npm.read().map(|observed| observed.packages.len())
+            npm(&runner).read().map(|observed| observed.packages.len())
         };
         assert_eq!(read(0, "{}").unwrap(), 0);
         assert_eq!(read(1, LIST).unwrap(), 6);
@@ -388,20 +588,13 @@ mod tests {
     fn commands_are_exact_and_a_failure_names_the_package() {
         let runner = Fake::new(|cmd| match cmd.args[2].as_str() {
             "bad@1.0.0" => exit(1, "npm error 404 Not Found - GET https://u:p4ss@h/bad"),
+            "--depth=0" => ok(r#"{"dependencies":{"@openai/codex":{"version":"0.181.0"}}}"#),
             _ => ok(""),
         });
-        let npm = Npm {
-            runner: &runner,
-            program: "npm".into(),
-        };
         let wanted = [("bad", "1.0.0"), ("@openai/codex", "0.181.0")];
-        let packages = parse_list(LIST).unwrap();
-        let plan = compare(
-            &desired(&wanted, Cleanup::Uninstall),
-            &Observed { packages },
-        )
-        .unwrap();
-        let report = npm.apply(&plan);
+        let observed = parse_list(LIST).unwrap();
+        let plan = compare(&desired(&wanted, Cleanup::Uninstall), &observed).unwrap();
+        let report = npm(&runner).apply(&plan);
         assert_eq!(
             runner.lines(),
             [
@@ -409,6 +602,7 @@ mod tests {
                 "npm install -g @openai/codex@0.181.0 --no-fund --no-audit",
                 "npm uninstall -g newer --no-fund --no-audit",
                 "npm uninstall -g extra --no-fund --no-audit",
+                "npm ls -g --depth=0 --json",
             ]
         );
         assert_eq!(report.done.len(), 3);
@@ -425,16 +619,12 @@ mod tests {
             "new-npm" => ok("[\n  \"23.1.1\"\n]\n"),
             _ => exit(1, "npm error code E404"),
         });
-        let npm = Npm {
-            runner: &runner,
-            program: "npm".into(),
-        };
         let wanted = [
             ("old-npm", "1.0.0"),
             ("new-npm", "1.0.0"),
             ("gone", "1.0.0"),
         ];
-        let latest = npm.latest(&desired(&wanted, Cleanup::None));
+        let latest = npm(&runner).latest(&desired(&wanted, Cleanup::None));
         assert_eq!(latest.versions["old-npm"], "1.2.3");
         assert_eq!(latest.versions["new-npm"], "23.1.1");
         assert_eq!(latest.problems[0].name, "gone");
