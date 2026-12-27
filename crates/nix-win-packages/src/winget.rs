@@ -582,6 +582,11 @@ impl Winget<'_> {
     /// about each package that would change. One whose source wants its terms accepted first is left for
     /// [`apply`](Self::apply) to ask about again.
     pub fn without_unavailable(&self, plan: Plan) -> Plan {
+        self.only_offered(plan, false)
+    }
+
+    /// Once the terms are accepted, a source that asks for them still is a problem of its own packages.
+    fn only_offered(&self, plan: Plan, is_accepted: bool) -> Plan {
         let Plan {
             mut plan,
             desired,
@@ -604,6 +609,10 @@ impl Winget<'_> {
             let why = match self.versions(&change.name, source) {
                 Ok(versions) if versions.iter().any(is_wanted) => None,
                 Ok(_) => Some(format!("winget no longer offers version {wanted}")),
+                Err(error) if is_accepted && error.is::<NeedsTerms>() => Some(format!(
+                    "can't tell if {wanted} is offered: source {source} still asks for its terms, though \
+                     they were accepted"
+                )),
                 Err(error) => {
                     let why = format!("can't tell if {wanted} is offered: {error:#}");
                     if error.is::<NeedsTerms>() {
@@ -666,13 +675,16 @@ impl Winget<'_> {
         }
         let desired = &plan.desired;
         say("winget: accept the terms of its sources, and look at the installed apps");
-        let observed = winget.read(desired);
-        let plan = observed.and_then(|observed| compare(desired, &observed));
-        match plan.map(|plan| winget.without_unavailable(plan)) {
-            Ok(plan) if !plan.needs_terms() => winget.change_all(&plan, say),
-            plan => {
+        let plan = winget.read(desired).and_then(|observed| {
+            if observed.needs_terms {
+                return Err(NeedsTerms.into());
+            }
+            compare(desired, &observed)
+        });
+        match plan {
+            Ok(plan) => winget.change_all(&winget.only_offered(plan, true), say),
+            Err(error) => {
                 let mut report = Report::default();
-                let error = plan.err().unwrap_or_else(|| NeedsTerms.into());
                 report.problem(WINGET, "nothing was changed", &error);
                 report
             }
@@ -1643,5 +1655,44 @@ mod tests {
             told[2].contains("the version of Ubisoft.Connect"),
             "{told:?}"
         );
+    }
+
+    #[test]
+    fn a_source_that_keeps_asking_for_terms_stops_only_its_own_apps() {
+        let temp = tempfile::tempdir().unwrap();
+        let has_app = std::cell::Cell::new(false);
+        let runner = Fake::new(
+            move |cmd| match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
+                ("show", "A.Terms") => exit(TERMS_NOT_ACCEPTED[0], ""),
+                ("show", _) => ok("Version\n---\n2.0\n"),
+                ("install", "A.Ready") => {
+                    has_app.set(true);
+                    ok("")
+                }
+                ("list", "A.Ready") if has_app.get() => ok("Name Id Version\n---\nR A.Ready 2.0\n"),
+                ("list", _) => exit(NOT_FOUND, ""),
+                _ => exporting_nothing(cmd),
+            },
+        );
+        let terms = Package {
+            source: "custom".into(),
+            ..package("A.Terms", Some("2.0"))
+        };
+        let desired = Desired {
+            packages: vec![terms, package("A.Ready", Some("2.0"))],
+            ..Desired::default()
+        };
+        let winget = winget(&runner, temp.path());
+        let plan = compare(&desired, &winget.read(&desired).unwrap()).unwrap();
+        let report = winget.apply(&winget.without_unavailable(plan), &|_| {});
+        let done: Vec<_> = report.done.iter().map(ToString::to_string).collect();
+        assert_eq!(done, ["winget: install A.Ready 2.0 from winget"]);
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        let problem = report.problems[0].to_string();
+        assert!(
+            problem.starts_with("winget: A.Terms: ") && problem.contains("custom"),
+            "{problem}"
+        );
+        assert!(!problem.contains("a switch accepts them"), "{problem}");
     }
 }
