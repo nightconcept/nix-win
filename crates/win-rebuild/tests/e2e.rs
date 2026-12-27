@@ -200,6 +200,7 @@ fn what_windows_cannot_have_stops_the_build() {
               (old: { buildCommand = old.buildCommand + "check-jsonschema x; echo b >> $out"; });
           home.file.".tags".source = (pkgs.formats.yaml { tags = true; }).generate "tags" { a = 1; };
           home.file.".lua".source = (pkgs.formats.lua { }).generate "lua" { a = 1; };
+          programs.powershell = { enable = true; functions = { g = "1"; G = "2"; }; };
           home.file.".mine" = lib.mkIf true { text = "x"; onChange = lib.mkForce "echo x"; };
           xdg.configFile."mine" = { text = "x"; onChange = "echo x"; };
           home.sessionVariablesExtra = "export A=1";
@@ -228,6 +229,7 @@ fn what_windows_cannot_have_stops_the_build() {
         "home.file.\".toml\" is made by a build",
         "home.file.\".tags\" is made by a build",
         "home.file.\".lua\" is made by a build",
+        "programs.powershell.functions has G and g, which are one name",
         "home.file.\".mine\".onChange is Bash",
         "xdg.configFile.mine.onChange is Bash",
         "home.sessionVariablesExtra is Bash",
@@ -243,6 +245,157 @@ fn what_windows_cannot_have_stops_the_build() {
         assert!(text.contains(part), "{part} in {text}");
     }
     assert!(!text.contains("services.off"), "{text}");
+}
+
+fn pwsh(path: &Path, args: &[&str]) -> String {
+    let output = Command::new("pwsh")
+        .arg("-NoProfile")
+        .args(args)
+        .env("PATH", path)
+        .env("PSModuleAnalysisCachePath", path.join("modules"))
+        .env_remove("TERM")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+}
+
+const PROFILE: &str = "Documents/PowerShell/Microsoft.PowerShell_profile.ps1";
+
+#[test]
+#[ignore = "needs the network, nixpkgs and PowerShell 7"]
+fn the_powershell_profile_survives_every_value() {
+    let (dir, flake) = flake_with(
+        r#"
+        { pkgs, ... }:
+        {
+          home.stateVersion = "26.11";
+          home.shellAliases.g = "git";
+          programs.powershell = {
+            enable = true;
+            shellInit = "$global:order = @('init')";
+            interactiveShellInit = "$global:order += 'user'";
+            functions = {
+              "HKLM:" = "'drive'";
+              "it's ’[x]" = "param($a) \"‘$a’ 'q'\"";
+              gc = "'mine'";
+              late = "'here'";
+              wrong = "}\n'@ \" (";
+            };
+            shellAliases = {
+              "a' + (exit 9) + '" = "x";
+              two = "late # not a comment for the brace";
+              args = "Write-Output one";
+              hostname = "hostname /?";
+              cd = "late";
+              open = "'";
+            };
+          };
+          programs.starship.enable = true;
+          programs.mise.enable = true;
+          programs.zoxide = { enable = true; options = [ "--cmd j" ]; };
+        }
+        "#,
+    );
+    let plan = plan_of(&flake);
+    let text = value_of(&plan, "path", PROFILE)["text"].as_str().unwrap();
+    assert!(!plan.to_string().contains("\"powershell\""));
+
+    let fakes = dir.path().join("fakes");
+    std::fs::create_dir(&fakes).unwrap();
+    for name in ["starship", "mise", "zoxide"] {
+        let hook = format!("@echo $global:order += '{name} %*'\r\n");
+        std::fs::write(fakes.join(format!("{name}.cmd")), hook).unwrap();
+    }
+    let profile = dir.path().join("profile.ps1");
+    std::fs::write(&profile, text).unwrap();
+    let profile = profile.display();
+
+    let parse = format!(
+        "$errors = $null; \
+         [void][System.Management.Automation.Language.Parser]::ParseFile('{profile}', [ref]$null, [ref]$errors); \
+         \"$($errors.Count) errors\""
+    );
+    assert_eq!(pwsh(&fakes, &["-Command", &parse]), "0 errors\n");
+
+    let use_it = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; . '{profile}' 2>$null; $global:order; & 'HKLM:'; & \"it's `u{{2019}}[x]\" 1; gc; two; args two; cd; \
+         (Get-Command hostname).Definition; [bool](Get-Command wrong, open -ErrorAction Ignore); exit"
+    );
+    let typed = pwsh(&fakes, &["-NoExit", "-Command", &use_it]);
+    let expected = [
+        "init",
+        "user",
+        "starship init powershell --print-full-init",
+        "mise activate pwsh",
+        "zoxide init powershell --cmd j",
+        "drive",
+        "‘1’ 'q'",
+        "mine",
+        "here",
+        "one",
+        "two",
+        "here",
+        "& (Get-Command -Name 'hostname' -CommandType Application, Cmdlet, ExternalScript -TotalCount 1) /? @args",
+        "False",
+    ];
+    assert_eq!(typed.lines().collect::<Vec<_>>(), expected);
+
+    let script = pwsh(
+        &fakes,
+        &[
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &format!(
+                ". '{profile}' 2>$null; $global:order; late; [bool](Get-Alias g -ErrorAction Ignore)"
+            ),
+        ],
+    );
+    assert_eq!(script, "init\nhere\nFalse\n");
+}
+
+#[test]
+#[ignore = "needs the network and nixpkgs"]
+fn shell_hooks_are_turned_off_as_in_home_manager() {
+    let profile = |settings: &str| {
+        let (_dir, flake) = flake_with(&format!(
+            r#"
+            {{
+              home.stateVersion = "26.11";
+              programs = {{
+                powershell.enable = true;
+                powershell.shellInit = "$a = 1";
+                starship.enable = true;
+                mise.enable = true;
+                zoxide.enable = true;
+              }};
+              xdg.userDirs.documents = "D:/Papers";
+              {settings}
+            }}
+            "#
+        ));
+        let output = win_rebuild("build", &flake);
+        let text = plan_at(&succeeded(&output));
+        let path = "D:/Papers/PowerShell/Microsoft.PowerShell_profile.ps1";
+        value_of(&text, "path", path)["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let text = profile("home.shell.enableShellIntegration = false;");
+    assert!(
+        text.ends_with(" switch.\n. ([scriptblock]::Create('$a = 1'))\n"),
+        "{text}"
+    );
+    let text = profile(
+        "home.shell.enablePowerShellIntegration = false; programs.zoxide.enablePowerShellIntegration = true;",
+    );
+    assert!(text.contains("zoxide init") && !text.contains("starship") && !text.contains("mise"));
+    let text = profile("programs.mise.package = null;");
+    assert!(
+        text.contains("starship init") && !text.contains("mise"),
+        "{text}"
+    );
 }
 
 #[test]

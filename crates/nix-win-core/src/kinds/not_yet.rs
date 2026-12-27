@@ -14,7 +14,6 @@ pub const KINDS: &[&str] = &[
     "machineVariable",
     "npm",
     "optionalFeature",
-    "powershell",
     "registry",
     "removeApp",
     "scheduledTask",

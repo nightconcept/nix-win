@@ -10,36 +10,111 @@ let
       default = "";
       inherit description;
     };
+
+  # PowerShell ends a quoted text at any of these characters.
+  quotes = [ "'" "‘" "’" "‚" "‛" ];
+  quote = text: "'${lib.replaceStrings quotes (map (mark: mark + mark) quotes) text}'";
+
+  # As a quoted text, code with a mistake in it fails alone. Written out, it would stop PowerShell
+  # from reading any of the profile.
+  block = text: "([scriptblock]::Create(${quote text}))";
+  run = text: lib.optionalString (text != "") ". ${block text}\n";
+
+  # An alias that is there already, such as PowerShell's own `gc`, would hide the function.
+  removeAlias = name: "Remove-Item -LiteralPath ${quote "Alias:${name}"} -Force -ErrorAction Ignore\n";
+  function =
+    name: body:
+    removeAlias name + "Set-Item -LiteralPath ${quote "Function:${name}"} -Value ${block body} -Force\n";
+
+  alias =
+    name: command:
+    let
+      text = lib.trim command;
+      program = lib.head (builtins.split "[[:space:]]" text);
+      rest = lib.removePrefix program text;
+      # In `ls = "ls --color"` the second `ls` is the program and not the alias, as in Bash.
+      called =
+        if lib.toLower program == lib.toLower name then
+          "& (Get-Command -Name ${quote program} -CommandType Application, Cmdlet, ExternalScript -TotalCount 1)"
+        else
+          program;
+    in
+    if builtins.match "[A-Za-z0-9_.:/\\~-]+" text != null && lib.toLower text != lib.toLower name then
+      removeAlias name + "Set-Alias -Name ${quote name} -Value ${quote text}\n"
+    else
+      function name "${called}${rest} @args";
+
+  sameNames =
+    option: names:
+    map (group: "${option} has ${lib.concatStringsSep " and " group}, which are one name in PowerShell") (
+      lib.filter (group: lib.length group > 1) (lib.attrValues (lib.groupBy lib.toLower names))
+    );
+
+  interactive =
+    lib.concatStrings (lib.mapAttrsToList alias cfg.shellAliases) + run cfg.interactiveShellInit;
+
+  # PowerShell reads the profile for `pwsh -Command` and `pwsh script.ps1` too, and has nothing
+  # that tells them from a session someone types in.
+  isInteractive = ''
+    & {
+        if ($Host.Name -ne 'ConsoleHost') { return $true }
+        $stays = $false
+        $arguments = [Environment]::GetCommandLineArgs()
+        for ($i = 1; $i -lt $arguments.Count; $i++) {
+            if ($arguments[$i] -notmatch '^(--?|/)(.+)$') { return $stays }
+            switch -Regex ($Matches[2]) {
+                '^noni' { return $false }
+                '^noe' { $stays = $true; break }
+                '^(ea$|encodeda|config|cus|ep$|ex|if$|inp|o|settings|w)' { $i++; break }
+                '^[cef]' { return $stays }
+            }
+        }
+        $true
+    }'';
+
+  documents = config.xdg.userDirs.documents;
 in
 {
   options.programs.powershell = {
-    enable = lib.mkEnableOption "PowerShell, with a profile that nix-win owns whole";
+    enable = lib.mkEnableOption "PowerShell 7, with a profile that nix-win owns whole";
     shellInit = code "PowerShell code for every session.";
     interactiveShellInit = code "PowerShell code for interactive sessions.";
     shellAliases = mkOption {
       type = types.attrsOf types.str;
       default = { };
-      description = "Aliases, by name.";
+      example = {
+        g = "git";
+        gaa = "git add --all";
+      };
+      description = "Aliases for interactive sessions, by name. A value is PowerShell code; what is typed after the alias follows it.";
     };
     functions = mkOption {
       type = types.attrsOf types.lines;
       default = { };
-      description = "Functions, by name.";
+      example.md5 = "Get-FileHash -Algorithm MD5 @args";
+      description = "The bodies of functions, by name. A body can start with `param(...)`.";
     };
   };
 
-  config.nix-win.plan.entries = lib.optional cfg.enable (
-    lib.nixWin.entry {
-      kind = "powershell";
-      option = [ "programs" "powershell" "enable" ];
-      value.profile = {
-        inherit (cfg)
-          shellInit
-          interactiveShellInit
-          shellAliases
-          functions
-          ;
-      };
+  config = lib.mkMerge [
+    {
+      programs.powershell.shellAliases = config.home.shellAliases;
+      nix-win.plan.notes = lib.optional (
+        !cfg.enable && config.home.shellAliases != { }
+      ) "home.shellAliases does nothing, since programs.powershell.enable is false";
     }
-  );
+    (lib.mkIf cfg.enable {
+      home.file."${
+        if documents == null then "Documents" else documents
+      }/PowerShell/Microsoft.PowerShell_profile.ps1".text =
+        "# Written by nix-win from programs.powershell; an edit here is lost at the next switch.\n"
+        + lib.concatStrings (lib.mapAttrsToList function cfg.functions)
+        + run cfg.shellInit
+        + lib.optionalString (interactive != "") "if (${isInteractive}) {\n${interactive}}\n";
+
+      nix-win.plan.errors =
+        sameNames "programs.powershell.functions" (lib.attrNames cfg.functions)
+        ++ sameNames "programs.powershell.shellAliases" (lib.attrNames cfg.shellAliases);
+    })
+  ];
 }

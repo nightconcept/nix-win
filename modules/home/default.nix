@@ -7,12 +7,12 @@
     ./files.nix
     ./session.nix
     ./packages.nix
-    ./shell-aliases.nix
     ./unsupported.nix
 
     ./activation.nix
     ./file-manager.nix
     ./powershell.nix
+    ./powershell-hooks.nix
     ./startup.nix
     ./taskbar.nix
   ];
