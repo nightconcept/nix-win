@@ -1083,6 +1083,24 @@ fn the_locks_of_a_process_that_was_killed_hold_nobody_up() {
 }
 
 #[test]
+fn a_step_whose_lock_another_program_keeps_gives_up_and_says_so() {
+    let bench = bench();
+    let me = own_sid().unwrap();
+    drop(bench.process.store().lock_writer(&me).unwrap());
+    let lock = std::fs::File::open(bench.process.root.join(format!("{me}.lock"))).unwrap();
+    lock.lock_shared().unwrap();
+    let before = bench.process.fake.world().clone();
+    let refused = refusal(bench.run(vec![service("a")]));
+    assert!(
+        refused.contains("keeps") && refused.contains(".lock"),
+        "{refused}"
+    );
+    assert_eq!(*bench.process.fake.world(), before);
+    drop(lock);
+    bench.results(vec![service("a")]);
+}
+
+#[test]
 fn protected_places_are_refused() {
     let pc = FakePc::default().pc();
     let cv = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion";

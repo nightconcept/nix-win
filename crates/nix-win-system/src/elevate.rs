@@ -57,7 +57,8 @@ const LARGEST_PLAN: u64 = 64 << 20;
 
 const WAITING: &str = "The administrator's step of a win-rebuild that was ended is still at work. \
     Waiting until it is done with the change or script that it is at; it begins no other. If that \
-    never ends, end win-rebuild.exe on the Details page of Task Manager";
+    never ends, end the win-rebuild.exe that runs as administrator, on the Details page of Task \
+    Manager";
 
 /// Something for the administrator process to do, with the record of the setting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -453,7 +454,6 @@ fn serve_with(
     me: &str,
     pc: impl FnOnce(&Path) -> Result<Pc>,
 ) -> Result<bool> {
-    let _writer = store.lock_writer(&job.user)?;
     let is_waited_for = || turn::check(&job.state, &job.turn);
     let run = store.create_run(&job.run)?;
     let mut results = run.create_results(&job.user)?;
@@ -462,15 +462,17 @@ fn serve_with(
         Ok(results.sync_data()?)
     };
     let accepted = (|| {
+        // Before the look at the turn: a new run takes the turn and then looks at this lock.
+        let writer = store.lock_writer(&job.user)?;
         is_waited_for()?;
         let plan = accept(job, &run, me)?;
         let pc = pc(run.folder())?;
         for operation in &plan.operations {
             operation.check_on(&pc)?;
         }
-        Ok((plan, pc))
+        Ok((plan, pc, writer))
     })();
-    let (plan, pc) = match accepted {
+    let (plan, pc, _writer) = match accepted {
         Ok(accepted) => accepted,
         Err(error) => {
             let error: anyhow::Error = error;

@@ -2,7 +2,7 @@ use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
@@ -31,10 +31,13 @@ use crate::win::take_local;
 const PLAN: &str = "plan.json";
 const RESULTS: &str = "results.jsonl";
 const OLD: Duration = Duration::from_secs(24 * 60 * 60);
+const PATIENCE: Duration = Duration::from_secs(30);
 
 pub struct Store {
     root: PathBuf,
     owner: String,
+    /// How long `lock_writer` waits.
+    patience: Duration,
 }
 
 pub struct Run {
@@ -188,6 +191,7 @@ impl Store {
         Ok(Self {
             root: program_files(&LiveRegistry::new())?.join("nix-win-elevated"),
             owner: "BA".into(),
+            patience: PATIENCE,
         })
     }
 
@@ -196,6 +200,7 @@ impl Store {
         Self {
             root,
             owner: sid.into(),
+            patience: Duration::from_secs(1),
         }
     }
 
@@ -224,7 +229,7 @@ impl Store {
     }
 
     /// Hold this while anything may be written for the user. Windows gives it back however the
-    /// process ends.
+    /// process ends. The user can read the file, so any program of theirs can lock it too.
     pub fn lock_writer(&self, user: &str) -> Result<File> {
         self.make_root()?;
         let path = self.writer_lock(user);
@@ -232,9 +237,24 @@ impl Store {
         let access = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0;
         let file = open(&path, access, How::Shared(&security))?;
         check(&file, &path, false, &security)?;
-        file.lock()
-            .with_context(|| format!("lock {}", path.display()))?;
-        Ok(file)
+        let end = Instant::now() + self.patience;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    bail!(
+                        "another program keeps {} locked; end it first",
+                        path.display()
+                    )
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("lock {}", path.display()));
+                }
+            }
+        }
     }
 
     /// Whether an administrator process may still write for the user. With `say`, wait until none
