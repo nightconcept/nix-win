@@ -60,6 +60,13 @@ impl Tasks for LiveTasks {
         }))
     }
 
+    fn check(&self, xml: &str) -> Result<()> {
+        let _com = Com::start()?;
+        // SAFETY: COM is ready, which `_com` holds. `NewTask` only makes an object in memory.
+        unsafe { service()?.NewTask(0)?.SetXmlText(&BSTR::from(xml)) }
+            .context("the Task Scheduler doesn't take the task")
+    }
+
     fn register(&self, path: &str, xml: &str) -> Result<()> {
         let _com = Com::start()?;
         let none = VARIANT::default();
@@ -194,6 +201,10 @@ mod tests {
                 "</StartBoundary><EndBoundary>2027-01-01T00:00:00</EndBoundary>",
             );
             assert!(super::super::is_complete(&ours) && super::super::is_complete(&theirs));
+            LiveTasks.check(&ours).unwrap();
+            LiveTasks.check(&theirs).unwrap();
+            let start = ours.find("<Actions").unwrap();
+            assert!(LiveTasks.check(&ours[..start]).is_err());
             if by_hand != theirs {
                 assert_eq!(TaskDefinition::from_xml(&by_hand), None);
             }

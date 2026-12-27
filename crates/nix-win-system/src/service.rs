@@ -199,6 +199,10 @@ impl Kind for Service {
         })))
     }
 
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        self.refuse_driver(pc)
+    }
+
     fn merge(
         &self,
         record: &Record<Self::State>,

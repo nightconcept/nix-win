@@ -127,6 +127,8 @@ pub trait Registry: Send + Sync {
     fn delete_key_if_empty(&self, key: &Key) -> Result<()>;
     /// `None` for a key that isn't there.
     fn list(&self, key: &Key) -> Result<Option<Listing>>;
+    /// Whether `set` would refuse this key, such as one that a link leads elsewhere.
+    fn check_write(&self, key: &Key) -> Result<()>;
 }
 
 /// A registry value as it was found.
@@ -318,6 +320,10 @@ impl Kind for RegistryValue {
 
     fn check_state(&self, recorded: &ValueState) -> Result<()> {
         recorded.check(&self.key)
+    }
+
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        pc.registry.check_write(&self.key)
     }
 
     fn merge(

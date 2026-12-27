@@ -179,6 +179,10 @@ impl Registry for FakePc {
         Ok(())
     }
 
+    fn check_write(&self, _: &Key) -> Result<()> {
+        Ok(())
+    }
+
     fn list(&self, key: &Key) -> Result<Option<Listing>> {
         let world = self.world();
         let Some(values) = world.registry.get(&id(key)) else {
@@ -334,6 +338,10 @@ impl Features for FakePc {
 impl Tasks for FakePc {
     fn get(&self, path: &str) -> Result<Option<FoundTask>> {
         Ok(self.world().tasks.get(&path.to_lowercase()).cloned())
+    }
+
+    fn check(&self, _: &str) -> Result<()> {
+        Ok(())
     }
 
     fn register(&self, path: &str, xml: &str) -> Result<()> {

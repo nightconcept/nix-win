@@ -65,6 +65,15 @@ impl Operation {
             Self::Apply { record, .. } | Self::Undo { record, .. } => record,
         }
     }
+
+    // What `guard` can't tell without looking at the PC.
+    fn check_on(&self, pc: &Pc) -> Result<()> {
+        match self {
+            Self::Apply { setting, .. } => setting.check_write(pc),
+            Self::Undo { setting, record } => setting.check_put_back(pc, record),
+        }
+        .with_context(|| format!("{} can't be done on this PC", self.setting().target()))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -309,6 +318,9 @@ fn serve_with(
     let accepted = (|| {
         let plan = accept(job, &run, me)?;
         let pc = pc(run.folder())?;
+        for operation in &plan.operations {
+            operation.check_on(&pc)?;
+        }
         Ok((plan, pc))
     })();
     let (plan, pc) = match accepted {

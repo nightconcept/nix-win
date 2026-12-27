@@ -373,6 +373,13 @@ impl Registry for LiveRegistry {
         status.ok().with_context(|| format!("delete {key}"))
     }
 
+    fn check_write(&self, key: &Key) -> Result<()> {
+        let (root, path) = self.locate(key);
+        self.open_above(root, &path, KEY_QUERY_VALUE)
+            .map(drop)
+            .with_context(|| format!("open {key}"))
+    }
+
     fn list(&self, key: &Key) -> Result<Option<Listing>> {
         let Some(opened) = self.open_to_read(key)? else {
             return Ok(None);

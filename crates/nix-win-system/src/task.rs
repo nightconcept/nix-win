@@ -22,6 +22,8 @@ pub struct FoundTask {
 
 pub trait Tasks: Send + Sync {
     fn get(&self, path: &str) -> Result<Option<FoundTask>>;
+    /// Refuse a definition that Windows wouldn't take. It makes no task.
+    fn check(&self, xml: &str) -> Result<()>;
     /// Make the task, or replace it.
     fn register(&self, path: &str, xml: &str) -> Result<()>;
     fn set_enabled(&self, path: &str, enabled: bool) -> Result<()>;
@@ -183,6 +185,22 @@ impl Kind for ScheduledTask {
             bail!("the recorded state isn't that of the task {}", self.path);
         }
         Ok(())
+    }
+
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        self.refuse_theirs(self.read(pc)?.task.as_ref())?;
+        match &self.create {
+            Some(wanted) => pc.tasks.check(&wanted.to_xml(&pc.user_sid)),
+            None => Ok(()),
+        }
+    }
+
+    fn check_put_back(&self, pc: &Pc, original: &TaskState) -> Result<()> {
+        let task = original.task.as_ref();
+        match task.and_then(|task| task.own_xml.as_ref()) {
+            Some(xml) => pc.tasks.check(xml),
+            None => Ok(()),
+        }
     }
 
     fn merge(

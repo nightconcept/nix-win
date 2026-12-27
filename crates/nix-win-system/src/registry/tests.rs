@@ -294,9 +294,12 @@ fn a_link_that_leads_nowhere_makes_no_key() {
     let gone = target.below("Gone");
     links::create(&format!("{}\\{link}", key.0), &format!("{}\\{gone}", key.0));
     for below in [link.clone(), link.below("Deeper")] {
+        assert!(strict.check_write(&below).is_err());
         assert!(strict.set(&below, "Value", &RawValue::dword(2)).is_err());
         assert!(!plain.key_exists(&gone).unwrap());
     }
+    strict.check_write(&target.below("New\\Deeper")).unwrap();
+    assert!(!plain.key_exists(&target.below("New")).unwrap());
 }
 
 #[test]

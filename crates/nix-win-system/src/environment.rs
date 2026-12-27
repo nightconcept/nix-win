@@ -95,6 +95,10 @@ impl Kind for MachineVariable {
         recorded.check(&Key::parse(MACHINE)?)
     }
 
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        pc.registry.check_write(&Key::parse(MACHINE)?)
+    }
+
     fn merge(
         &self,
         record: &Record<ValueState>,
@@ -285,6 +289,15 @@ impl Kind for MachinePathEntry {
             Some(other) => bail!("{other} isn't {}", self.entry),
             None => Ok(()),
         }
+    }
+
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        pc.registry.check_write(&Key::parse(MACHINE)?)?;
+        self.added(pc).map(drop)
+    }
+
+    fn check_put_back(&self, pc: &Pc, _: &PathState) -> Result<()> {
+        pc.registry.check_write(&Key::parse(MACHINE)?)
     }
 
     fn merge(

@@ -478,6 +478,65 @@ fn assert_refuses_all(bench: &Bench, operation: Operation, pc: Pc, why: &str) {
 }
 
 #[test]
+fn what_this_pc_does_not_allow_is_refused_before_the_first_write() {
+    let bench = bench();
+    let fake = &bench.process.fake;
+    let pc = || fake.pc();
+    let theirs = crate::FoundTask {
+        enabled: true,
+        xml: "<Task />".into(),
+    };
+    fake.world().tasks.insert("\\theirs".into(), theirs);
+    let state = |start: &str| json!({ "startupType": start, "running": "running" });
+    let disk = service("disk");
+    let driver = "disk is a driver";
+    assert_refuses_all(&bench, applying(&pc(), disk.clone()), pc(), driver);
+    let undo = undoing(&disk, state("manual"), disk.read(&pc()).unwrap());
+    assert_refuses_all(&bench, undo, pc(), driver);
+
+    let create = json!({ "program": "a", "triggers": [{ "type": "logon" }] });
+    let task = apply(
+        "scheduledTask",
+        json!({ "path": "\\Theirs", "create": create }),
+    );
+    let why = "a task that nix-win didn't make";
+    assert_refuses_all(&bench, applying(&pc(), task), pc(), why);
+
+    let path = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+    let path = apply(
+        "registry",
+        json!({ "key": path, "name": "Path", "value": 5 }),
+    );
+    let entry = apply("machinePathEntry", json!({ "entry": "C:\\New" }));
+    let entry = applying(&pc(), entry);
+    path.apply_once(&pc()).unwrap();
+    assert_refuses_all(&bench, entry, pc(), "Path isn't text");
+}
+
+#[test]
+fn a_registry_link_is_refused_before_the_first_write() {
+    use crate::registry::LiveRegistry;
+    use crate::registry::tests::{TestKey, links};
+    let bench = bench();
+    let key = TestKey::new();
+    let live = || Pc {
+        registry: Box::new(LiveRegistry::below(&key.0).refusing_links()),
+        ..bench.process.fake.pc()
+    };
+    let target = dword("HKCU\\Software\\Policies\\Target", "V");
+    target.apply_once(&live()).unwrap();
+    let at = |name: &str| format!("{}\\HKCU\\Software\\Policies\\{name}", key.0);
+    links::create(&at("Link"), &at("Target"));
+    let through = dword("HKCU\\Software\\Policies\\Link", "W");
+    let operation = applying(&live(), through.clone());
+    assert_refuses_all(&bench, operation, live(), "is a link to");
+    let there = dword("HKCU\\Software\\Policies\\Link", "V");
+    let absent = through.read(&live()).unwrap();
+    let undo = undoing(&there, absent, there.read(&live()).unwrap());
+    assert_refuses_all(&bench, undo, live(), "is a link to");
+}
+
+#[test]
 fn a_recorded_task_that_is_not_complete_refuses_the_whole_plan() {
     let bench = bench();
     let pc = bench.process.fake.pc();

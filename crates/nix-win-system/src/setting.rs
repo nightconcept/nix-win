@@ -150,6 +150,17 @@ pub trait Kind: Serialize + DeserializeOwned {
         Ok(())
     }
 
+    /// Refuse a write that is known to fail or isn't allowed on this PC. The elevated step asks
+    /// this for its whole plan before it writes anything.
+    fn check_write(&self, _pc: &Pc) -> Result<()> {
+        Ok(())
+    }
+
+    /// The same for putting back the original.
+    fn check_put_back(&self, pc: &Pc, _original: &Self::State) -> Result<()> {
+        self.check_write(pc)
+    }
+
     /// The original and the applied state after a write that found `before` and left `after`, part
     /// by part where the setting has parts.
     fn merge(
@@ -397,6 +408,25 @@ macro_rules! settings {
                     let kept = k.keep(&state::<$kind>(live)?, &mut typed);
                     *record = typed.to_json()?;
                     Ok(kept)
+                })+ }
+            }
+
+            pub(crate) fn check_write(&self, pc: &Pc) -> Result<()> {
+                match self { $(Self::$variant(k) => {
+                    match k.nothing_to_apply(&k.read(pc)?) {
+                        Some(_) => Ok(()),
+                        None => k.check_write(pc),
+                    }
+                })+ }
+            }
+
+            pub(crate) fn check_put_back(&self, pc: &Pc, record: &Record) -> Result<()> {
+                match self { $(Self::$variant(k) => {
+                    let record = record.typed()?;
+                    match k.plan_undo(&k.read(pc)?, &record) {
+                        Undo::PutBack => k.check_put_back(pc, &record.original),
+                        _ => Ok(()),
+                    }
                 })+ }
             }
 

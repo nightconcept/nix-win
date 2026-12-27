@@ -215,6 +215,10 @@ impl Kind for Startup {
         }
     }
 
+    fn check_write(&self, pc: &Pc) -> Result<()> {
+        pc.registry.check_write(&self.from.approved_key()?)
+    }
+
     fn merge(
         &self,
         record: &Record<StartupState>,
