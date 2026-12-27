@@ -4,14 +4,15 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
 
 ## In Progress
 
-- **system-lib**: Standalone crate `crates/nix-win-system`: registry, services, features, tasks, Store apps, hibernation, startup entries, taskbar and the elevated helper, each with read, compare, apply and undo.
-  - merge: allowed
 - **home-programs**: Program configs that need only core: the PowerShell profile with starship, mise and zoxide hooks, Home Manager's YAML configs such as gh, VS Code settings, and config files placed where Windows programs read them.
   - merge: allowed
   - needs: core
 - **packages**: Wire `nix-win-packages` into the plan and commands: options, bucket pins from flake.lock, versions.json, `update-versions`.
   - merge: allowed
   - needs: core, packages-lib
+- **system-lib**: Standalone crate `crates/nix-win-system`: registry, services, features, tasks, Store apps, hibernation, startup entries, taskbar and the elevated helper, each with read, compare, apply and undo.
+  - merge: allowed
+  - resume: D:\git\nix-win.system-lib (system-lib)
 
 ## Up Next
 

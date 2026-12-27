@@ -1,6 +1,6 @@
 {
-  "lanes": 5,
-  "compile_slots": 3,
+  "lanes": 2,
+  "compile_slots": 2,
   "default_kind": "code",
   "release": "cutover",
   "machines": {
@@ -35,5 +35,5 @@
       "owner": true
     }
   },
-  "subagents": 3
+  "subagents": 2
 }
