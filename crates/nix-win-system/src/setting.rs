@@ -11,6 +11,7 @@ use crate::environment::{MachinePathEntry, MachineVariable};
 use crate::feature::OptionalFeature;
 use crate::file_manager::FileManager;
 use crate::hibernate::Hibernate;
+use crate::own_file::OwnFile;
 use crate::record::Record;
 use crate::registry::RegistryValue;
 use crate::script::ActivationScript;
@@ -464,6 +465,7 @@ settings! {
     Hibernate(Hibernate),
     MachineVariable(MachineVariable),
     MachinePathEntry(MachinePathEntry),
+    File(OwnFile),
     Startup(Startup),
     FileManager(FileManager),
     Shortcut(Shortcut),

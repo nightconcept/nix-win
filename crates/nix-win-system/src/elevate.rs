@@ -66,6 +66,21 @@ impl Operation {
         }
     }
 
+    fn carry_out(&self, pc: &Pc) -> OperationResult {
+        let mut record = self.record().clone();
+        let done = match self {
+            Self::Apply { setting, .. } => setting.apply(pc, &mut record),
+            Self::Undo { setting, .. } => setting.undo(pc, &mut record),
+        };
+        match done {
+            Ok(outcome) => OperationResult::Done { outcome, record },
+            Err(error) => OperationResult::Failed {
+                error: format!("{error:#}"),
+                record,
+            },
+        }
+    }
+
     // What `guard` can't tell without looking at the PC.
     fn check_on(&self, pc: &Pc) -> Result<()> {
         match self {
@@ -147,6 +162,58 @@ pub fn run(pc: &Pc, operations: Vec<Operation>, arguments: &[&str]) -> Result<El
         arguments: arguments.iter().map(|a| a.to_string()).collect(),
     };
     run_with(pc, operations, &launcher, &Store::of_administrators()?)
+}
+
+/// How the administrator's step of [`pretend`] goes.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pretend {
+    Agree,
+    Decline,
+    /// It ends after this many operations.
+    EndAfter(usize),
+    /// It does everything, and its results get lost.
+    LoseResults,
+}
+
+/// What [`run`] does, but in this process and to `pc`, without a prompt.
+#[cfg(any(test, feature = "testing"))]
+pub fn pretend(pc: &Pc, operations: Vec<Operation>, how: Pretend) -> Result<Elevated> {
+    let untouched: Vec<Record> = operations.iter().map(nothing_written).collect();
+    let refused = |error: anyhow::Error| Elevated::Refused {
+        reason: format!("{error:#}"),
+        records: untouched.clone(),
+    };
+    if let Err(error) = operations.iter().try_for_each(check) {
+        return Ok(refused(error));
+    }
+    let settled: Vec<_> = operations.iter().map(|o| settled(pc, o)).collect();
+    if settled.iter().all(Option::is_some) {
+        return Ok(Elevated::Ran(settled.into_iter().flatten().collect()));
+    }
+    if how == Pretend::Decline {
+        return Ok(Elevated::Declined(untouched));
+    }
+    let left = || operations.iter().zip(&settled).filter(|(_, s)| s.is_none());
+    if let Err(error) = left().try_for_each(|(operation, _)| operation.check_on(pc)) {
+        return Ok(refused(error));
+    }
+    let mut count = 0;
+    let results = operations.iter().zip(&settled).map(|(operation, settled)| {
+        if let Some(result) = settled {
+            return result.clone();
+        }
+        count += 1;
+        match how {
+            Pretend::EndAfter(most) if count > most => OperationResult::Unknown,
+            _ => operation.carry_out(pc),
+        }
+    });
+    let results = results.collect();
+    if how == Pretend::LoseResults {
+        bail!("the administrator process left no result to trust");
+    }
+    Ok(Elevated::Ran(results))
 }
 
 // This works from one read. Applying or undoing here would read again, and would write without
@@ -370,24 +437,13 @@ fn serve_with(
     })?;
     let (mut all_worked, mut environment_changed) = (true, false);
     for (index, operation) in plan.operations.iter().enumerate() {
-        let mut record = operation.record().clone();
-        let done = match operation {
-            Operation::Apply { setting, .. } => setting.apply(&pc, &mut record),
-            Operation::Undo { setting, .. } => setting.undo(&pc, &mut record),
-        };
-        let result = match done {
-            Ok(outcome) => {
+        let result = operation.carry_out(&pc);
+        match &result {
+            OperationResult::Done { outcome, .. } => {
                 environment_changed |= outcome.environment_changed;
-                OperationResult::Done { outcome, record }
             }
-            Err(error) => {
-                all_worked = false;
-                OperationResult::Failed {
-                    error: format!("{error:#}"),
-                    record,
-                }
-            }
-        };
+            _ => all_worked = false,
+        }
         let result = Box::new(result);
         report(Line::Operation { index, result })?;
     }

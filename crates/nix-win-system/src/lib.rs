@@ -29,6 +29,7 @@ mod file_manager;
 mod files;
 mod found;
 mod hibernate;
+mod own_file;
 mod record;
 mod registry;
 mod script;
@@ -53,6 +54,7 @@ pub use file_manager::FileManager;
 pub use files::{Files, LiveFiles};
 pub use found::Found;
 pub use hibernate::{Hibernate, LivePower, Power};
+pub use own_file::{FileState, OwnFile};
 pub use pc::{Folders, Pc};
 pub use record::Record;
 pub use registry::{

@@ -95,7 +95,9 @@ impl FakePc {
         std::mem::take(&mut *self.2.lock().unwrap()).refused
     }
 
-    fn wrote(&self) -> Result<()> {
+    /// Count one more write, as every change to the world does. A test calls it for what it writes
+    /// elsewhere, so that the refused write can be any of them.
+    pub fn wrote(&self) -> Result<()> {
         let mut refusal = self.2.lock().unwrap();
         match refusal.after {
             None => return Ok(()),

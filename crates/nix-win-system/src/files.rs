@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -67,7 +68,15 @@ impl Files for LiveFiles {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         make_folder_of(path)?;
-        std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+        // In one piece, since half a file after a kill would look like the work of someone else.
+        let whole = || -> Result<()> {
+            let folder = path.parent().context("not a file")?;
+            let mut file = tempfile::NamedTempFile::new_in(folder)?;
+            file.write_all(bytes)?;
+            file.persist(path)?;
+            Ok(())
+        };
+        whole().with_context(|| format!("write {}", path.display()))
     }
 
     fn remove(&self, path: &Path) -> Result<()> {

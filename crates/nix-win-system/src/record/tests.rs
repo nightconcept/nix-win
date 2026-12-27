@@ -455,11 +455,16 @@ fn random_form(random: &mut Random, target: usize) -> Setting {
         10 => setting("scheduledTask", json!({ "path": "\\Theirs", "enable": on })),
         11 => setting("optionalFeature", json!({ "name": "wsl", "enable": on })),
         12 => setting("hibernate", json!({ "enable": on })),
-        _ => setting("machinePathEntry", json!({ "entry": "C:\\New" })),
+        13 => setting("machinePathEntry", json!({ "entry": "C:\\New" })),
+        _ => {
+            let contents = one_of(random, &["", "YQ==", "YmI="]);
+            let path = "C:\\data\\new\\f";
+            setting("file", json!({ "path": path, "contents": contents }))
+        }
     }
 }
 
-const TARGETS: usize = 14;
+const TARGETS: usize = 15;
 
 type Atoms = BTreeMap<String, String>;
 
