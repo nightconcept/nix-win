@@ -203,8 +203,8 @@ struct Pc {
     temp: tempfile::TempDir,
     installed: Vec<(&'static str, &'static str)>,
     npm: Vec<&'static str>,
-    /// What Scoop leaves when it is told to download an app.
-    scoop_brings: Option<String>,
+    /// The one app that Scoop can download and install, with a file of it.
+    scoop_brings: Option<(&'static str, &'static str)>,
     /// The ids winget lists, or none when it fails.
     winget: Vec<&'static str>,
     ran: RefCell<Vec<String>>,
@@ -223,12 +223,18 @@ impl Runner for Pc {
             stdout: text.into_bytes(),
             stderr: Vec::new(),
         };
-        if line.contains("'download'") {
-            self.scoop_brings
-                .iter()
-                .for_each(|file| self.write(file, ""));
+        if let Some((app, file)) = self.scoop_brings {
+            if line.contains("'download'") {
+                // The end is Scoop's hash of the address in the bucket.
+                self.write(&format!("scoop/cache/{app}#2.0#323b4c9.zip"), "");
+            } else if line.contains("'install'") {
+                self.write(&format!("scoop/apps/{app}/current/{file}"), "");
+            }
         }
         Ok(match program.as_ref() {
+            "pwsh.exe" if self.scoop_brings.is_some() && line.contains("'download'") => {
+                answer(0, String::new())
+            }
             "pwsh.exe" if line.contains("'export'") => {
                 let apps = self.installed.iter();
                 let app = |(name, version): &(&str, &str)| json!({ "Name": name, "Version": version, "Source": "main", "Info": "" });
@@ -557,9 +563,9 @@ fn npm_can_come_with_the_same_switch() {
     }
 }
 
-fn npm_comes_with(node: &str) {
+fn npm_comes_with(node: &'static str) {
     let mut pc = Pc::new(&[]);
-    pc.scoop_brings = Some(format!("scoop/apps/{node}/current/npm.cmd"));
+    pc.scoop_brings = Some((node, "npm.cmd"));
     let npm = [npm_settings(None), npm_app("t3", Some("2.0.0"))];
     let with_node = [pc.scoop("none", &[&format!("main/{node}")]), npm.to_vec()].concat();
     let changes = pc.compare(&with_node, Goal::Switch);

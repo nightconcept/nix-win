@@ -839,6 +839,7 @@ mod tests {
     use super::*;
     use crate::Change;
     use crate::scoop::{Architecture, ObservedBucket};
+    use crate::testing::Random;
 
     const REV: &str = "0123456789012345678901234567890123456789";
 
@@ -1774,36 +1775,11 @@ mod tests {
         assert_eq!(block(&observed), "scoop: bucket main: it has local changes");
     }
 
-    struct Random(u64);
-
-    impl Random {
-        fn below(&mut self, limit: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % limit as u64) as usize
-        }
-
-        fn chance(&mut self, percent: usize) -> bool {
-            self.below(100) < percent
-        }
-
-        fn some(&mut self, percent: usize) -> Vec<String> {
-            let mut names = Vec::new();
-            for name in NAMES {
-                if self.chance(percent) {
-                    names.push(name.to_string());
-                }
-            }
-            names
-        }
-    }
-
     const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "7zip"];
 
     /// Some name the bucket.
     fn needs(random: &mut Random) -> Vec<String> {
-        let mut needs = random.some(12);
+        let mut needs = random.some(&NAMES, 12);
         for need in &mut needs {
             if random.chance(30) {
                 *need = format!(
@@ -1839,7 +1815,7 @@ mod tests {
             buckets.push(bucket);
         }
         let mut apps = Vec::new();
-        for name in random.some(60) {
+        for name in random.some(&NAMES, 60) {
             let version = ["1.0", "2.0", "nightly-1"][random.below(3)];
             let from = ["main", "extras", "undeclared"][random.below(3)];
             apps.push(Installed {
@@ -1864,7 +1840,7 @@ mod tests {
                 }
             }
         }
-        let running = random.some(5);
+        let running = random.some(&NAMES, 5);
         let running = running
             .into_iter()
             .map(|name| (name, BTreeSet::from(["x.exe".to_string()])));
@@ -1878,7 +1854,7 @@ mod tests {
         let wanted = if random.chance(10) {
             Vec::new()
         } else {
-            random.some(40)
+            random.some(&NAMES, 40)
         };
         let mut desired = desired(
             &[],
@@ -1896,7 +1872,7 @@ mod tests {
                 hold: [None, None, None, Some(true), Some(false)][random.below(5)],
             });
         }
-        desired.keep_data = random.some(30);
+        desired.keep_data = random.some(&NAMES, 30);
         (desired, observed)
     }
 

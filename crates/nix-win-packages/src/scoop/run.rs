@@ -35,7 +35,7 @@ impl Scoop<'_> {
     /// Scoop's config ends as it was; when it can't be put back, that is a problem that names the file,
     /// and the next `read` or `apply` tries again.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
-        let mut report = Report::begin(plan);
+        let mut report = Report::begin(plan, |change| is_new(plan, change));
         if let Err(error) = recover(&self.setup) {
             report.problem(SCOOP, "nothing was changed", &error);
             return report;
@@ -50,22 +50,34 @@ impl Scoop<'_> {
                 return report;
             }
         };
-        let is_there = |change: &Change| self.setup.app_dir(&change.name).try_exists().ok();
-        // An app can come by hand after the plan was made.
-        let before: Vec<_> = plan.changes.iter().map(is_there).collect();
         self.change_all(plan, say, &mut report);
-        // From the disk, since a change that failed can still have brought an app or taken it away.
-        for (change, was_there) in plan.changes.iter().zip(before) {
-            if !matches!(change.action, Action::Pin { .. } | Action::Leave { .. }) {
-                let was_there = was_there != Some(false);
-                report.apps.note(change, was_there, is_there(change));
-            }
-        }
         if let Err(error) = paused.end(&self.setup.config) {
             let error = error.context("Scoop's config is not as it was");
             report.problem(SCOOP, "config", &error);
         }
         report
+    }
+
+    /// Run a change, and note from the disk what became of its app. A change that failed can still have
+    /// brought it or taken it away.
+    fn watch<T>(
+        &self,
+        plan: &Plan,
+        change: &Change,
+        report: &mut Report,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let is_there = || self.setup.app_dir(&change.name).try_exists().ok();
+        // It can have come by hand after the plan was made.
+        let was_there = is_there();
+        let result = run();
+        let (apps, name) = (&mut report.apps, change.name.as_str());
+        if is_new(plan, change) {
+            apps.note_installed(SCOOP, name, was_there, is_there());
+        } else {
+            apps.note_changed(SCOOP, name, is_there());
+        }
+        result
     }
 
     fn change_all(&self, plan: &Plan, say: &dyn Fn(&str), report: &mut Report) {
@@ -98,11 +110,11 @@ impl Scoop<'_> {
                 continue;
             }
             say(&change.to_string());
-            let result = match &change.action {
+            let result = self.watch(plan, change, report, || match &change.action {
                 Action::Hold => self.set_hold(&change.name, true),
                 Action::Unhold => self.set_hold(&change.name, false),
                 action => self.install(change, action, plan),
-            };
+            });
             if !report.record(change, result) {
                 failed.insert(lower(change));
                 hold_back(plan, &mut failed, report);
@@ -163,7 +175,10 @@ impl Scoop<'_> {
             };
             let with_data = plan.changes.contains(&purge);
             say(&change.to_string());
-            if !report.record(change, self.uninstall(&change.name, with_data)) {
+            let result = self.watch(plan, change, report, || {
+                self.uninstall(&change.name, with_data)
+            });
+            if !report.record(change, result) {
                 failed.insert(lower(change));
             } else if with_data {
                 report.done.push(purge);
@@ -337,6 +352,12 @@ impl Scoop<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether a change installs an app that the plan didn't find, and doesn't finish an install that began
+/// before.
+fn is_new(plan: &Plan, change: &Change) -> bool {
+    change.is_install() && plan.observed.installed(&change.name).is_none()
 }
 
 fn reference(change: &Change) -> String {
@@ -775,7 +796,7 @@ mod tests {
             json(report.apps),
             serde_json::json!({ "scoop": {
                 "app": "added", "half": "added", "lib": "added",
-                "extra": "removed", "moved": "removed",
+                "extra": "removed", "moved": "removed", "none": "absent",
             } })
         );
     }
@@ -988,5 +1009,35 @@ mod tests {
         drop(runner);
         world.apply(&world.runner());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    }
+
+    #[test]
+    fn an_app_that_comes_by_hand_after_the_plan_is_not_ours() {
+        for (by_hand_at, is_offered) in [("other", true), ("app", true), ("app", false)] {
+            let mut world = World::new();
+            world.bucket("main", REV);
+            for name in ["app", "other"] {
+                world.offer("main", name, &[]);
+                world.declare("main", name);
+            }
+            if !is_offered {
+                world.gone = vec!["app"];
+            }
+            let (works, root) = (world.runner(), world.path("scoop"));
+            let runner = Fake::new(move |cmd| {
+                if asked(cmd) == ("download", format!("main/{by_hand_at}").as_str()) {
+                    install_files(&root, "app", "2.0");
+                }
+                crate::Runner::run(&works, cmd).unwrap()
+            });
+            let (setup, runner) = (world.setup(), &runner);
+            let report = Scoop { runner, setup }.apply(&world.plan(), &|_| {});
+            // An earlier run brought it, and it was gone when this run was planned.
+            let earlier = r#"{"scoop":{"app":"added"}}"#;
+            let records = [serde_json::from_str(earlier).unwrap(), report.apps];
+            let since = crate::AppRecord::since(&records, SCOOP);
+            assert_eq!(since.ours, ["other"], "{records:?}");
+            assert_eq!(since.left.contains_key("app"), is_offered);
+        }
     }
 }

@@ -245,8 +245,7 @@ impl Plan {
     pub fn expected(&self) -> AppRecord {
         let mut record = AppRecord::default();
         for change in &self.plan.changes {
-            let is_install = matches!(change.action, Action::Install { .. });
-            if !is_install || self.observed.installed(&change.name).is_none() {
+            if !change.is_install() || self.observed.installed(&change.name).is_none() {
                 record.expect(change);
             }
         }

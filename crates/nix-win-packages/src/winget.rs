@@ -6,7 +6,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::clean;
@@ -24,6 +24,7 @@ const WINGET: Manager = Manager::Winget;
 const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
 /// `APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_TO_FINISH`: installed, and done after a restart.
 const NEEDS_RESTART: i32 = 0x8A15_0109_u32 as i32;
+const AFTER_RESTART: &str = "; Windows must restart to finish it";
 
 /// `APPINSTALLER_CLI_ERROR_SOURCE_AGREEMENTS_NOT_ACCEPTED`, and `APPINSTALLER_CLI_ERROR_PROMPT_INPUT_ERROR`
 /// from a winget that asks and gets no answer.
@@ -444,6 +445,68 @@ fn wanted_version(change: &Change) -> Result<Option<&str>> {
     }
 }
 
+fn confirm(change: &Change, found: Option<Found>, restart: &str) -> Result<()> {
+    let now = found.map(|(_, version)| version);
+    if change.action == Action::Uninstall {
+        if now.is_some() {
+            bail!("winget said it worked, but it is still installed{restart}");
+        }
+        return Ok(());
+    }
+    match (now, wanted_version(change)?) {
+        (None, _) => bail!("winget said it worked, but it is not installed{restart}"),
+        (Some(None), Some(wanted)) => bail!(
+            "winget said it worked, but can't tell its version, so it may not be \
+             {wanted}{restart}"
+        ),
+        (Some(Some(now)), Some(wanted)) if version::compare(&now, wanted).is_ne() => {
+            bail!("winget said it worked, but it is at {now}, not at {wanted}{restart}")
+        }
+        _ => Ok(()),
+    }
+}
+
+type Found = (String, Option<String>);
+
+/// Tells which packages winget installed beside those it was asked for.
+#[derive(Default)]
+struct Arrivals {
+    /// The ids in the last export that worked, in lower case.
+    listed: Option<BTreeSet<String>>,
+    /// The last export failed. The next one that works still shows what came.
+    failed: Option<anyhow::Error>,
+    /// No export worked before the first change, so what it brought can't be told.
+    missed: Option<anyhow::Error>,
+}
+
+impl Arrivals {
+    /// Compare with the export before. `own` is the package that was changed in between.
+    fn note(&mut self, now: &Result<Vec<Installed>>, own: Option<&str>, apps: &mut AppRecord) {
+        let now = match now {
+            Ok(now) => now,
+            Err(error) => {
+                self.failed = Some(anyhow!("{error:#}"));
+                return;
+            }
+        };
+        if let Some(listed) = &self.listed {
+            let is_own = |id: &str| own.is_some_and(|own| own.eq_ignore_ascii_case(id));
+            for Installed { id, .. } in now {
+                if !listed.contains(&id.to_lowercase()) && !is_own(id) {
+                    apps.add_beside(WINGET, id);
+                }
+            }
+            self.failed = None;
+        }
+        self.missed = self.missed.take().or(self.failed.take());
+        self.listed = Some(
+            now.iter()
+                .map(|package| package.id.to_lowercase())
+                .collect(),
+        );
+    }
+}
+
 /// Reads and changes winget packages.
 pub struct Winget<'a> {
     pub runner: &'a dyn Runner,
@@ -498,13 +561,17 @@ impl Winget<'_> {
         parse_export(&text)
     }
 
-    /// Looks in both places, as [`read`](Self::read) does: winget exports some packages that it can't
-    /// find by id.
-    fn version_now(&self, id: &str) -> Result<Option<Option<String>>> {
-        let mut exported = self.export()?.into_iter();
-        match exported.find(|package| package.id.eq_ignore_ascii_case(id)) {
-            Some(package) => Ok(Some(package.version)),
-            None => self.listed_version(id),
+    /// The id and version of a package that is there. winget exports some packages that it can't find by
+    /// id, and finds some by id that it doesn't export, so only both together tell that one is missing.
+    fn find(&self, exported: &Result<Vec<Installed>>, id: &str) -> Result<Option<Found>> {
+        let mut packages = exported.iter().flatten();
+        if let Some(package) = packages.find(|package| package.id.eq_ignore_ascii_case(id)) {
+            return Ok(Some((package.id.clone(), package.version.clone())));
+        }
+        match (self.listed_version(id)?, exported) {
+            (Some(version), _) => Ok(Some((id.into(), version))),
+            (None, Ok(_)) => Ok(None),
+            (None, Err(error)) => bail!("can't tell if it is installed: {error:#}"),
         }
     }
 
@@ -692,51 +759,49 @@ impl Winget<'_> {
     }
 
     fn change_all(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
-        let mut report = Report::begin(plan);
-        let changes: Vec<_> = plan.changes.iter().filter(|c| c.is_change()).collect();
-        if changes.is_empty() {
-            return report;
-        }
-        // A package can come by hand after the plan was made.
-        let before = self.export();
-        for change in changes {
+        let mut report = Report::begin(plan, Change::is_install);
+        let mut arrivals = Arrivals::default();
+        for change in plan.changes.iter().filter(|change| change.is_change()) {
             say(&change.to_string());
-            let ran = self.change(change);
-            // A restart finishes it, whatever winget lists until then.
-            let is_sure = matches!(ran, Ok(restart) if !restart.is_empty());
-            let result = ran.and_then(|restart| self.confirm(change, restart));
-            let is_there = if result.is_ok() || is_sure {
-                Some(change.action != Action::Uninstall)
-            } else {
-                let now = self.version_now(&change.name);
-                now.ok().map(|version| version.is_some())
-            };
-            let is_same = |package: &Installed| package.id.eq_ignore_ascii_case(&change.name);
-            let is_install = matches!(change.action, Action::Install { .. });
-            let was_there = !is_install || before.iter().flatten().any(is_same);
-            report.apps.note(change, was_there, is_there);
-            report.record(change, result);
-        }
-        let installs = |change: &Change| change.is_change() && change.action != Action::Uninstall;
-        if plan.changes.iter().any(installs) {
-            match before.and_then(|before| Ok((before, self.export()?))) {
-                Ok((before, after)) => {
-                    let is_known = |id: &str| {
-                        let planned = plan.changes.iter().map(|change| &change.name);
-                        let known = before.iter().map(|package| &package.id).chain(planned);
-                        known
-                            .into_iter()
-                            .any(|known| known.eq_ignore_ascii_case(id))
-                    };
-                    for package in after.iter().filter(|package| !is_known(&package.id)) {
-                        report.apps.add_beside(WINGET, &package.id);
-                    }
-                }
-                Err(error) => {
-                    let error = error.context("can't tell what winget installed beside them");
-                    report.problem(WINGET, "installed packages", &error);
+            let removes = change.action == Action::Uninstall;
+            let mut was_there = None;
+            // It can have come by hand after the plan was made, or beside an earlier one.
+            if change.is_install() || (arrivals.listed.is_none() && !removes) {
+                let before = self.export();
+                arrivals.note(&before, None, &mut report.apps);
+                if change.is_install() {
+                    let found = self.find(&before, &change.name);
+                    was_there = found.ok().map(|found| found.is_some());
                 }
             }
+            let ran = self.change(change);
+            let after = self.export();
+            if !removes || after.is_ok() {
+                arrivals.note(&after, Some(&change.name), &mut report.apps);
+            }
+            let found = self.find(&after, &change.name);
+            let is_there = match &found {
+                // Windows finishes it when it restarts, and that wasn't seen.
+                Ok(found) if found.is_some() == removes && matches!(ran, Ok(AFTER_RESTART)) => None,
+                Ok(found) => Some(found.is_some()),
+                Err(_) => None,
+            };
+            let id = found
+                .as_ref()
+                .ok()
+                .and_then(|found| Some(found.as_ref()?.0.clone()));
+            let id = id.unwrap_or_else(|| change.name.clone());
+            if change.is_install() {
+                report.apps.note_installed(WINGET, &id, was_there, is_there);
+            } else {
+                report.apps.note_changed(WINGET, &id, is_there);
+            }
+            let result = ran.and_then(|restart| confirm(change, found?, restart));
+            report.record(change, result);
+        }
+        if let Some(error) = arrivals.missed.or(arrivals.failed) {
+            let error = error.context("can't tell what winget installed beside them");
+            report.problem(WINGET, "installed packages", &error);
         }
         report
     }
@@ -760,32 +825,11 @@ impl Winget<'_> {
         self.finish(&args, "winget install")
     }
 
-    fn confirm(&self, change: &Change, restart: &str) -> Result<()> {
-        let now = self.version_now(&change.name)?;
-        if change.action == Action::Uninstall {
-            if now.is_some() {
-                bail!("winget said it worked, but it is still installed{restart}");
-            }
-            return Ok(());
-        }
-        match (now, wanted_version(change)?) {
-            (None, _) => bail!("winget said it worked, but it is not installed{restart}"),
-            (Some(None), Some(wanted)) => bail!(
-                "winget said it worked, but can't tell its version, so it may not be \
-                 {wanted}{restart}"
-            ),
-            (Some(Some(now)), Some(wanted)) if version::compare(&now, wanted).is_ne() => {
-                bail!("winget said it worked, but it is at {now}, not at {wanted}{restart}")
-            }
-            _ => Ok(()),
-        }
-    }
-
     fn finish(&self, args: &[&str], what: &str) -> Result<&'static str> {
         let output = self.ask(args.iter().copied(), what)?;
         match output.code {
             0 => Ok(""),
-            NEEDS_RESTART => Ok("; Windows must restart to finish it"),
+            NEEDS_RESTART => Ok(AFTER_RESTART),
             code => bail!("{what} failed ({code:#x}): {}", output.reason()),
         }
     }
@@ -814,6 +858,8 @@ impl Winget<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
     use crate::testing::{Fake, exit, ok};
 
@@ -1101,7 +1147,7 @@ mod tests {
             assert!(latest.problems[0].message.contains("aren't accepted yet"));
             assert!(!runner.lines().concat().contains("agreements"));
 
-            let said = std::cell::RefCell::new(Vec::new());
+            let said = RefCell::new(Vec::new());
             let report = winget.apply(&plan, &|step| said.borrow_mut().push(step.to_string()));
             assert_eq!(
                 said.borrow()[1..],
@@ -1423,13 +1469,24 @@ mod tests {
     #[test]
     fn the_record_has_every_package_that_came_or_went() {
         let temp = tempfile::tempdir().unwrap();
-        let runner = Fake::new(|cmd| match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
-            ("install", "A.Restart") => exit(NEEDS_RESTART, ""),
-            ("install", "A.Failed" | "A.Broken" | "A.Lost") => exit(1, "error"),
-            ("list", "A.Came") => ok("Name Id Version\n---\nCame A.Came 1.0\n"),
-            ("list", "A.Broken") => ok("Name Id Version\n---\nBroken A.Broken 0.9\n"),
-            ("list", _) => exit(NOT_FOUND, ""),
-            _ => exporting_nothing(cmd),
+        let installed_now = RefCell::new(BTreeSet::new());
+        let runner = Fake::new(move |cmd| {
+            if cmd.args[0] == "install" {
+                installed_now.borrow_mut().insert(cmd.args[2].clone());
+            }
+            let ran = |id: &str| installed_now.borrow().contains(id);
+            match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
+                ("install", "A.Restart") => exit(NEEDS_RESTART, ""),
+                ("install", "A.Failed" | "A.Broken" | "A.Lost") => exit(1, "error"),
+                ("list", "A.Came") if ran("A.Came") => {
+                    ok("Name Id Version\n---\nCame A.Came 1.0\n")
+                }
+                ("list", "A.Broken") if ran("A.Broken") => {
+                    ok("Name Id Version\n---\nBroken A.Broken 0.9\n")
+                }
+                ("list", _) => exit(NOT_FOUND, ""),
+                _ => exporting_nothing(cmd),
+            }
         });
         let ids = [
             "A.Came",
@@ -1458,8 +1515,9 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&report.apps).unwrap(),
             serde_json::json!({ "winget": {
-                "A.Broken": "added", "A.Came": "added", "A.Restart": "added",
+                "A.Broken": "added", "A.Came": "added", "A.Restart": "maybeAdded",
                 "A.Bad": "removed", "A.Lost": "removed",
+                "A.Failed": "absent", "A.Lied": "absent",
             } })
         );
     }
@@ -1694,5 +1752,57 @@ mod tests {
             "{problem}"
         );
         assert!(!problem.contains("a switch accepts them"), "{problem}");
+    }
+
+    #[test]
+    fn an_app_that_came_beside_an_earlier_one_is_not_ours_when_its_own_turn_comes() {
+        for is_exported in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let has_updated = std::cell::Cell::new(false);
+            let runner = Fake::new(
+                move |cmd| match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
+                    ("install", "A.Kept") => {
+                        has_updated.set(true);
+                        ok("")
+                    }
+                    ("install", _) => exit(1, "already installed"),
+                    ("export", _) => {
+                        let (kept, new) = match (has_updated.get(), is_exported) {
+                            (false, _) => ("1.0", ""),
+                            (true, false) => ("2.0", ""),
+                            (true, true) => (
+                                "2.0",
+                                r#",{"PackageIdentifier":"Gyan.FFmpeg","Version":"9.0"}"#,
+                            ),
+                        };
+                        let kept =
+                            format!(r#"{{"PackageIdentifier":"A.Kept","Version":"{kept}"}}"#);
+                        let export = format!(
+                            r#"{{"Sources":[{{"Packages":[{kept}{new}],"SourceDetails":{{"Name":"winget"}}}}]}}"#
+                        );
+                        std::fs::write(&cmd.args[2], export).unwrap();
+                        ok("")
+                    }
+                    ("list", "Gyan.FFmpeg") if has_updated.get() => {
+                        ok("Name Id Version\n---\nF Gyan.FFmpeg 9.0\n")
+                    }
+                    _ => exit(NOT_FOUND, ""),
+                },
+            );
+            let desired = Desired {
+                packages: vec![
+                    package("A.Kept", Some("2.0")),
+                    package("Gyan.FFmpeg", Some("9.0")),
+                ],
+                ..Desired::default()
+            };
+            let winget = winget(&runner, temp.path());
+            let plan = compare(&desired, &winget.read(&desired).unwrap()).unwrap();
+            assert_eq!(plan.changes.len(), 2);
+            let report = winget.apply(&plan, &|_| {});
+            let since = AppRecord::since(&[report.apps], WINGET);
+            assert_eq!(since.ours, [""; 0]);
+            assert_eq!(since.left.len(), 1, "{since:?}");
+        }
     }
 }

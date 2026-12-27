@@ -87,6 +87,10 @@ pub enum Action {
 }
 
 impl Change {
+    pub(crate) fn is_install(&self) -> bool {
+        matches!(self.action, Action::Install { .. })
+    }
+
     pub fn is_change(&self) -> bool {
         !matches!(self.action, Action::Leave { .. })
     }
@@ -218,11 +222,13 @@ enum Fate {
     /// It came with another app, by the manager's own choice.
     AddedBeside,
     Removed,
+    /// It wasn't there, and still isn't, so one that is there later came by other hands.
+    Absent,
     /// It wasn't there, and was to be installed. What came of that wasn't seen.
     MaybeAdded,
     /// It was there, and was to be changed or removed. What came of that wasn't seen.
     MaybeRemoved,
-    /// It was to be there, and the manager couldn't say yet whether it was there already.
+    /// It was to be installed, and wasn't seen missing right before that.
     Unread,
 }
 
@@ -267,8 +273,20 @@ impl AppRecord {
         record
     }
 
+    fn get(&self, manager: Manager, name: &str) -> Option<Fate> {
+        let mut apps = self.0.get(&manager)?.iter();
+        let (_, fate) = apps.find(|(other, _)| key(manager, other) == key(manager, name))?;
+        Some(*fate)
+    }
+
+    /// An app that turned up without a change of its own. What its own change did counts for more.
     pub(crate) fn add_beside(&mut self, manager: Manager, name: &str) {
-        self.set(manager, name, Fate::AddedBeside);
+        if matches!(
+            self.get(manager, name),
+            None | Some(Fate::Absent | Fate::Removed)
+        ) {
+            self.set(manager, name, Fate::AddedBeside);
+        }
     }
 
     /// A change that is planned.
@@ -287,17 +305,35 @@ impl AppRecord {
         self.set(change.manager, &change.name, fate);
     }
 
-    /// Take over what a change, or an attempt at one, has done: whether its app was on the PC before and
-    /// is now. `None` when the PC couldn't be read afterwards.
-    pub(crate) fn note(&mut self, change: &Change, was_there: bool, is_there: Option<bool>) {
+    /// Take over what became of an app that the plan found on the PC. `None` when that can't be read.
+    pub(crate) fn note_changed(&mut self, manager: Manager, name: &str, is_there: Option<bool>) {
+        match is_there {
+            Some(true) => {}
+            Some(false) => self.set(manager, name, Fate::Removed),
+            None => self.set(manager, name, Fate::MaybeRemoved),
+        }
+    }
+
+    /// Take over what became of an app that the plan didn't find on the PC, also when its install failed.
+    ///
+    /// This is what makes an app nix-win's own: it was seen missing right before nix-win's install, and
+    /// there right after it. `None` is for a read that failed, or that could have left the app out.
+    pub(crate) fn note_installed(
+        &mut self,
+        manager: Manager,
+        name: &str,
+        was_there: Option<bool>,
+        is_there: Option<bool>,
+    ) {
         let fate = match (was_there, is_there) {
-            (false, None) => Fate::MaybeAdded,
-            (true, None) => Fate::MaybeRemoved,
-            (false, Some(true)) => Fate::Added,
-            (true, Some(false)) => Fate::Removed,
-            _ => return,
+            (Some(true), Some(false)) => Fate::Removed,
+            (_, Some(false)) => Fate::Absent,
+            _ if self.get(manager, name) == Some(Fate::AddedBeside) => return,
+            (Some(false), Some(true)) => Fate::Added,
+            (Some(false), None) => Fate::MaybeAdded,
+            (Some(true) | None, _) => Fate::Unread,
         };
-        self.set(change.manager, &change.name, fate);
+        self.set(manager, name, fate);
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -310,10 +346,10 @@ impl AppRecord {
 
     /// Whose the apps of `manager` are, by `records` in the order they were made.
     ///
-    /// An app whose first change is a removal was there before. One whose last change is a removal was
-    /// installed by hand if it is there now. Neither is in the result.
+    /// An app whose first change is a removal was there before. One that was last seen missing was installed
+    /// by hand if it is there now. Neither is in the result.
     pub fn since(records: &[Self], manager: Manager) -> Since {
-        const UNSURE: &str = "a run that was to change it was stopped or couldn't read the outcome, so \
+        const UNSURE: &str = "a run that was to change it was stopped, or didn't see it come or stay, so \
                               it is unknown if nix-win installed it";
         const BESIDE: &str = "it was installed beside another app, and others may need it by now";
         let mut first_and_last: BTreeMap<String, (&String, Fate, Fate)> = BTreeMap::new();
@@ -325,7 +361,7 @@ impl AppRecord {
         let mut since = Since::default();
         for (name, first, last) in first_and_last.into_values() {
             match (first, last) {
-                (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed) => {}
+                (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed | Fate::Absent) => {}
                 (Fate::Unread, _) | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread) => {
                     since.left.insert(name.clone(), UNSURE.into());
                 }
@@ -350,11 +386,18 @@ pub struct Report {
 }
 
 impl Report {
-    pub(crate) fn begin(plan: &Plan) -> Self {
-        Self {
+    /// Until its install runs, all that is known of a new app is that the plan found it missing.
+    /// `is_new` tells which installs are of such an app.
+    pub(crate) fn begin(plan: &Plan, is_new: impl Fn(&Change) -> bool) -> Self {
+        let mut report = Self {
             problems: plan.problems.clone(),
             ..Self::default()
+        };
+        for change in plan.changes.iter().filter(|change| is_new(change)) {
+            let apps = &mut report.apps;
+            apps.set(change.manager, &change.name, Fate::Absent);
         }
+        report
     }
 
     pub(crate) fn problem(&mut self, manager: Manager, name: &str, error: &anyhow::Error) {
@@ -396,7 +439,7 @@ mod tests {
 
     #[test]
     fn only_apps_that_were_not_there_and_came_from_nix_win_are_ours() {
-        use Fate::{Added, AddedBeside, MaybeAdded, MaybeRemoved, Removed, Unread};
+        use Fate::{Absent, Added, AddedBeside, MaybeAdded, MaybeRemoved, Removed, Unread};
         let record = |apps: &[(&str, Fate)]| {
             let apps = apps.iter().map(|(name, fate)| (name.to_string(), *fate));
             AppRecord(BTreeMap::from([(Manager::Npm, apps.collect())]))
@@ -412,6 +455,8 @@ mod tests {
                 ("done-later", MaybeAdded),
                 ("was-there", MaybeRemoved),
                 ("unread", Unread),
+                ("failed", Absent),
+                ("lost", Added),
             ]),
             record(&[
                 ("back", Added),
@@ -420,13 +465,15 @@ mod tests {
                 ("done-later", Added),
                 ("was-there", Added),
                 ("unread", Added),
+                ("failed", Added),
+                ("lost", Absent),
             ]),
             record(&[("more", Added), ("beside", AddedBeside)]),
         ];
         let kept = serde_json::to_string(&records).unwrap();
         let records: Vec<AppRecord> = serde_json::from_str(&kept).unwrap();
         let since = AppRecord::since(&records, Manager::Npm);
-        assert_eq!(since.ours, ["done-later", "more", "new"]);
+        assert_eq!(since.ours, ["done-later", "failed", "more", "new"]);
         assert!(
             since
                 .left

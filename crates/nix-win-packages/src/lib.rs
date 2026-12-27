@@ -14,6 +14,8 @@ pub mod scoop;
 pub mod winget;
 
 #[cfg(test)]
+mod ownership;
+#[cfg(test)]
 mod testing;
 
 pub use plan::{Action, Activation, AppRecord, Change, Manager, Plan, Problem, Report, Since};

@@ -302,6 +302,17 @@ fn wanted_version(change: &Change) -> Result<Option<&str>> {
     }
 }
 
+impl Observed {
+    /// Whether a package is there. `None` when the list may lack it.
+    fn has(&self, name: &str) -> Option<bool> {
+        if self.packages.iter().any(|package| package.name == name) {
+            return Some(true);
+        }
+        let is_missing = self.missing.iter().any(|missing| missing == name);
+        (is_missing || self.incomplete.is_none()).then_some(false)
+    }
+}
+
 fn expect_changed(change: &Change, now: &Observed) -> Result<()> {
     let installed = now.packages.iter().find(|p| p.name == change.name);
     let version = installed.map(|p| p.version.as_deref());
@@ -386,36 +397,24 @@ impl Npm<'_> {
     }
 
     /// Carry out a plan, and `say` each change before it starts. One package that fails doesn't stop the
-    /// others. npm's list is read again at the end, and a package that is not as the plan wants it there
+    /// others. npm's list is read again after each, and a package that is not as the plan wants it there
     /// is a problem.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
-        let mut report = Report::begin(plan);
-        let changes: Vec<_> = plan.changes.iter().filter(|c| c.is_change()).collect();
-        if changes.is_empty() {
-            return report;
-        }
-        // A package can come by hand after the plan was made.
-        let before = self.read().unwrap_or_default();
-        let is_listed = |observed: &Observed, change: &Change| {
-            observed.packages.iter().any(|p| p.name == change.name)
-        };
-        let results: Vec<_> = changes
-            .into_iter()
-            .map(|change| {
-                say(&change.to_string());
-                (change, self.apply_one(change))
-            })
-            .collect();
-        let now = self.read();
-        for (change, result) in results {
-            let is_there = match &now {
-                Ok(now) if is_listed(now, change) => Some(true),
-                Ok(now) if now.incomplete.is_none() => Some(false),
-                _ => None,
-            };
-            let is_install = matches!(change.action, Action::Install { .. });
-            let was_there = !is_install || is_listed(&before, change);
-            report.apps.note(change, was_there, is_there);
+        let mut report = Report::begin(plan, Change::is_install);
+        for change in plan.changes.iter().filter(|change| change.is_change()) {
+            say(&change.to_string());
+            let name = change.name.as_str();
+            let has = |observed: &Result<Observed>| observed.as_ref().ok()?.has(name);
+            // It can have come by hand after the plan was made.
+            let was_there = change.is_install().then(|| has(&self.read())).flatten();
+            let result = self.apply_one(change);
+            let now = self.read();
+            if change.is_install() {
+                let apps = &mut report.apps;
+                apps.note_installed(NPM, name, was_there, has(&now));
+            } else {
+                report.apps.note_changed(NPM, name, has(&now));
+            }
             let result = result.and_then(|()| match &now {
                 Ok(now) => expect_changed(change, now),
                 Err(error) => bail!("npm said it worked, but can't confirm it: {error:#}"),
@@ -687,8 +686,11 @@ mod tests {
             [
                 "npm ls -g --depth=0 --json",
                 "npm install -g bad@1.0.0 --no-fund --no-audit",
+                "npm ls -g --depth=0 --json",
                 "npm install -g @openai/codex@0.181.0 --no-fund --no-audit",
+                "npm ls -g --depth=0 --json",
                 "npm uninstall -g newer --no-fund --no-audit",
+                "npm ls -g --depth=0 --json",
                 "npm uninstall -g extra --no-fund --no-audit",
                 "npm ls -g --depth=0 --json",
             ]
@@ -703,9 +705,6 @@ mod tests {
     #[test]
     fn the_record_has_every_package_that_came_or_went() {
         let wanted = ["came", "odd", "bad", "by-hand"].map(|name| (name, "1.0.0"));
-        let before = r#"{"dependencies":{"by-hand":{"version":"1.0.0"}}}"#;
-        let now = r#"{"dependencies":{"came":{"version":"1.0.0"},"odd":{"version":"0.9.0"},
-                      "by-hand":{"version":"1.0.0"},"extra":{"version":"1.0.0"}}}"#;
         let observed = Observed {
             packages: ["gone", "extra"]
                 .map(|name| Installed {
@@ -717,27 +716,50 @@ mod tests {
             ..Observed::default()
         };
         let plan = compare(&desired(&wanted, Cleanup::Uninstall), &observed).unwrap();
-        let record = |list: Output| {
-            let is_after = std::cell::Cell::new(false);
-            let runner = Fake::new(move |cmd| match cmd.args[2].as_str() {
-                "--depth=0" if !is_after.replace(true) => ok(before),
-                "--depth=0" => list.clone(),
-                "bad@1.0.0" | "extra" => exit(1, "npm error"),
-                _ => ok(""),
+        let record = |stays_readable: bool| {
+            let ran = std::cell::RefCell::new(Vec::new());
+            let runner = Fake::new(move |cmd| {
+                let has_run = |name: &str| ran.borrow().iter().any(|ran| ran == name);
+                match cmd.args[2].as_str() {
+                    "--depth=0" if !stays_readable && !ran.borrow().is_empty() => {
+                        exit(1, "offline")
+                    }
+                    "--depth=0" => {
+                        let mut list = serde_json::json!({ "by-hand": { "version": "1.0.0" } });
+                        if has_run("came@1.0.0") {
+                            list["came"] = serde_json::json!({ "version": "1.0.0" });
+                        }
+                        if has_run("odd@1.0.0") {
+                            list["odd"] = serde_json::json!({ "version": "0.9.0" });
+                        }
+                        list["extra"] = serde_json::json!({ "version": "1.0.0" });
+                        ok(&serde_json::json!({ "dependencies": list }).to_string())
+                    }
+                    package => {
+                        ran.borrow_mut().push(package.to_string());
+                        exit(
+                            i32::from(["bad@1.0.0", "extra"].contains(&package)),
+                            "npm error",
+                        )
+                    }
+                }
             });
             let report = npm(&runner).apply(&plan, &|_| {});
             assert!(report.outcome().is_err());
             serde_json::to_value(report.apps).unwrap()
         };
         assert_eq!(
-            record(ok(now)),
-            serde_json::json!({ "npm": { "came": "added", "odd": "added", "gone": "removed" } })
+            record(true),
+            serde_json::json!({ "npm": {
+                "came": "added", "odd": "added", "bad": "absent", "by-hand": "unread",
+                "gone": "removed",
+            } })
         );
         assert_eq!(
-            record(exit(1, "offline")),
+            record(false),
             serde_json::json!({ "npm": {
-                "came": "maybeAdded", "odd": "maybeAdded", "bad": "maybeAdded",
-                "gone": "maybeRemoved", "extra": "maybeRemoved", "by-hand": "maybeRemoved",
+                "came": "maybeAdded", "odd": "unread", "bad": "unread", "by-hand": "unread",
+                "gone": "maybeRemoved", "extra": "maybeRemoved",
             } })
         );
     }
