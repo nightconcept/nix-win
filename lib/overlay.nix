@@ -3,18 +3,34 @@ let
   isWindowsPath =
     x: prev.isStringLike x && builtins.match "[A-Za-z]:[/\\\\].*" (toString x) != null;
 
-  isActive =
+  # What is left of a definition without `mkIf`, `mkMerge`, `mkForce` and `mkOrder`.
+  activeParts =
     value:
     if !(prev.isAttrs value) then
-      true
+      [ value ]
     else
       {
-        "if" = value.condition && isActive value.content;
-        merge = prev.any isActive value.contents;
-        override = isActive value.content;
-        order = isActive value.content;
+        "if" = prev.optionals value.condition (activeParts value.content);
+        merge = prev.concatMap activeParts value.contents;
+        override = activeParts value.content;
+        order = activeParts value.content;
       }
-      .${value._type or ""} or true;
+      .${value._type or ""} or [ value ];
+
+  setsSomething =
+    value:
+    prev.any (
+      part:
+      !(prev.isAttrs part)
+      || part == { }
+      || prev.isDerivation part
+      || prev.any setsSomething (prev.attrValues part)
+    ) (activeParts value);
+
+  # win-rebuild shows the last option an error was found under, and the module system names the
+  # option that holds the plan.
+  inOption =
+    path: builtins.addErrorContext "while evaluating the option `${prev.showOption path}':";
 
   # `home-manager.users.me = ./home.nix` gives a submodule a path.
   takesPaths =
@@ -40,8 +56,6 @@ in
   };
 
   nixWin = {
-    # One entry of the plan. `option` is the path of the option that set it. The plan format is in
-    # docs/architecture.md, and each kind has its applier in crates/nix-win-core/src/kinds.
     entry =
       {
         kind,
@@ -53,18 +67,17 @@ in
         inherit
           kind
           option
-          value
           needsAdmin
           ;
+        value = inOption option (builtins.deepSeq value value);
       };
 
-    # The definitions of an option made by files below none of the given folders.
     definitionsOutside =
       folders: option:
       prev.filter (
         def: !(prev.any (folder: prev.hasPrefix "${folder}/" (toString def.file)) folders)
       ) option.definitionsWithLocations;
 
-    inherit isActive;
+    inherit activeParts inOption setsSomething;
   };
 }

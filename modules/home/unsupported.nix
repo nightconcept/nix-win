@@ -11,18 +11,41 @@ let
   own = lib.nixWin.definitionsOutside [ nix-win.home-manager ];
 
   activeNames =
-    names: definitions:
+    isActive: names: definitions:
     lib.unique (
       lib.concatMap (
-        def: lib.filter (name: names ? ${name} && lib.nixWin.isActive def.value.${name}) (lib.attrNames def.value)
+        def: lib.filter (name: names ? ${name} && isActive def.value.${name}) (lib.attrNames def.value)
       ) definitions
     );
-  ownActivation = activeNames config.home.activation (own options.home.activation);
+  ownActivation = activeNames (script: lib.nixWin.activeParts script != [ ]) config.home.activation (
+    own options.home.activation
+  );
   skippedActivation = lib.subtractLists ownActivation (lib.attrNames config.home.activation);
 
   leaves = path: tree: if lib.isOption tree then [ { inherit path; option = tree; } ] else
     lib.concatLists (lib.mapAttrsToList (name: leaves (path ++ [ name ])) tree);
-  ownLeaves = path: tree: lib.filter (leaf: own leaf.option != [ ]) (leaves path tree);
+  ownLeaves =
+    path: tree:
+    lib.concatMap (
+      leaf:
+      let
+        definitions = own leaf.option;
+      in
+      if definitions == [ ] then
+        [ ]
+      else if lib.all (def: lib.isAttrs def.value) definitions then
+        map (name: leaf.path ++ [ name ]) (
+          activeNames lib.nixWin.setsSomething leaf.option.value definitions
+        )
+      else
+        [ leaf.path ]
+    ) (leaves path tree);
+
+  ownBash = lib.filter (name: lib.any (def: def.value != "") (own options.home.${name})) [
+    "sessionVariablesExtra"
+    "extraBuilderCommands"
+    "extraProfileCommands"
+  ];
 
   # Evaluating the default of `systemctlPath` takes seconds, and it configures nothing by itself.
   userUnits = lib.removeAttrs options.systemd.user [ "systemctlPath" ];
@@ -37,7 +60,8 @@ in
       map (
         name: "home.activation.${name} is Bash, which nix-win never runs; use windows.activation.${name} (PowerShell)"
       ) ownActivation
-      ++ map (leaf: "${lib.showOption leaf.path} has no counterpart on Windows; set it only on other systems") (
+      ++ map (name: "home.${name} is Bash, which nix-win never runs") ownBash
+      ++ map (path: "${lib.showOption path} has no counterpart on Windows; set it only on other systems") (
         ownLeaves [ "systemd" "user" ] userUnits ++ ownLeaves [ "launchd" ] options.launchd
       );
 

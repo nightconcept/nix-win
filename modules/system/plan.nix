@@ -12,6 +12,19 @@ let
       option = lib.showOption (prefix ++ entry.option);
     });
 
+  plain = path: lib.toLower (lib.removeSuffix "/" (lib.replaceStrings [ "\\" ] [ "/" ] (toString path)));
+  otherHomes = lib.concatLists (
+    lib.mapAttrsToList (
+      name: home:
+      let
+        profile = config.users.users.${name}.home;
+        given = home.home.homeDirectory;
+      in
+      lib.optional (plain given != plain profile)
+        "home-manager.users.${name}.home.homeDirectory is ${toString given}, but the profile is ${profile}; set users.users.${name}.home instead"
+    ) users
+  );
+
   failed = map (check: check.message) (lib.filter (check: !check.assertion) config.assertions);
 in
 {
@@ -76,6 +89,7 @@ in
         ++ lib.concatMap (home: home.nix-win.plan.notes) (lib.attrValues users);
       errors =
         failed
+        ++ otherHomes
         ++ config.nix-win.plan.errors
         ++ lib.concatMap (home: home.nix-win.plan.errors) (lib.attrValues users);
     };

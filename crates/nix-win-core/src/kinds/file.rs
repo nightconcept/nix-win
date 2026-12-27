@@ -104,6 +104,12 @@ impl FileApplier {
                 .map(|item| Ok(item?.path()))
                 .collect::<Result<_>>()?;
             inner.sort();
+            if inner.is_empty() {
+                prepare.notes.push(format!(
+                    "{}: the folder {path} is empty, so it isn't made",
+                    entry.option
+                ));
+            }
             for item in inner {
                 let name = item.file_name().and_then(|name| name.to_str());
                 let name = name.with_context(|| format!("{} isn't text", item.display()))?;
@@ -311,6 +317,12 @@ mod tests {
             .collect();
         assert_eq!(targets, ["t/a", "t/sub/b"]);
         assert!(prepare.files.values().any(|bytes| bytes == &[0, 255]));
+        assert_eq!(prepare.notes, Vec::<String>::new());
+
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        let contents = json!({ "source": dir.path() });
+        let (_, prepare) = prepared(json!({ "path": "t", "contents": contents })).unwrap();
+        assert!(prepare.notes[0].contains("home.file.x: the folder t/empty"));
 
         let missing = json!({ "path": "t", "contents": { "source": dir.path().join("no") } });
         assert!(prepared(missing).is_err());

@@ -6,6 +6,7 @@
   ...
 }:
 let
+  isSet = name: value: lib.nixWin.inOption [ "home" "sessionVariables" name ] (value != null);
   # Home Manager fills PATH from `home.sessionPath`.
   searchVariables = lib.filterAttrs (
     name: folders: name != "PATH" && folders != [ ]
@@ -27,7 +28,7 @@ in
             value = toString value;
           };
         }
-      ) (lib.filterAttrs (_: value: value != null) config.home.sessionVariables)
+      ) (lib.filterAttrs isSet config.home.sessionVariables)
       ++ map (
         entry:
         lib.nixWin.entry {

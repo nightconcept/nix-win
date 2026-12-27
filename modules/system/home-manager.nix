@@ -8,11 +8,9 @@ let
   inherit (lib) mkOption types;
 in
 {
-  # The part Home Manager's NixOS and nix-darwin modules share.
   imports = [ "${nix-win.home-manager}/nixos/common.nix" ];
 
   options = {
-    # Home Manager's shared part reads and sets these.
     nix.enable = mkOption {
       type = types.bool;
       default = false;

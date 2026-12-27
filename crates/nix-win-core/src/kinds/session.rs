@@ -54,6 +54,15 @@ fn without_shell(value: &str, home: &str) -> Result<String> {
     Ok(out)
 }
 
+fn check_not_in_store(value: &str) -> Result<()> {
+    if value.replace('\\', "/").contains("/nix/store/") {
+        bail!(
+            "'{value}' is in /nix/store, which this PC doesn't have; use the program's name or its path on Windows"
+        );
+    }
+    Ok(())
+}
+
 fn names_variable(text: &str) -> bool {
     let parts: Vec<&str> = text.split('%').collect();
     let is_name = |name: &&str| {
@@ -80,6 +89,7 @@ impl Applier for VariableApplier {
             bail!("use home.sessionPath for the Path");
         }
         let value = without_shell(text(&entry, "value")?, prepare.home()?)?;
+        check_not_in_store(&value)?;
         let expand = names_variable(&value);
         entry.value = json!({ "name": name, "value": value, "expand": expand });
         Ok(vec![entry])
@@ -121,6 +131,7 @@ impl Applier for PathEntryApplier {
     fn prepare(&self, mut entry: Entry, prepare: &mut Prepare) -> Result<Vec<Entry>> {
         let given = text(&entry, "entry")?;
         let folder = without_shell(given, prepare.home()?)?.replace('/', "\\");
+        check_not_in_store(&folder)?;
         let has_drive = folder.as_bytes().get(1..3) == Some(br":\");
         if !has_drive && !folder.starts_with(r"\\") && !folder.starts_with('%') {
             bail!("'{given}' isn't a full Windows path");
@@ -176,6 +187,34 @@ mod tests {
             let err = fill(text).unwrap_err().to_string();
             assert!(err.contains("needs a shell"), "{text}: {err}");
         }
+    }
+
+    #[test]
+    fn a_path_in_the_store_is_refused() {
+        let refusal = |applier: &dyn Applier, value: Value| {
+            let entry = Entry {
+                kind: applier.kind().into(),
+                level: crate::plan::Level::Home,
+                option: "o".into(),
+                needs_admin: false,
+                value,
+            };
+            let mut prepare = Prepare::new(Some("C:/Users/u".into()));
+            applier
+                .prepare(entry, &mut prepare)
+                .unwrap_err()
+                .to_string()
+        };
+        for value in [
+            "/nix/store/abc-less/bin/less",
+            "|/nix/store/abc-x/bin/x %s",
+            r"C:\nix\store\abc-x\x",
+        ] {
+            let value = json!({ "name": "PAGER", "value": value });
+            assert!(refusal(&VariableApplier, value).contains("is in /nix/store"));
+        }
+        let entry = json!({ "entry": "C:/nix/store/abc-less/bin" });
+        assert!(refusal(&PathEntryApplier, entry).contains("is in /nix/store"));
     }
 
     #[test]

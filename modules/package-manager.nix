@@ -16,33 +16,39 @@ in
     };
   };
 
-  # One entry for the manager itself, which cleanup needs, and one for each app.
-  entries =
+  plan =
     {
       cfg,
       list,
       settings ? { },
     }:
-    lib.optionals cfg.enable (
-      [
-        (lib.nixWin.entry {
-          kind = manager;
-          option = [ manager "enable" ];
-          value = {
-            settings = {
-              inherit (cfg.onActivation) cleanup;
-            }
-            // settings;
-          };
-        })
-      ]
-      ++ map (
-        app:
-        lib.nixWin.entry {
-          kind = manager;
-          option = [ manager list ];
-          value = { inherit app; };
-        }
-      ) cfg.${list}
-    );
+    {
+      entries = lib.optionals cfg.enable (
+        [
+          # Cleanup has work to do even when no app is declared.
+          (lib.nixWin.entry {
+            kind = manager;
+            option = [ manager "enable" ];
+            value = {
+              settings = {
+                inherit (cfg.onActivation) cleanup;
+              }
+              // settings;
+            };
+          })
+        ]
+        ++ map (
+          app:
+          lib.nixWin.entry {
+            kind = manager;
+            option = [ manager list ];
+            value = { inherit app; };
+          }
+        ) cfg.${list}
+      );
+
+      notes = lib.optional (
+        !cfg.enable && cfg.${list} != [ ]
+      ) "${manager}.${list} does nothing, since ${manager}.enable is false";
+    };
 }

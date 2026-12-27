@@ -15,7 +15,7 @@ in
     };
   };
 
-  config.nix-win.plan.entries = manager.entries {
+  config.nix-win.plan = manager.plan {
     cfg = config.winget;
     list = "packages";
   };

@@ -26,7 +26,10 @@ fn succeeded(output: &Output) -> String {
 }
 
 fn plan_of(flake: &str) -> Value {
-    let path = succeeded(&win_rebuild("build", flake));
+    plan_at(&succeeded(&win_rebuild("build", flake)))
+}
+
+fn plan_at(path: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path.trim()).unwrap()).unwrap()
 }
 
@@ -120,15 +123,41 @@ fn every_source_of_a_file_is_read() {
             "a.toml".source = (pkgs.formats.toml { }).generate "a.toml" { b.c = "é"; };
             "a.ini".source = (pkgs.formats.ini { }).generate "a.ini" { b.c = 1; };
           };
+          home.file.".run" = { text = "x"; executable = true; };
+          home.file.".shell".source = pkgs.writeShellScript "shell" "echo hi";
+          home.file.".checked".source =
+            (lib.hm.generators.mkDAGOrderedTomlFormat { inherit pkgs; schema = "/s.json"; }).generate "c" { a = 1; };
           home.sessionPath = [ "$HOME/bin" ];
           home.activation.off = lib.mkIf false (lib.hm.dag.entryAnywhere "x");
+          systemd.user.services.off = lib.mkIf false { Unit.Description = "x"; };
+          systemd.user.timers = lib.mkMerge [ (lib.mkIf false { off.Unit.Description = "x"; }) ];
+          launchd.agents.off = { enable = lib.mkIf false true; config = lib.mkIf false { }; };
+          home.sessionVariablesExtra = lib.mkIf false "x";
+          xresources.properties.a = 1;
         }
         "#,
     );
-    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    std::fs::create_dir_all(dir.path().join("folder/empty")).unwrap();
     std::fs::write(dir.path().join("folder/raw"), "a\r\nb").unwrap();
-    let plan = plan_of(&flake);
+    let system = std::fs::read_to_string(dir.path().join("flake.nix")).unwrap();
+    let version = "system.stateVersion = 1;";
+    let system = system.replace(version, &format!("{version} scoop.apps = [ \"main/x\" ];"));
+    std::fs::write(dir.path().join("flake.nix"), system).unwrap();
+
+    let output = win_rebuild("build", &flake);
+    let notes = String::from_utf8_lossy(&output.stderr);
+    for part in [
+        "home.file.\".run\".executable does nothing",
+        "the folder folder/empty is empty",
+        "scoop.apps does nothing, since scoop.enable is false",
+        "home.file.\"C:/Users/example/.Xresources\".onChange is Bash, so it doesn't run",
+    ] {
+        assert!(notes.contains(part), "{part} in {notes}");
+    }
+    let plan = plan_at(&succeeded(&output));
     let text = |path| value_of(&plan, "path", path)["text"].as_str().unwrap();
+    assert!(text(".shell").ends_with("\necho hi\n"));
+    assert_eq!(text(".checked"), "a = 1\n");
     assert_eq!(
         text(".config/a.json"),
         "{\n  \"b\": [\n    1,\n    null\n  ]\n}\n"
@@ -154,8 +183,24 @@ fn what_windows_cannot_have_stops_the_build() {
         {
           home.stateVersion = "26.11";
           home.file.".built".source = pkgs.runCommand "built" { } "echo > $out";
+          home.file.".input".source = pkgs.runCommand "input" { text = "lower"; } "echo $text | tr a-z A-Z > $out";
+          home.file.".check".source = pkgs.writeTextFile { name = "check"; text = "x"; checkPhase = "sed -i s/x/y/ $target"; };
+          home.file.".more".source = (pkgs.writeText "more" "x").overrideAttrs (old: { buildCommand = old.buildCommand + "echo y >> $target"; });
+          home.file.".hook".source = (pkgs.writeText "hook" "x").overrideAttrs { postHook = "text=y"; };
+          home.file.".both" = { text = "x"; source = pkgs.runCommand "both" { } "echo y > $out"; };
+          home.file.".toml".source =
+            ((lib.hm.generators.mkDAGOrderedTomlFormat { inherit pkgs; }).generate "c" { a = 1; }).overrideAttrs
+              (old: { buildCommand = old.buildCommand + "check-jsonschema x; echo b >> $out"; });
+          home.file.".mine" = lib.mkIf true { text = "x"; onChange = lib.mkForce "echo x"; };
+          xdg.configFile."mine" = { text = "x"; onChange = "echo x"; };
+          home.sessionVariablesExtra = "export A=1";
+          home.extraBuilderCommands = "echo x";
+          home.homeDirectory = lib.mkForce "C:/Users/other";
+          home.sessionVariables.PAGER = "${pkgs.less}/bin/less";
           home.activation.mine = lib.hm.dag.entryAnywhere "x";
           systemd.user.services.mine.Unit.Description = "x";
+          systemd.user.services.off = lib.mkIf false { Unit.Description = "x"; };
+          systemd.user.startServices = false;
           launchd.agents.mine.enable = true;
           startup.mine.command = "x";
         }
@@ -166,11 +211,25 @@ fn what_windows_cannot_have_stops_the_build() {
     let text = String::from_utf8(output.stderr).unwrap();
     for part in [
         "home.file.\".built\" is made by a build",
+        "home.file.\".input\" is made by a build",
+        "home.file.\".check\" is made by a build",
+        "home.file.\".more\" is made by a build",
+        "home.file.\".hook\" is made by a build",
+        "home.file.\".both\" is made by a build",
+        "home.file.\".toml\" is made by a build",
+        "home.file.\".mine\".onChange is Bash",
+        "xdg.configFile.mine.onChange is Bash",
+        "home.sessionVariablesExtra is Bash",
+        "home.extraBuilderCommands is Bash",
+        "home.homeDirectory is C:/Users/other, but the profile is C:/Users/example",
+        "home.sessionVariables.PAGER: '/nix/store/",
         "use windows.activation.mine",
-        "systemd.user.services has no counterpart",
-        "launchd.agents has no counterpart",
+        "systemd.user.services.mine has no counterpart",
+        "systemd.user.startServices has no counterpart",
+        "launchd.agents.mine has no counterpart",
         "startup.mine: not implemented yet",
     ] {
         assert!(text.contains(part), "{part} in {text}");
     }
+    assert!(!text.contains("services.off"), "{text}");
 }
