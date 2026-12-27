@@ -465,6 +465,59 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
     assert!(serve_raw(&bench, &json!({ "version": 1, "operations": [good] })).is_ok());
 }
 
+// Whether a plan is refused before the service operation that comes first in it.
+fn assert_refuses_all(bench: &Bench, operation: Operation, pc: Pc, why: &str) {
+    let fake = &bench.process.fake;
+    let first = applying(&fake.pc(), service("a"));
+    let before = fake.world().clone();
+    let plan = json!({ "version": 1, "operations": [first, operation] });
+    let refused = serve_raw_with(bench, &plan, pc).unwrap_err().to_string();
+    assert!(refused.contains("refused the plan"), "{refused}");
+    assert!(refused.contains(why), "{refused}");
+    assert_eq!(*fake.world(), before, "{refused}");
+}
+
+#[test]
+fn a_recorded_task_that_is_not_complete_refuses_the_whole_plan() {
+    let bench = bench();
+    let pc = bench.process.fake.pc();
+    let create = json!({ "program": "a.exe", "triggers": [{ "type": "logon" }] });
+    let value = json!({ "path": "\\T", "create": create });
+    let task = apply("scheduledTask", value);
+    let mut record = task.record(&pc, None).unwrap();
+    task.apply(&pc, &mut record).unwrap();
+    let whole = task.read(&pc).unwrap();
+    let xml = whole["task"]["ownXml"].as_str().unwrap();
+    let source = "<RegistrationInfo><Source>nix-win</Source></RegistrationInfo>";
+    assert!(xml.contains(source), "{xml}");
+    let element = |name: &str| {
+        let start = xml.find(&format!("<{name}")).unwrap();
+        let end = xml.find(&format!("</{name}>")).unwrap() + name.len() + 3;
+        &xml[start..end]
+    };
+    let mut bad = vec![
+        source.to_string(),
+        format!("<Task>{source}</Task>"),
+        xml[..xml.len() - 8].to_string(),
+        xml.replace("</Task>", ""),
+        xml.replace("a.exe", " "),
+    ];
+    for part in ["Triggers", "Principals", "Settings", "Actions", "Command"] {
+        bad.push(xml.replace(element(part), ""));
+    }
+    for bad in bad {
+        let mut state = whole.clone();
+        state["task"]["ownXml"] = json!(bad);
+        for undo in [
+            undoing(&task, state.clone(), whole.clone()),
+            undoing(&task, whole.clone(), state),
+        ] {
+            assert_refuses_all(&bench, undo, bench.process.fake.pc(), "recorded state");
+        }
+    }
+    check(&undoing(&task, whole.clone(), whole)).unwrap();
+}
+
 #[test]
 fn undoing_a_script_says_that_nothing_goes_back() {
     let bench = bench();

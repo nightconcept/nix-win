@@ -203,6 +203,64 @@ pub fn is_ours(xml: &str) -> bool {
     element(xml, "RegistrationInfo").and_then(|info| element(info, "Source")) == Some(SOURCE)
 }
 
+// The path of each element, such as `Task/Actions/Exec`. `None` for text that is no whole XML.
+fn element_paths(xml: &str) -> Option<Vec<String>> {
+    let (mut open, mut found): (Vec<&str>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut rest = xml.trim();
+    while !rest.is_empty() {
+        let start = rest.find('<')?;
+        let outside = open.is_empty() && !rest[..start].trim().is_empty();
+        let tag = &rest[start + 1..];
+        let end = if tag.starts_with("!--") { "-->" } else { ">" };
+        let length = tag.find(end)?;
+        rest = &tag[length + end.len()..];
+        let tag = &tag[..length];
+        if outside {
+            return None;
+        } else if tag.starts_with(['?', '!']) {
+            continue;
+        } else if let Some(name) = tag.strip_prefix('/') {
+            if open.pop()? != name.trim_end() {
+                return None;
+            }
+            continue;
+        }
+        if open.is_empty() && !found.is_empty() {
+            return None;
+        }
+        let name = tag.trim_end_matches('/').split_whitespace().next()?;
+        open.push(name);
+        found.push(open.join("/"));
+        if tag.ends_with('/') {
+            open.pop();
+        }
+    }
+    open.is_empty().then_some(found)
+}
+
+/// Whether the XML is a whole task of ours, that the Task Scheduler can make again.
+pub fn is_complete(xml: &str) -> bool {
+    let Some(paths) = element_paths(xml) else {
+        return false;
+    };
+    let has = |path: &str| paths.iter().any(|found| found == path);
+    let program = element(xml, "Exec").and_then(|exec| element(exec, "Command"));
+    // Someone may have given a task of ours another action than a program.
+    let others = ["ComHandler", "SendEmail", "ShowMessage"];
+    let acts = has("Task/Actions/Exec/Command")
+        && program.is_some_and(|program| !program.trim().is_empty())
+        || others
+            .iter()
+            .any(|kind| has(&format!("Task/Actions/{kind}")));
+    let parts = [
+        "RegistrationInfo/Source",
+        "Triggers",
+        "Principals",
+        "Settings",
+    ];
+    is_ours(xml) && acts && parts.iter().all(|part| has(&format!("Task/{part}")))
+}
+
 impl TaskDefinition {
     pub fn validate(&self) -> Result<()> {
         if self.program.trim().is_empty() {

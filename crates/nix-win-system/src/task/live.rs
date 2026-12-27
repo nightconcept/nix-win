@@ -193,6 +193,7 @@ mod tests {
                 "</StartBoundary>",
                 "</StartBoundary><EndBoundary>2027-01-01T00:00:00</EndBoundary>",
             );
+            assert!(super::super::is_complete(&ours) && super::super::is_complete(&theirs));
             if by_hand != theirs {
                 assert_eq!(TaskDefinition::from_xml(&by_hand), None);
             }

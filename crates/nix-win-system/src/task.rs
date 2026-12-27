@@ -4,8 +4,8 @@ mod live;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use definition::is_ours;
 pub use definition::{Day, RunLevel, TaskDefinition, Trigger};
+use definition::{is_complete, is_ours};
 pub use live::LiveTasks;
 
 use crate::Pc;
@@ -170,14 +170,15 @@ impl Kind for ScheduledTask {
     fn check_state(&self, recorded: &TaskState) -> Result<()> {
         let path = self.path.to_lowercase();
         let folders: Vec<&str> = folders(&path).collect();
+        let own = recorded
+            .task
+            .as_ref()
+            .and_then(|task| task.own_xml.as_ref());
         if !recorded
             .missing_folders
             .iter()
             .all(|folder| folders.contains(&folder.to_lowercase().as_str()))
-            || recorded
-                .task
-                .as_ref()
-                .is_some_and(|task| task.own_xml.as_ref().is_some_and(|xml| !is_ours(xml)))
+            || own.is_some_and(|xml| !is_complete(xml))
         {
             bail!("the recorded state isn't that of the task {}", self.path);
         }
