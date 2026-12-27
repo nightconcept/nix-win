@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use crate::redact::clean;
 use crate::run::{check, run, run_ok};
-use crate::{Action, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version};
+use crate::{
+    Action, AppRecord, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version,
+};
 
 const NPM: Manager = Manager::Npm;
 
@@ -113,6 +115,11 @@ fn same_version(a: &str, b: &str) -> bool {
 }
 
 impl Desired {
+    /// The record to keep when npm can only be read during the run.
+    pub fn expected_unread(&self) -> AppRecord {
+        AppRecord::unread(NPM, self.packages.iter().map(|package| &package.name))
+    }
+
     /// Refuse malformed names and versions that are not exact.
     pub fn validate(&self) -> Result<()> {
         clean(self.check())

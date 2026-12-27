@@ -567,13 +567,13 @@ fn npm_comes_with(node: &str) {
     let changes = pc.compare(&with_node, Goal::Switch);
     assert_eq!(problems(&changes), [""; 0]);
     let lines = changes.lines();
-    assert!(
-        lines.contains(&"npm: install t3 2.0.0".to_string()),
-        "{lines:?}"
-    );
-    assert!(lines.last().unwrap().contains("Scoop has installed Node"));
+    let last = lines.last().unwrap();
+    assert!(last.ends_with("until Scoop has installed Node; then it will have t3 2.0.0"));
 
-    assert_eq!(changes.expected(), record(&[("scoop", node, "maybeAdded")]));
+    assert_eq!(
+        changes.expected(),
+        record(&[("scoop", node, "maybeAdded"), ("npm", "t3", "unread")])
+    );
     let (record, result) = pc.with(|packages| packages.apply(&changes, &|_| {}));
     assert!(result.is_err());
     // It turns out that t3 was there already.
@@ -591,6 +591,34 @@ fn npm_comes_with(node: &str) {
     let changes = Pc::new(&[]).compare(&npm, Goal::Switch);
     assert_eq!(changes.lines(), [""; 0]);
     assert!(problems(&changes)[0].contains("npm isn't on this PC"));
+}
+
+#[test]
+fn an_npm_that_is_not_here_yet_is_unknown_and_not_empty() {
+    let pc = Pc::new(&[]);
+    let mut settings = npm_settings(None);
+    settings.value["settings"]["cleanup"] = "uninstall".into();
+    let npm = [settings, npm_app("t3", Some("2.0.0"))];
+    let lines = |apps: &[&str]| {
+        let entries = [pc.scoop("none", apps), npm.to_vec()].concat();
+        let changes = pc.compare(&entries, Goal::Switch);
+        let mut lines = changes.lines();
+        lines.retain(|line| line.starts_with("npm"));
+        (lines, problems(&changes))
+    };
+    let (told, none) = lines(&["main/nodejs"]);
+    assert_eq!(none, [""; 0]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("unknown until Scoop has installed Node"));
+    assert!(
+        told[0].contains("t3") && told[0].contains("remove"),
+        "{told:?}"
+    );
+
+    // Node is declared, but the bucket doesn't have it.
+    let (told, problems) = lines(&["main/nodejs-lts"]);
+    assert_eq!(told, [""; 0]);
+    assert!(problems.concat().contains("npm isn't on this PC"));
 }
 
 fn evaluated(entries: &[Entry]) -> Value {

@@ -74,7 +74,7 @@ pub struct Changes {
     private_hosts: Vec<scoop::PrivateHost>,
     winget: Option<winget::Plan>,
     npm: Option<npm::Plan>,
-    /// Scoop has to install npm first.
+    /// Scoop has to install npm first, so what is there and what would change is unknown.
     npm_later: Option<npm::Desired>,
     /// Managers that can't be read, so nothing of theirs is changed.
     unread: Vec<Problem>,
@@ -93,15 +93,15 @@ impl Changes {
     }
 
     /// What to keep with the generation while `apply` runs. The record that `apply` gives replaces it. It
-    /// has nothing of a manager that can only be read during `apply`.
+    /// has the changes as planned only, so a rollback leaves those apps and names them.
     pub fn expected(&self) -> AppRecord {
         let mut record = AppRecord::default();
         let scoop = self.scoop.as_ref().map(scoop::Plan::expected);
         let winget = self.winget.as_ref().map(|plan| plan.expected());
-        // What an npm that isn't here yet will find is unknown.
-        let npm = self.npm.as_ref().filter(|_| self.npm_later.is_none());
-        let npm = npm.map(|plan| plan.expected());
-        for apps in [scoop, winget, npm].into_iter().flatten() {
+        let npm = self.npm.as_ref().map(|plan| plan.expected());
+        let npm_later = self.npm_later.as_ref();
+        let npm_later = npm_later.map(npm::Desired::expected_unread);
+        for apps in [scoop, winget, npm, npm_later].into_iter().flatten() {
             record.merge(apps);
         }
         record
@@ -133,10 +133,31 @@ impl Changes {
                 }
             }
         }
-        if self.npm_later.is_some() {
-            lines.push("npm: leave npm: it isn't here until Scoop has installed Node".into());
+        if let Some(desired) = &self.npm_later {
+            let packages = desired.packages.iter();
+            let packages = packages.map(|package| format!("{} {}", package.name, package.version));
+            let packages: Vec<_> = packages.collect();
+            let mut line = "npm: leave all packages: what is installed is unknown until Scoop has \
+                            installed Node"
+                .to_string();
+            if !packages.is_empty() {
+                line += &format!("; then it will have {}", packages.join(", "));
+            }
+            if desired.cleanup != npm::Cleanup::None || !desired.retired.is_empty() {
+                line += "; what would be removed can't be listed yet";
+            }
+            lines.push(line);
         }
         lines
+    }
+
+    /// Whether Scoop is about to install a Node, declared or as a need.
+    fn brings_npm(&self) -> bool {
+        let mut changes = self.scoop.iter().flat_map(|plan| &plan.changes);
+        changes.any(|change| {
+            let goes = change.action == Action::Uninstall;
+            is_node(&change.name) && change.is_change() && !goes
+        })
     }
 
     /// What can't be put as declared this time.
@@ -195,15 +216,12 @@ impl<'a> Packages<'a> {
         let npm = wanted.npm.as_ref();
         let npm = npm.filter(|desired| self.find_npm().is_some() || !only_leaves(desired));
         if let Some(desired) = npm {
-            let has_node =
-                |desired: &scoop::Desired| desired.apps.iter().any(|app| is_node(&app.name));
-            let plan = if self.find_npm().is_none() && wanted.scoop.as_ref().is_some_and(has_node) {
+            if self.find_npm().is_none() && changes.brings_npm() {
                 changes.npm_later = Some(desired.clone());
-                npm::compare(desired, &npm::Observed::default())
             } else {
-                self.compare_npm(desired)
-            };
-            changes.npm = kept(Manager::Npm, plan, &mut changes.unread);
+                let plan = self.compare_npm(desired);
+                changes.npm = kept(Manager::Npm, plan, &mut changes.unread);
+            }
         }
         changes
     }
