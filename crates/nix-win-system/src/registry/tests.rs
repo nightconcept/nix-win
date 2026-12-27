@@ -281,6 +281,22 @@ fn a_link_is_refused_and_what_it_leads_to_stays() {
 }
 
 #[test]
+fn a_link_that_leads_nowhere_makes_no_key() {
+    let key = TestKey::new();
+    let plain = LiveRegistry::below(&key.0);
+    let strict = LiveRegistry::below(&key.0).refusing_links();
+    let target = Key::parse("HKCU\\Software\\Target").unwrap();
+    let link = Key::parse("HKCU\\Software\\Link").unwrap();
+    plain.set(&target, "Value", &RawValue::dword(1)).unwrap();
+    let gone = target.below("Gone");
+    links::create(&format!("{}\\{link}", key.0), &format!("{}\\{gone}", key.0));
+    for below in [link.clone(), link.below("Deeper")] {
+        assert!(strict.set(&below, "Value", &RawValue::dword(2)).is_err());
+        assert!(!plain.key_exists(&gone).unwrap());
+    }
+}
+
+#[test]
 fn strings_that_differ_only_in_the_nul_at_the_end_are_the_same() {
     let fake = FakePc::default();
     let pc = fake.pc();

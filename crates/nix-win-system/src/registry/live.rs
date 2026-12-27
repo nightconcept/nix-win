@@ -11,9 +11,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_READ,
-    KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, RegCloseKey,
-    RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryInfoKeyW,
+    KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE,
+    REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+    RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -74,13 +74,14 @@ impl LiveRegistry {
 
     fn open(&self, key: &Key, access: REG_SAM_FLAGS) -> windows::core::Result<Option<Open>> {
         let (root, path) = self.locate(key);
-        Self::open_at(root, &path, access)
+        Self::open_at(root, &path, access, REG_OPEN_CREATE_OPTIONS(0))
     }
 
     fn open_at(
         root: HKEY,
         path: &str,
         access: REG_SAM_FLAGS,
+        options: REG_OPEN_CREATE_OPTIONS,
     ) -> windows::core::Result<Option<Open>> {
         let mut opened = HKEY::default();
         // SAFETY: the strings and `opened` outlive the call.
@@ -88,7 +89,7 @@ impl LiveRegistry {
             RegOpenKeyExW(
                 root,
                 &HSTRING::from(path),
-                None,
+                Some(options.0),
                 access | KEY_WOW64_64KEY,
                 &mut opened,
             )
@@ -128,6 +129,35 @@ impl LiveRegistry {
         Ok(())
     }
 
+    // The deepest key of the path that is there, and how many keys are.
+    fn open_above(
+        &self,
+        root: HKEY,
+        path: &str,
+        access: REG_SAM_FLAGS,
+    ) -> Result<(Option<Open>, usize)> {
+        let ends = ends(path);
+        let mut above = (None, 0);
+        for (index, end) in ends.iter().enumerate().rev() {
+            let options = REG_OPEN_CREATE_OPTIONS(0);
+            if let Some(found) = Self::open_at(root, &path[..*end], access, options)? {
+                self.check_link_at(&found, root, &path[..*end])?;
+                above = (Some(found), index + 1);
+                break;
+            }
+        }
+        // A link to a key that isn't there doesn't open, but making its key would make that one.
+        if self.refuse_links
+            && let Some(end) = ends.get(above.1)
+        {
+            let missing = &path[..*end];
+            if Self::open_at(root, missing, KEY_QUERY_VALUE, REG_OPTION_OPEN_LINK)?.is_some() {
+                bail!("{missing} is a link that leads nowhere; left alone");
+            }
+        }
+        Ok(above)
+    }
+
     fn open_or_create(&self, key: &Key) -> Result<Open> {
         const WRITE: REG_SAM_FLAGS = REG_SAM_FLAGS(KEY_SET_VALUE.0 | KEY_QUERY_VALUE.0);
         if let Some(opened) = self.open(key, WRITE)? {
@@ -135,18 +165,9 @@ impl LiveRegistry {
             return Ok(opened);
         }
         let (root, path) = self.locate(key);
-        let ends = path.match_indices('\\').map(|(at, _)| at);
-        let ends: Vec<usize> = ends.chain([path.len()]).collect();
-        let mut above = None;
-        let mut missing = 0;
-        for (index, end) in ends.iter().enumerate().rev() {
-            let found = Self::open_at(root, &path[..*end], KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE)?;
-            if let Some(found) = found {
-                self.check_link_at(&found, root, &path[..*end])?;
-                (above, missing) = (Some(found), index + 1);
-                break;
-            }
-        }
+        let ends = ends(&path);
+        let (mut above, missing) =
+            self.open_above(root, &path, KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE)?;
         for index in missing..ends.len() {
             let start = index.checked_sub(1).map_or(0, |before| ends[before] + 1);
             let parent = above.as_ref().map_or(root, |open: &Open| open.0);
@@ -160,6 +181,11 @@ impl LiveRegistry {
         }
         above.context("a registry key has no name")
     }
+}
+
+fn ends(path: &str) -> Vec<usize> {
+    let ends = path.match_indices('\\').map(|(at, _)| at);
+    ends.chain([path.len()]).collect()
 }
 
 fn create(parent: HKEY, name: &str, access: REG_SAM_FLAGS) -> Result<Open> {
