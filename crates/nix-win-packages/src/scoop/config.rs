@@ -18,6 +18,12 @@ type Config = Map<String, Value>;
 
 const LAST_UPDATE: &str = "last_update";
 
+/// What `scoop update` writes into a config that has no such setting.
+const DEFAULTS: [(&str, &str); 2] = [
+    ("scoop_repo", "https://github.com/ScoopInstaller/Scoop"),
+    ("scoop_branch", "master"),
+];
+
 fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -149,7 +155,7 @@ impl Paused {
         Ok(this)
     }
 
-    /// Put the config back. After an error the next run tries again.
+    /// After an error, `recover` tries again in the next run.
     pub fn end(self, path: &Path) -> Result<()> {
         self.restore(path)
     }
@@ -164,6 +170,11 @@ impl Paused {
             None => Config::new(),
         };
         now.shift_remove(LAST_UPDATE);
+        for (name, default) in DEFAULTS {
+            if !before.contains_key(name) && now.get(name).is_some_and(|value| value == default) {
+                now.shift_remove(name);
+            }
+        }
         let mut others = before.clone();
         others.shift_remove(LAST_UPDATE);
         if now == others || now.is_empty() {
@@ -403,12 +414,35 @@ mod tests {
         fs::write(&path, r#"{"last_update":"2020-01-01"}"#).unwrap();
         let paused = Paused::begin(&path).unwrap();
         let mut config = read(&path).unwrap();
-        config.insert("scoop_branch".into(), "master".into());
+        config.insert("scoop_branch".into(), "develop".into());
         fs::write(&path, encode(&config)).unwrap();
         paused.end(&path).unwrap();
         let config = read(&path).unwrap();
         assert_eq!(config[LAST_UPDATE], "2020-01-01");
-        assert_eq!(config["scoop_branch"], "master");
+        assert_eq!(config["scoop_branch"], "develop");
+    }
+
+    #[test]
+    fn the_defaults_scoop_writes_into_a_config_are_taken_out_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.json");
+        for original in [
+            None,
+            Some("{ \"b\":1 }"),
+            Some("{ \"scoop_branch\":\"master\" }"),
+        ] {
+            if let Some(text) = original {
+                fs::write(&path, text).unwrap();
+            }
+            let paused = Paused::begin(&path).unwrap();
+            let mut config = read(&path).unwrap();
+            let repository = "https://github.com/ScoopInstaller/Scoop";
+            config.insert("scoop_repo".into(), repository.into());
+            config.insert("scoop_branch".into(), "master".into());
+            fs::write(&path, encode(&config)).unwrap();
+            paused.end(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).ok().as_deref(), original);
+        }
     }
 
     fn setup(folder: &Path) -> (Setup, PrivateHost) {

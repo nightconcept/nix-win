@@ -274,7 +274,7 @@ fn an_app_held_by_hand_or_with_a_damaged_record_is_left_alone() {
 }
 
 #[test]
-fn a_config_without_last_update_stays_without() {
+fn a_config_without_last_update_or_no_config_stays_so() {
     isolated(|sandbox| {
         let config = sandbox.scoop().setup.config;
         let text = fs::read_to_string(&config).unwrap();
@@ -286,7 +286,6 @@ fn a_config_without_last_update_stays_without() {
         sandbox.publish(&Manifest::new("tool", "2.0"));
         let second = sandbox.commit("two");
         let url = sandbox.bucket_url();
-        // `apply` here compares the config before and after.
         assert_done(
             sandbox,
             &desired(&url, &first, &["tool"]),
@@ -300,6 +299,15 @@ fn a_config_without_last_update_stays_without() {
         assert_versions(sandbox, &[("tool", Some("2.0"))]);
         let folder = config.parent().unwrap();
         assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+
+        fs::remove_file(&config).unwrap();
+        let back = desired(&url, &first, &["tool"]);
+        let report = sandbox
+            .scoop()
+            .apply(&plan(sandbox, &back, Activation::Switch));
+        assert_eq!(report.problems, []);
+        assert_versions(sandbox, &[("tool", Some("1.0"))]);
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
     });
 }
 
