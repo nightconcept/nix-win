@@ -204,6 +204,9 @@ fn git(folder: &Path, args: &[&str]) -> String {
 struct Pc {
     temp: tempfile::TempDir,
     installed: Vec<(&'static str, &'static str)>,
+    npm: Vec<&'static str>,
+    /// What Scoop leaves when it is told to download an app.
+    scoop_brings: Option<String>,
     /// The ids winget lists, or none when it fails.
     winget: Vec<&'static str>,
     ran: RefCell<Vec<String>>,
@@ -222,6 +225,11 @@ impl Runner for Pc {
             stdout: text.into_bytes(),
             stderr: Vec::new(),
         };
+        if line.contains("'download'") {
+            self.scoop_brings
+                .iter()
+                .for_each(|file| self.write(file, ""));
+        }
         Ok(match program.as_ref() {
             "pwsh.exe" if line.contains("'export'") => {
                 let apps = self.installed.iter();
@@ -248,8 +256,10 @@ impl Runner for Pc {
                 answer(0x8A15_0014_u32 as i32, String::new())
             }
             "npm.cmd" if line.starts_with("ls") => {
+                let packages = self.npm.iter();
                 let packages =
-                    json!({ "t3": { "version": "1.0.0" }, "since": { "version": "1.0.0" } });
+                    packages.map(|name| (name.to_string(), json!({ "version": "1.0.0" })));
+                let packages: serde_json::Map<_, _> = packages.collect();
                 answer(0, json!({ "dependencies": packages }).to_string())
             }
             "npm.cmd" if line.contains("tagged") => answer(0, "\"next\"".into()),
@@ -264,6 +274,8 @@ impl Pc {
         let pc = Self {
             temp: tempfile::tempdir().unwrap(),
             installed: installed.to_vec(),
+            npm: vec!["t3", "since"],
+            scoop_brings: None,
             winget: Vec::new(),
             ran: RefCell::default(),
         };
@@ -281,6 +293,8 @@ impl Pc {
             let manifest = json!({ "version": "2.0", "url": "https://h/x.zip" }).to_string();
             pc.write(&format!("bucket/bucket/{name}.json"), &manifest);
         }
+        let app = json!({ "version": "2.0", "url": "https://h/x.zip", "depends": "one" });
+        pc.write("bucket/bucket/app.json", &app.to_string());
         let bucket = pc.path("bucket");
         git(&bucket, &["init", "-q"]);
         git(&bucket, &["add", "."]);
@@ -410,8 +424,18 @@ fn a_dry_run_reports_what_a_stopped_run_left_and_apply_undoes_it() {
     assert!(!pc.path(backup).exists());
 }
 
+/// Each with its manager and what became of it.
+fn record(apps: &[(&str, &str, &str)]) -> AppRecord {
+    let mut record = json!({});
+    for (manager, name, fate) in apps {
+        record[manager][name] = (*fate).into();
+    }
+    serde_json::from_value(record).unwrap()
+}
+
 fn added(apps: &[(&str, &str)]) -> AppRecord {
-    serde_json::from_value(json!({ "added": apps, "removed": [] })).unwrap()
+    let apps: Vec<_> = apps.iter().map(|(m, name)| (*m, *name, "added")).collect();
+    record(&apps)
 }
 
 #[test]
@@ -470,6 +494,40 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
 }
 
 #[test]
+fn an_app_that_a_killed_run_may_have_installed_stays_and_is_named() {
+    let mut before = Pc::new(&[]).with_npm();
+    before.winget = vec!["A.Other"];
+    before.npm = vec!["other"];
+    let mut entries = before.scoop("none", &["main/app"]);
+    entries.extend([
+        winget_settings(&[]),
+        winget_app("A.New", "winget", Some("2.0"), false),
+        npm_settings(None),
+        npm_app("t3", Some("1.0.0")),
+    ]);
+    let killed = before.compare(&entries, Goal::Switch).expected();
+    let killed = serde_json::from_value(serde_json::to_value(&killed).unwrap()).unwrap();
+
+    let mut after = Pc::new(&[("app", "2.0"), ("one", "2.0")]).with_npm();
+    after.winget = vec!["A.Other", "A.New"];
+    after.npm = vec!["other", "t3"];
+    let since = [killed];
+    let lines = after.compare(&[], Goal::Rollback { since: &since }).lines();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for (line, app) in lines.iter().zip([
+        "scoop: leave app",
+        "scoop: leave one",
+        "winget: leave A.New",
+        "npm: leave t3",
+    ]) {
+        assert!(
+            line.starts_with(app) && line.contains("was stopped"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn npm_packages_go_before_the_node_that_brought_npm() {
     let pc = Pc::new(&[("nodejs", "2.0")]);
     pc.write("scoop/apps/nodejs/current/npm.cmd", "");
@@ -492,7 +550,8 @@ fn npm_can_come_with_the_same_switch() {
 }
 
 fn npm_comes_with(node: &str) {
-    let pc = Pc::new(&[]);
+    let mut pc = Pc::new(&[]);
+    pc.scoop_brings = Some(format!("scoop/apps/{node}/current/npm.cmd"));
     let npm = [npm_settings(None), npm_app("t3", Some("2.0.0"))];
     let with_node = [pc.scoop("none", &[&format!("main/{node}")]), npm.to_vec()].concat();
     let changes = pc.compare(&with_node, Goal::Switch);
@@ -504,9 +563,7 @@ fn npm_comes_with(node: &str) {
     );
     assert!(lines.last().unwrap().contains("Scoop has installed Node"));
 
-    // What Scoop's install would leave.
-    pc.write(&format!("scoop/apps/{node}/current/npm.cmd"), "");
-    assert_eq!(changes.expected(), added(&[("scoop", node)]));
+    assert_eq!(changes.expected(), record(&[("scoop", node, "maybeAdded")]));
     let (record, result) = pc.with(|packages| packages.apply(&changes, &|_| {}));
     assert!(result.is_err());
     // It turns out that t3 was there already.

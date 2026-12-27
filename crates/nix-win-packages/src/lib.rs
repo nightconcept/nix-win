@@ -16,7 +16,7 @@ pub mod winget;
 #[cfg(test)]
 mod testing;
 
-pub use plan::{Action, Activation, AppRecord, Change, Manager, Plan, Problem, Report};
+pub use plan::{Action, Activation, AppRecord, Change, Manager, Plan, Problem, Report, Since};
 pub use redact::redact;
 pub use run::{Cmd, Output, Runner, SystemRunner};
 

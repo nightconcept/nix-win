@@ -188,7 +188,13 @@ impl<'a> Packages<'a> {
                 .map(|plan| winget.without_unavailable(plan));
             changes.winget = kept(Manager::Winget, plan, &mut changes.unread);
         }
-        if let Some(desired) = &wanted.npm {
+        // Without npm, there is nothing of an older generation to leave.
+        let only_leaves = |desired: &npm::Desired| {
+            desired.packages.is_empty() && desired.retired.is_empty() && !desired.left.is_empty()
+        };
+        let npm = wanted.npm.as_ref();
+        let npm = npm.filter(|desired| self.find_npm().is_some() || !only_leaves(desired));
+        if let Some(desired) = npm {
             let has_node =
                 |desired: &scoop::Desired| desired.apps.iter().any(|app| is_node(&app.name));
             let plan = if self.find_npm().is_none() && wanted.scoop.as_ref().is_some_and(has_node) {

@@ -50,28 +50,22 @@ impl Scoop<'_> {
                 return report;
             }
         };
+        let is_there = |change: &Change| self.setup.app_dir(&change.name).try_exists().ok();
+        // An app can come by hand after the plan was made.
+        let before: Vec<_> = plan.changes.iter().map(is_there).collect();
         self.change_all(plan, say, &mut report);
-        self.record_apps(plan, &mut report);
+        // From the disk, since a change that failed can still have brought an app or taken it away.
+        for (change, was_there) in plan.changes.iter().zip(before) {
+            if !matches!(change.action, Action::Pin { .. } | Action::Leave { .. }) {
+                let was_there = was_there != Some(false);
+                report.apps.note(change, was_there, is_there(change));
+            }
+        }
         if let Err(error) = paused.end(&self.setup.config) {
             let error = error.context("Scoop's config is not as it was");
             report.problem(SCOOP, "config", &error);
         }
         report
-    }
-
-    /// From the disk, since a change that failed can still have brought an app or taken it away.
-    fn record_apps(&self, plan: &Plan, report: &mut Report) {
-        for change in &plan.changes {
-            if matches!(change.action, Action::Pin { .. } | Action::Leave { .. }) {
-                continue;
-            }
-            let was_there = plan.observed.installed(&change.name).is_some();
-            match (was_there, self.setup.app_dir(&change.name).exists()) {
-                (false, true) => report.apps.add(change),
-                (true, false) => report.apps.remove(change),
-                _ => {}
-            }
-        }
     }
 
     fn change_all(&self, plan: &Plan, say: &dyn Fn(&str), report: &mut Report) {
@@ -715,19 +709,19 @@ mod tests {
         let json = |record| serde_json::to_value::<crate::AppRecord>(record).unwrap();
         assert_eq!(
             json(world.plan().expected()),
-            serde_json::json!({
-                "added": [["scoop", "app"], ["scoop", "half"], ["scoop", "lib"], ["scoop", "none"]],
-                "removed": [["scoop", "extra"]],
-            })
+            serde_json::json!({ "scoop": {
+                "app": "maybeAdded", "half": "maybeAdded", "lib": "maybeAdded",
+                "none": "maybeAdded", "extra": "maybeRemoved", "moved": "maybeRemoved",
+            } })
         );
         let report = world.apply(&runner);
         assert!(report.outcome().is_err());
         assert_eq!(
             json(report.apps),
-            serde_json::json!({
-                "added": [["scoop", "app"], ["scoop", "half"], ["scoop", "lib"]],
-                "removed": [["scoop", "extra"], ["scoop", "moved"]],
-            })
+            serde_json::json!({ "scoop": {
+                "app": "added", "half": "added", "lib": "added",
+                "extra": "removed", "moved": "removed",
+            } })
         );
     }
 

@@ -26,6 +26,9 @@ pub struct Desired {
     /// Packages to uninstall whatever `cleanup` is. For a rollback, the ones that were added since.
     #[serde(default)]
     pub retired: Vec<String>,
+    /// Undeclared packages to leave and name, each with the reason.
+    #[serde(default)]
+    pub left: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +184,12 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     }
     if desired.cleanup == Cleanup::Uninstall || !desired.retired.is_empty() {
         remove(desired, observed, &mut plan);
+    }
+    for installed in &observed.packages {
+        if let Some(why) = desired.left.get(&installed.name) {
+            let why = why.clone();
+            plan.push(NPM, &installed.name, None, Action::Leave { why });
+        }
     }
     Ok(Plan(plan))
 }
@@ -365,27 +374,32 @@ impl Npm<'_> {
     /// is a problem.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan);
-        let changes = plan.changes.iter().filter(|change| change.is_change());
+        let changes: Vec<_> = plan.changes.iter().filter(|c| c.is_change()).collect();
+        if changes.is_empty() {
+            return report;
+        }
+        // A package can come by hand after the plan was made.
+        let before = self.read().unwrap_or_default();
+        let is_listed = |observed: &Observed, change: &Change| {
+            observed.packages.iter().any(|p| p.name == change.name)
+        };
         let results: Vec<_> = changes
+            .into_iter()
             .map(|change| {
                 say(&change.to_string());
                 (change, self.apply_one(change))
             })
             .collect();
-        if results.is_empty() {
-            return report;
-        }
         let now = self.read();
         for (change, result) in results {
             let is_there = match &now {
-                Ok(now) => now.packages.iter().any(|p| p.name == change.name),
-                Err(_) => match change.action {
-                    Action::Install { .. } => result.is_ok(),
-                    Action::Uninstall => result.is_err(),
-                    _ => true,
-                },
+                Ok(now) if is_listed(now, change) => Some(true),
+                Ok(now) if now.incomplete.is_none() => Some(false),
+                _ => None,
             };
-            report.apps.note(change, is_there);
+            let is_install = matches!(change.action, Action::Install { .. });
+            let was_there = !is_install || is_listed(&before, change);
+            report.apps.note(change, was_there, is_there);
             let result = result.and_then(|()| match &now {
                 Ok(now) => expect_changed(change, now),
                 Err(error) => bail!("npm said it worked, but can't confirm it: {error:#}"),
@@ -655,6 +669,7 @@ mod tests {
         assert_eq!(
             runner.lines(),
             [
+                "npm ls -g --depth=0 --json",
                 "npm install -g bad@1.0.0 --no-fund --no-audit",
                 "npm install -g @openai/codex@0.181.0 --no-fund --no-audit",
                 "npm uninstall -g newer --no-fund --no-audit",
@@ -671,9 +686,10 @@ mod tests {
 
     #[test]
     fn the_record_has_every_package_that_came_or_went() {
-        let wanted = [("came", "1.0.0"), ("odd", "1.0.0"), ("bad", "1.0.0")];
+        let wanted = ["came", "odd", "bad", "by-hand"].map(|name| (name, "1.0.0"));
+        let before = r#"{"dependencies":{"by-hand":{"version":"1.0.0"}}}"#;
         let now = r#"{"dependencies":{"came":{"version":"1.0.0"},"odd":{"version":"0.9.0"},
-                      "extra":{"version":"1.0.0"}}}"#;
+                      "by-hand":{"version":"1.0.0"},"extra":{"version":"1.0.0"}}}"#;
         let observed = Observed {
             packages: ["gone", "extra"]
                 .map(|name| Installed {
@@ -686,7 +702,9 @@ mod tests {
         };
         let plan = compare(&desired(&wanted, Cleanup::Uninstall), &observed).unwrap();
         let record = |list: Output| {
+            let is_after = std::cell::Cell::new(false);
             let runner = Fake::new(move |cmd| match cmd.args[2].as_str() {
+                "--depth=0" if !is_after.replace(true) => ok(before),
                 "--depth=0" => list.clone(),
                 "bad@1.0.0" | "extra" => exit(1, "npm error"),
                 _ => ok(""),
@@ -695,11 +713,17 @@ mod tests {
             assert!(report.outcome().is_err());
             serde_json::to_value(report.apps).unwrap()
         };
-        let whole = serde_json::json!({
-            "added": [["npm", "came"], ["npm", "odd"]], "removed": [["npm", "gone"]],
-        });
-        assert_eq!(record(ok(now)), whole);
-        assert_eq!(record(exit(1, "offline")), whole);
+        assert_eq!(
+            record(ok(now)),
+            serde_json::json!({ "npm": { "came": "added", "odd": "added", "gone": "removed" } })
+        );
+        assert_eq!(
+            record(exit(1, "offline")),
+            serde_json::json!({ "npm": {
+                "came": "maybeAdded", "odd": "maybeAdded", "bad": "maybeAdded",
+                "gone": "maybeRemoved", "extra": "maybeRemoved", "by-hand": "maybeRemoved",
+            } })
+        );
     }
 
     #[test]

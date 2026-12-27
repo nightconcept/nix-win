@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use anyhow::{Result, bail};
@@ -176,15 +176,11 @@ impl Plan {
         self.changes.iter().any(Change::is_change)
     }
 
-    /// What the record of these changes will be if all of them work.
+    /// The record to keep while these changes are carried out. It has them as planned only.
     pub fn expected(&self) -> AppRecord {
         let mut record = AppRecord::default();
         for change in &self.changes {
-            match change.action {
-                Action::Install { .. } => record.add(change),
-                Action::Uninstall => record.remove(change),
-                _ => {}
-            }
+            record.expect(change);
         }
         record
     }
@@ -214,67 +210,101 @@ impl Plan {
     }
 }
 
+/// What became of one app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Fate {
+    Added,
+    Removed,
+    /// It wasn't there, and was to be installed. What came of that wasn't seen.
+    MaybeAdded,
+    /// It was there, and was to be changed or removed. What came of that wasn't seen.
+    MaybeRemoved,
+}
+
 /// Which apps one `apply` brought to the PC and which it took away, what they needed included.
+///
+/// What was only planned is kept apart from what was seen on the PC afterwards.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppRecord {
-    added: BTreeSet<(Manager, String)>,
-    removed: BTreeSet<(Manager, String)>,
+#[serde(transparent)]
+pub struct AppRecord(BTreeMap<Manager, BTreeMap<String, Fate>>);
+
+/// What a list of records says about the undeclared apps of one manager.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Since {
+    /// Not on the PC before, and nix-win put them there last.
+    pub ours: Vec<String>,
+    /// To be left, each with the reason, since it isn't certain that nix-win put them there.
+    pub left: BTreeMap<String, String>,
 }
 
 impl AppRecord {
-    fn key(change: &Change) -> (Manager, String) {
+    fn set(&mut self, change: &Change, fate: Fate) {
         let name = match change.manager {
             Manager::Npm => change.name.clone(),
             Manager::Scoop | Manager::Winget => change.name.to_lowercase(),
         };
-        (change.manager, name)
+        let apps = self.0.entry(change.manager).or_default();
+        apps.insert(name, fate);
     }
 
-    pub(crate) fn add(&mut self, change: &Change) {
-        self.added.insert(Self::key(change));
+    /// A change that is planned.
+    pub(crate) fn expect(&mut self, change: &Change) {
+        let fate = match change.action {
+            Action::Install { .. } => Fate::MaybeAdded,
+            Action::Reinstall { .. } | Action::Uninstall => Fate::MaybeRemoved,
+            // Its installers can take the old version away first.
+            Action::Update { .. } | Action::Downgrade { .. }
+                if change.manager == Manager::Winget =>
+            {
+                Fate::MaybeRemoved
+            }
+            _ => return,
+        };
+        self.set(change, fate);
     }
 
-    pub(crate) fn remove(&mut self, change: &Change) {
-        self.removed.insert(Self::key(change));
-    }
-
-    /// Take over what a change, or an attempt at one, has done: whether its app is on the PC now.
-    pub(crate) fn note(&mut self, change: &Change, is_there: bool) {
-        match (&change.action, is_there) {
-            (Action::Install { .. }, true) => self.add(change),
-            (Action::Install { .. }, false) | (_, true) => {}
-            (_, false) => self.remove(change),
+    /// Take over what a change, or an attempt at one, has done: whether its app was on the PC before and
+    /// is now. `None` when the PC couldn't be read afterwards.
+    pub(crate) fn note(&mut self, change: &Change, was_there: bool, is_there: Option<bool>) {
+        match (was_there, is_there) {
+            (false, None) => self.set(change, Fate::MaybeAdded),
+            (true, None) => self.set(change, Fate::MaybeRemoved),
+            (false, Some(true)) => self.set(change, Fate::Added),
+            (true, Some(false)) => self.set(change, Fate::Removed),
+            _ => {}
         }
-    }
-
-    pub(crate) fn forget_added(&mut self, change: &Change) {
-        self.added.remove(&Self::key(change));
     }
 
     pub fn merge(&mut self, other: Self) {
-        self.added.extend(other.added);
-        self.removed.extend(other.removed);
+        for (manager, apps) in other.0 {
+            self.0.entry(manager).or_default().extend(apps);
+        }
     }
 
-    /// The apps of `manager` that weren't on the PC before the first of `records`, and that nix-win put
-    /// there last. The records are in the order they were made.
+    /// Whose the apps of `manager` are, by `records` in the order they were made.
     ///
     /// An app whose first change is a removal was there before. One whose last change is a removal was
-    /// installed by hand if it is there now.
-    pub fn added_since(records: &[Self], manager: Manager) -> Vec<String> {
-        let mut first_and_last = BTreeMap::new();
-        for record in records {
-            for (apps, is_added) in [(&record.added, true), (&record.removed, false)] {
-                for (_, name) in apps.iter().filter(|(of, _)| *of == manager) {
-                    let seen = first_and_last.entry(name).or_insert((is_added, is_added));
-                    seen.1 = is_added;
+    /// installed by hand if it is there now. Neither is in the result.
+    pub fn since(records: &[Self], manager: Manager) -> Since {
+        const UNSURE: &str = "a run that was to change it was stopped or couldn't read the outcome, so \
+                              it is unknown if nix-win installed it";
+        let mut first_and_last: BTreeMap<_, (Fate, Fate)> = BTreeMap::new();
+        for (name, fate) in records.iter().filter_map(|r| r.0.get(&manager)).flatten() {
+            let seen = first_and_last.entry(name).or_insert((*fate, *fate));
+            seen.1 = *fate;
+        }
+        let mut since = Since::default();
+        for (name, fates) in first_and_last {
+            match fates {
+                (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed) => {}
+                (_, Fate::Added) => since.ours.push(name.clone()),
+                (_, Fate::MaybeAdded | Fate::MaybeRemoved) => {
+                    since.left.insert(name.clone(), UNSURE.into());
                 }
             }
         }
-        let ours = first_and_last
-            .into_iter()
-            .filter(|(_, seen)| *seen == (true, true));
-        ours.map(|(name, _)| name.clone()).collect()
+        since
     }
 }
 
@@ -334,29 +364,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_apps_that_were_not_there_and_came_from_nix_win_were_added() {
-        let record = |added: &[&str], removed: &[&str]| {
-            let apps = |names: &[&str]| {
-                let apps = names.iter().map(|name| (Manager::Npm, name.to_string()));
-                apps.collect::<BTreeSet<_>>()
-            };
-            AppRecord {
-                added: apps(added),
-                removed: apps(removed),
-            }
+    fn only_apps_that_were_not_there_and_came_from_nix_win_are_ours() {
+        use Fate::{Added, MaybeAdded, MaybeRemoved, Removed};
+        let record = |apps: &[(&str, Fate)]| {
+            let apps = apps.iter().map(|(name, fate)| (name.to_string(), *fate));
+            AppRecord(BTreeMap::from([(Manager::Npm, apps.collect())]))
         };
         let records = [
-            record(&["new", "tried"], &["back", "gone"]),
-            record(&["back"], &["tried"]),
-            record(&["more"], &[]),
+            record(&[
+                ("back", Removed),
+                ("gone", Removed),
+                ("new", Added),
+                ("tried", Added),
+                ("changed", Added),
+                ("killed", MaybeAdded),
+                ("done-later", MaybeAdded),
+                ("was-there", MaybeRemoved),
+            ]),
+            record(&[
+                ("back", Added),
+                ("tried", Removed),
+                ("changed", MaybeRemoved),
+                ("done-later", Added),
+                ("was-there", Added),
+            ]),
+            record(&[("more", Added)]),
         ];
         let kept = serde_json::to_string(&records).unwrap();
         let records: Vec<AppRecord> = serde_json::from_str(&kept).unwrap();
-        assert_eq!(
-            AppRecord::added_since(&records, Manager::Npm),
-            ["more", "new"]
-        );
-        assert_eq!(AppRecord::added_since(&records, Manager::Scoop), [""; 0]);
-        assert_eq!(AppRecord::added_since(&[], Manager::Npm), [""; 0]);
+        let since = AppRecord::since(&records, Manager::Npm);
+        assert_eq!(since.ours, ["done-later", "more", "new"]);
+        assert!(since.left.keys().eq(["changed", "killed"]));
+        let none = Since::default();
+        assert_eq!(AppRecord::since(&records, Manager::Scoop), none);
+        assert_eq!(AppRecord::since(&[], Manager::Npm), none);
     }
 }

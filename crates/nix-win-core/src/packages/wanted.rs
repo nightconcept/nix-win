@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use nix_win_packages::scoop::PrivateHost;
-use nix_win_packages::{AppRecord, Manager, npm, scoop, winget};
+use nix_win_packages::{AppRecord, Manager, Since, npm, scoop, winget};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -274,6 +274,7 @@ impl Wanted {
             packages: packages.collect(),
             absent: settings.absent,
             cleanup: settings.cleanup,
+            ..winget::Desired::default()
         });
     }
 
@@ -313,33 +314,37 @@ impl Wanted {
         [scoop, winget, npm].into_iter().flatten().collect()
     }
 
-    /// The same for a rollback: the only apps to remove are those that nix-win installed `since`.
+    /// The same for a rollback: the only apps to remove are those that nix-win surely installed `since`.
     pub(super) fn going_back(mut self, since: &[AppRecord]) -> Self {
-        let retired = |manager, declared: Vec<&str>| {
-            let mut names = AppRecord::added_since(since, manager);
-            names.retain(|name| !declared.iter().any(|kept| kept.eq_ignore_ascii_case(name)));
-            names
+        let undeclared = |manager, declared: Vec<&str>| {
+            let mut since = AppRecord::since(since, manager);
+            let is_not =
+                |name: &String| !declared.iter().any(|kept| kept.eq_ignore_ascii_case(name));
+            since.ours.retain(is_not);
+            since.left.retain(|name, _| is_not(name));
+            since
         };
+        let is_any = |since: &Since| *since != Since::default();
         let apps = self.scoop.iter().flat_map(|desired| &desired.apps);
-        let names = retired(Manager::Scoop, apps.map(|app| app.name.as_str()).collect());
-        if self.scoop.is_some() || !names.is_empty() {
+        let since = undeclared(Manager::Scoop, apps.map(|app| app.name.as_str()).collect());
+        if self.scoop.is_some() || is_any(&since) {
             let desired = self.scoop.get_or_insert_default();
             desired.cleanup = scoop::Cleanup::None;
-            desired.retired = names;
+            (desired.retired, desired.left) = (since.ours, since.left);
         }
         let packages = self.winget.iter().flat_map(|desired| &desired.packages);
-        let ids = retired(Manager::Winget, packages.map(|p| p.id.as_str()).collect());
-        if self.winget.is_some() || !ids.is_empty() {
+        let since = undeclared(Manager::Winget, packages.map(|p| p.id.as_str()).collect());
+        if self.winget.is_some() || is_any(&since) {
             let desired = self.winget.get_or_insert_default();
             desired.cleanup = winget::Cleanup::None;
-            desired.absent = ids;
+            (desired.absent, desired.left) = (since.ours, since.left);
         }
         let packages = self.npm.iter().flat_map(|desired| &desired.packages);
-        let names = retired(Manager::Npm, packages.map(|p| p.name.as_str()).collect());
-        if self.npm.is_some() || !names.is_empty() {
+        let since = undeclared(Manager::Npm, packages.map(|p| p.name.as_str()).collect());
+        if self.npm.is_some() || is_any(&since) {
             let desired = self.npm.get_or_insert_default();
             desired.cleanup = npm::Cleanup::None;
-            desired.retired = names;
+            (desired.retired, desired.left) = (since.ours, since.left);
         }
         self
     }

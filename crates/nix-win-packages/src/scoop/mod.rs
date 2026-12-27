@@ -37,7 +37,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::{clean, redact};
-use crate::{AppRecord, Change, Cmd, Runner};
+use crate::{Action, AppRecord, Cmd, Runner};
 
 pub use cache::Architecture;
 pub use compare::compare;
@@ -57,6 +57,9 @@ pub struct Desired {
     /// the ones that were added since.
     #[serde(default)]
     pub retired: Vec<String>,
+    /// Undeclared apps to leave and name, by name in lower case, each with the reason.
+    #[serde(default)]
+    pub left: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,12 +234,14 @@ impl Deref for Plan {
 }
 
 impl Plan {
-    /// As [`crate::Plan::expected`], without the apps whose unfinished install was there already.
+    /// As [`crate::Plan::expected`], without the installs that a user began and nix-win would finish.
     pub fn expected(&self) -> AppRecord {
-        let mut record = self.plan.expected();
-        let was_there = |change: &&Change| self.observed.installed(&change.name).is_some();
-        for change in self.plan.changes.iter().filter(was_there) {
-            record.forget_added(change);
+        let mut record = AppRecord::default();
+        for change in &self.plan.changes {
+            let is_install = matches!(change.action, Action::Install { .. });
+            if !is_install || self.observed.installed(&change.name).is_none() {
+                record.expect(change);
+            }
         }
         record
     }

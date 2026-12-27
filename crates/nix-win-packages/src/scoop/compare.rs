@@ -54,6 +54,11 @@ pub fn compare(desired: &Desired, observed: &Observed, activation: Activation) -
         waiting = walk.waiting;
         waiting.extend(walk.found);
     };
+    let is_left = |app: &&Installed| {
+        let key = app.name.to_ascii_lowercase();
+        !app.global && !walk.kept.contains(&key) && desired.left.contains_key(&key)
+    };
+    let left: Vec<_> = observed.apps.iter().filter(is_left).collect();
     let Walk {
         kept,
         unknown,
@@ -68,6 +73,13 @@ pub fn compare(desired: &Desired, observed: &Observed, activation: Activation) -
             blocked,
         };
         remove(desired, observed, activation, &protected, &mut plan)?;
+    }
+    for app in left {
+        leave(
+            &mut plan,
+            &app.name,
+            &desired.left[&app.name.to_ascii_lowercase()],
+        );
     }
     Ok(Plan {
         plan,

@@ -51,6 +51,9 @@ pub struct Desired {
     /// Packages to uninstall when present, also when `packages` is empty.
     #[serde(default)]
     pub absent: Vec<String>,
+    /// Undeclared packages to leave and name, by id in lower case, each with the reason.
+    #[serde(default)]
+    pub left: BTreeMap<String, String>,
     #[serde(default)]
     pub cleanup: Cleanup,
 }
@@ -229,7 +232,9 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     let mut unplaced = Vec::new();
     for installed in &observed.packages {
         let is = |id: &String| id.eq_ignore_ascii_case(&installed.id);
-        let action = if desired.absent.iter().any(is) {
+        let action = if let Some(why) = desired.left.get(&installed.id.to_lowercase()) {
+            Action::Leave { why: why.clone() }
+        } else if desired.absent.iter().any(is) {
             Action::Uninstall
         } else if !desired.cleans_up(&installed.id) || unknown.is_some() {
             continue;
@@ -489,8 +494,9 @@ impl Winget<'_> {
         let mut packages = self.export().context("winget")?;
         let declared = desired.packages.iter();
         let declared = declared.map(|p| (p.id.as_str(), p.source.as_str()));
-        let absent = desired.absent.iter().map(|id| (id.as_str(), "winget"));
-        for (id, source) in declared.chain(absent) {
+        let others = desired.absent.iter().chain(desired.left.keys());
+        let others = others.map(|id| (id.as_str(), "winget"));
+        for (id, source) in declared.chain(others) {
             if packages.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
                 continue;
             }
@@ -600,25 +606,28 @@ impl Winget<'_> {
 
     fn change_all(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan);
-        for change in plan.changes.iter().filter(|change| change.is_change()) {
+        let changes: Vec<_> = plan.changes.iter().filter(|c| c.is_change()).collect();
+        if changes.is_empty() {
+            return report;
+        }
+        // A package can come by hand after the plan was made.
+        let before = self.export().unwrap_or_default();
+        for change in changes {
             say(&change.to_string());
             let ran = self.change(change);
-            let worked = ran.is_ok();
             // A restart finishes it, whatever winget lists until then.
             let is_sure = matches!(ran, Ok(restart) if !restart.is_empty());
             let result = ran.and_then(|restart| self.confirm(change, restart));
-            let expected = match change.action {
-                Action::Install { .. } => worked,
-                Action::Uninstall => !worked,
-                _ => true,
-            };
             let is_there = if result.is_ok() || is_sure {
-                expected
+                Some(change.action != Action::Uninstall)
             } else {
                 let now = self.version_now(&change.name);
-                now.map_or(expected, |version| version.is_some())
+                now.ok().map(|version| version.is_some())
             };
-            report.apps.note(change, is_there);
+            let is_same = |package: &Installed| package.id.eq_ignore_ascii_case(&change.name);
+            let is_install = matches!(change.action, Action::Install { .. });
+            let was_there = !is_install || before.iter().any(is_same);
+            report.apps.note(change, was_there, is_there);
             report.record(change, result);
         }
         report
@@ -772,6 +781,7 @@ mod tests {
             packages: vec![package("A.Kept", None)],
             absent: vec!["Microsoft.OneDrive".into()],
             cleanup: Cleanup::Uninstall,
+            ..Desired::default()
         };
         let observed = [
             installed("A.Kept", Some("1")),
@@ -1015,6 +1025,7 @@ mod tests {
             packages: vec![package("XPDDT99J9GKB5C", None)],
             absent: vec!["Ubisoft.Connect".into(), "Blizzard.BattleNet".into()],
             cleanup: Cleanup::Uninstall,
+            ..Desired::default()
         };
         let plan = |runner: &Fake, desired: &Desired| {
             let observed = winget(runner, temp.path()).read(desired).unwrap();
@@ -1159,10 +1170,10 @@ mod tests {
         assert!(report.outcome().is_err());
         assert_eq!(
             serde_json::to_value(&report.apps).unwrap(),
-            serde_json::json!({
-                "added": [["winget", "a.broken"], ["winget", "a.came"], ["winget", "a.restart"]],
-                "removed": [["winget", "a.bad"], ["winget", "a.lost"]],
-            })
+            serde_json::json!({ "winget": {
+                "a.broken": "added", "a.came": "added", "a.restart": "added",
+                "a.bad": "removed", "a.lost": "removed",
+            } })
         );
     }
 
