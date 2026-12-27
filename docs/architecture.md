@@ -123,7 +123,13 @@ and `Packages` compares and applies them. `kinds/package.rs` only lets their ent
 - **Buckets** are flake inputs. `call-flake.nix` gives each input `nixWinBucket`, the URL without its login and
   the commit, straight from `flake.lock`. So the build doesn't fetch a bucket.
 - **Names.** `modules/home/packages.nix` turns a `home.packages` entry into a Scoop app with `scoop.names`, then
-  `data/scoop-names.nix`. A package in neither stops the build.
+  `data/scoop-names.nix`. A package in neither stops the build. One such as `nodejs_22` goes by that name and not
+  by its `pname`; `modules/system/nixpkgs.nix` notes it on the package.
 - **Versions** of winget and npm apps are in the user's file that `nix-win.versionsFile` names.
   `win-rebuild update-versions` writes the newest ones there; a build only reads it.
 - **Tokens** for a private bucket stay in the file that `scoop.tokenFiles` names. The plan holds its path only.
+- **Rollback.** `apply` gives an `AppRecord` of the apps that came and went, to keep with the generation. A rollback
+  gets the records since the older generation, and removes only what nix-win installed in that time.
+- **The lock.** A `Session` has one `RunLock`. A command takes it with `hold_lock`, and can then call others.
+- **winget** gets `--accept-source-agreements` only from `apply`. Its cleanup leaves what Scoop installed, which
+  `winget/origin.rs` finds out.

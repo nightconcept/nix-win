@@ -92,7 +92,8 @@ impl Changes {
         is_unread || self.plans().any(Plan::has_changes)
     }
 
-    /// What to keep with the generation while `apply` runs. The record that `apply` gives replaces it.
+    /// What to keep with the generation while `apply` runs. The record that `apply` gives replaces it. It
+    /// has nothing of a manager that can only be read during `apply`.
     pub fn expected(&self) -> AppRecord {
         let mut record = AppRecord::default();
         let scoop = self.scoop.as_ref().map(scoop::Plan::expected);
