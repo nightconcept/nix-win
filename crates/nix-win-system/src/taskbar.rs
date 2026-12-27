@@ -1526,7 +1526,7 @@ mod tests {
                         };
                         let ours_stay = after.0.iter().any(ours);
                         assert!(reported || !ours_stay, "seed {seed}: {steps:#?}");
-                        if !edited && !(unseen && reported) {
+                        if !(edited || unseen && reported) {
                             assert_eq!(after, before, "seed {seed}: {steps:#?}");
                         } else if pins_of(&pc) != pins {
                             assert_eq!(after, before, "seed {seed}: {steps:#?}");
