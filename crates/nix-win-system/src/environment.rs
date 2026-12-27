@@ -114,12 +114,7 @@ impl Kind for MachineVariable {
 
     fn compare(&self, live: &ValueState) -> Comparison {
         let wanted = self.wanted();
-        if live
-            .value
-            .as_ref()
-            .zip(wanted.as_ref())
-            .is_some_and(|(a, b)| a.reads_as(b))
-        {
+        if live.is(wanted.as_ref()) {
             return Comparison::Same;
         }
         Comparison::Differs(format!(

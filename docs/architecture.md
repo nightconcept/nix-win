@@ -93,8 +93,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 1. Take `lock` and keep it to the end, and put a new name in `turn`. Wait until no administrator's step of an earlier run is
    at work. Only then read the state.
 2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, a change isn't allowed or
-   not possible here, two settings write one place, or something is no longer as nix-win left it (unless `--force`,
-   which first puts a copy of it in `replaced/`).
+   not possible here, two settings write one place, a file or value that nix-win has to know can't be read, or something
+   is no longer as nix-win left it (unless `--force`, which first puts a copy of it in `replaced/`).
 3. Open the generation as unfinished. **S**
 4. Apps: save what is expected (**S**), apply, save what was done (**S**). A problem with an app is kept for the end.
 5. Undo the user's settings that were dropped or whose place another setting takes, the last one first, except the
@@ -102,6 +102,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 6. The user's part, by `nova-nix pc switch`, which is all or nothing. Before it, note that nova-nix may hold something (**S**).
    If it fails, the switch ends here as partial.
 7. Apply the user's other settings. **S** before each, with a record made just then and marked as begun, and after it.
+   An apply first puts back the parts that the setting no longer asks for. A place that step 5 left to someone else isn't
+   written, also by another setting or nova-nix, and the switch ends as partial.
 8. The administrator's step, with at most one prompt: undo what was dropped, the last one first, apply the rest, then run
    `system.activationScripts`. **S** before it, with all of these as begun, and with every record it gives back. If it
    did nothing (declined or refused), the records are those from before.
@@ -119,8 +121,14 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   has a place, such as a registry value, and that place is what counts when a value moves to another kind or to
   nova-nix: whoever has it loses it by an undo, and only then does the next one record the original. If that undo fails,
   the next one isn't applied. Where the administrator's step would have to do both, the switch is refused and
-  says to take the value out of the config first: its records are made before the prompt, so they can't have what an undo in
-  the step puts back.
+  says to take the value out of the config first, or for an older generation out of the current one: its records are made
+  before the prompt, so they can't have what an undo in the step puts back.
+- **A part that the config no longer asks for,** such as the command of a startup entry that is still turned on, or the
+  program of a task, goes back in that same switch, inside the apply of its setting. One that someone else changed stays
+  and is named. From then on it is no longer nix-win's in the record, so what is there is the original of a config that
+  asks for it again. It needs no record of its own: the original in the record is still the first one, and putting it back
+  twice does no harm after a kill. An older `state.json` can have parts that no setting asks for; the next apply puts
+  them back, and an edit of one is refused like any other.
 - **An administrator's step can outlive its win-rebuild:** Ctrl+C and Task Manager don't reach it. It holds a lock of its
   own, `nix-win-elevated\<SID>.lock` below Program Files, from its start to its end. Before each operation it checks that
   `lock` is held and that `turn` still has the name from its command line, and otherwise stops. So a prompt that is
@@ -132,12 +140,15 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **What win-rebuild and the administrator's step start** (nova-nix, scripts, Windows' own tools) Windows ends together
   with them, so a kill leaves no writer behind. nova-nix takes back what a stopped run did at its next start. A program
   that an activation script started goes on: nix-win doesn't know what it is for.
-- **An edit by someone else** is told from the records and the PC alone, however the last run ended: the value is not
-  what nix-win last wrote, not the original, not what the last config asked for and not what is wanted now. A switch
+- **An edit by someone else** is told from the records and the PC alone, however the last run ended, and for each part
+  by itself: it is not what nix-win last wrote, not the original and not what is wanted now, and the last config didn't
+  ask for just that. When the last config asked for nothing there, it counts if the part is nix-win's in the record. A switch
   then refuses before it changes anything, and an undo leaves it and names it. What someone else writes after step 2,
-  such as while the prompt is open, stays too, and the switch ends as partial. For a service only the start type
+  such as while the prompt is open, stays too, and the switch ends as partial; `--force` replaces only what step 2
+  found. For a service only the start type
   counts, since services start and stop by themselves; whether it runs is no reason to keep or to lose the start type.
-  A task that was only switched on or off is still nix-win's. A Store app that is back after nix-win removed it counts. The
+  Turning a task or a startup entry on or off counts too, but an undo still takes away one that nix-win made. A Store app
+  that is back after nix-win removed it counts. The
   taskbar's layout is nix-win's own file: it is written again, and a copy of the edited one is kept.
 - **A file with something of its own.** A file or shortcut that is a symbolic link is refused before anything changes, also
   with `--force`, and an undo leaves it, also one that leads nowhere for now. A file that is replaced keeps its access rights, attributes and streams, and so
@@ -155,7 +166,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **The command that goes on** with what the user last asked for is `State::command_to_go_on`: `restore`, `switch` or
   `--switch-generation N`. Every message names that one, and a test runs each command that a message names.
 - **`restore`** first says that no generation is current (**S**), then does the administrator's undos, the user's undos and
-  `nova-nix pc remove`, the last one first, and restarts Explorer as step 10 does. Apps stay.
+  `nova-nix pc remove`, the last one first, and restarts Explorer as step 10 does. Apps stay. A setting that can't be
+  read is named and stays in the state for the next `restore`; the others go back.
 - **By hand or not:** win-rebuild can tell that a setting is no longer as it left it, but not who changed it. It says only that.
 
 ### What it can't do
@@ -170,7 +182,13 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **A folder that is a link** (a junction) and is pointed elsewhere between two runs: nix-win knows a file by its path, so an undo
   looks in the new folder. The file in the old one stays as nix-win wrote it, and if the new one has a file with the very same
   contents, that gets the original.
-- **A service that someone disabled** isn't started again by an undo.
+- **A service that someone disabled** isn't started again by an undo. One that runs or not as an earlier config asked stays so
+  when the next one no longer says whether it runs, until the service leaves the config. One that nix-win stopped, whose
+  state Windows hides from win-rebuild and whose administrator's step told no end, isn't started again either.
+- **What someone writes while a switch runs** where nix-win had nothing before, or had put back the original already, isn't
+  told from what was there. It becomes the original: the setting replaces it, and an undo brings it back.
+- **A file manager whose undo failed halfway** while nova-nix took one of the values already put back: going back to
+  that file manager is refused as if someone else had changed the value, and needs `--force`. Nothing is lost by it.
 - **A shell or file manager value** that another program set to just what nix-win has there is put back as nix-win's.
 
 ## The plan
@@ -220,6 +238,10 @@ Every other kind has its options and entries in `modules/`, and `kinds/not_yet.r
    change; otherwise `own` gives a `Setting` of `crates/nix-win-system`, and the switch reads, compares, saves, applies
    and undoes it. `Own::NotApplied` is for what can't be applied yet: `build` lists it, and `switch` leaves it out.
    A kind whose `value` already is that of a `Setting` only needs its name in `KINDS` in `kinds/setting.rs`.
+   A new kind of `Setting` implements `Kind`. If one form of it leaves out something that another writes, that is a
+   part: give it in `parts`, with `is_wanted: None` where it isn't asked for, and in `copy_parts`.
+   `Record::begin_undo` matters only to a kind whose undo passes through a state that is neither the original nor what was
+   applied, such as a service that is `manual` for a moment to be started. Such a kind also needs `after_lost_undo`.
 3. **Register** it: `Appliers::register` replaces the stand-in with the same kind. An applier in a crate that
    depends on `nix-win-core` is registered in `win-rebuild`'s `main.rs`. One that wraps a crate without that
    dependency can go in `kinds/`, registered in `Appliers::standard`; then take its kind out of `not_yet.rs`.

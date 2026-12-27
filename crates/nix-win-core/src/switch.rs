@@ -7,8 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use nix_win_system::elevate::{self, Elevated, Operation, OperationResult, Turn};
 use nix_win_system::{
-    Comparison, Outcome, Pc, Record, RegistryValue, Restart, Setting, Undo,
-    explorer_reads_at_start, restart_explorer,
+    Comparison, Outcome, Part, Pc, Record, RegistryValue, Restart, Setting, Undo,
+    explorer_reads_at_start, left_as_it_is, restart_explorer,
 };
 use serde_json::{Value, json};
 
@@ -211,6 +211,8 @@ impl Edited {
     }
 }
 
+const CHANGED_MEANWHILE: &str = "someone else changed it while this ran, so it stays as it is";
+
 fn is_script(setting: &Setting) -> bool {
     matches!(setting, Setting::ActivationScript(_))
 }
@@ -240,17 +242,23 @@ fn held(kept: &Kept) -> Result<Vec<String>> {
 }
 
 impl Engine<'_> {
-    // What a run that was killed had already done, the PC still tells. A setting that can't be read
-    // fails where it is needed.
-    fn settled(&self, state: &State) -> State {
+    // What a run that was killed had already done, the PC still tells. Gives the keys of what can't
+    // be read, with the reasons: an undo of it now could take nix-win's own work for an edit.
+    fn settle(&self, state: &mut State) -> Vec<(String, anyhow::Error)> {
+        let settings = state.settings.iter_mut();
+        let unread = settings.filter_map(|kept| {
+            let settled = kept.setting.settle(self.pc, &mut kept.record);
+            settled.err().map(|error| (kept.setting.key(), error))
+        });
+        unread.collect()
+    }
+
+    fn settled(&self, state: &State) -> Result<State> {
         let mut state = state.clone();
-        for Kept {
-            setting, record, ..
-        } in &mut state.settings
-        {
-            let _ = setting.settle(self.pc, record);
+        match self.settle(&mut state).pop() {
+            Some((_, error)) => Err(error),
+            None => Ok(state),
         }
-        state
     }
 
     /// `previous` is the `plan.json` of the current generation.
@@ -262,7 +270,7 @@ impl Engine<'_> {
         target: Target,
         force: bool,
     ) -> Result<Changes> {
-        let state = &self.settled(state);
+        let state = &self.settled(state)?;
         let user = match wanted.by_nova_nix > 0 || state.nova_nix {
             true => self.user.changes(&wanted.path, force),
             false => Ok(String::new()),
@@ -301,7 +309,7 @@ impl Engine<'_> {
         for want in &wanted.settings {
             let key = want.setting.key();
             let kept = state.kept(&key).filter(|_| !changes.leaving.contains(&key));
-            self.compare_wanted(state, kept, &want.setting, &want.option, &mut changes)
+            self.compare_wanted(state, kept, want, &mut changes)
                 .with_context(|| want.option.clone())?;
         }
         Ok(changes)
@@ -327,6 +335,7 @@ impl Engine<'_> {
     }
 
     // The places of an earlier setting that another one, or nova-nix, writes from now on.
+    // Then the setting is put back as a whole, and applied anew if it is still wanted.
     fn taken(
         &self,
         kept: &Kept,
@@ -336,7 +345,8 @@ impl Engine<'_> {
     ) -> Result<Vec<String>> {
         let held = held(kept)?;
         let key = kept.setting.key();
-        let others = wanted.settings.iter().filter(|w| w.setting.key() != key);
+        let (same, others): (Vec<_>, Vec<_>) =
+            wanted.settings.iter().partition(|w| w.setting.key() == key);
         let mut taken: Vec<String> = Vec::new();
         for want in others {
             let places = want.setting.places().into_iter();
@@ -364,6 +374,10 @@ impl Engine<'_> {
         }
         let by_nova_nix = wanted.user_places.iter();
         taken.extend(by_nova_nix.filter(|place| held.contains(place)).cloned());
+        if !taken.is_empty() {
+            let places = same.iter().flat_map(|want| want.setting.places());
+            taken.extend(places.filter(|place| held.contains(place)));
+        }
         Ok(taken)
     }
 
@@ -432,10 +446,10 @@ impl Engine<'_> {
         &self,
         state: &State,
         kept: Option<&Kept>,
-        setting: &Setting,
-        option: &str,
+        want: &Want,
         changes: &mut Changes,
     ) -> Result<()> {
+        let Want { option, setting } = want;
         let live = setting.read(self.pc)?;
         let comparison = setting.compare(&live)?;
         let record = self.record(state, setting)?;
@@ -451,16 +465,28 @@ impl Engine<'_> {
         } else if let Err(error) = setting.check_write(self.pc) {
             changes.refused.push(format!("{error:#} ({option})"));
         }
-        if let Comparison::Differs(_) = comparison
-            && let Some(kept) = kept
-            && kept.setting.is_foreign(&live, &kept.record)?
-        {
-            changes.edited.push(Edited {
-                option: option.to_string(),
-                setting: setting.clone(),
-                found: live.clone(),
-                taken: Vec::new(),
-            });
+        if let Some(kept) = kept {
+            if setting.is_foreign(&kept.setting, None, &live, &kept.record)? {
+                changes.edited.push(Edited {
+                    option: option.to_string(),
+                    setting: setting.clone(),
+                    found: live.clone(),
+                    taken: Vec::new(),
+                });
+            }
+            for part in setting.dropped(&live, &kept.record)? {
+                let (text, admin) = match part.undo {
+                    Undo::PutBack => (format!("put back {}", part.name), setting.needs_admin()),
+                    Undo::ChangedByHand => (left_as_it_is(&part.name), false),
+                    Undo::Nothing | Undo::Impossible(_) => continue,
+                };
+                changes.lines.push(Line {
+                    text,
+                    option: option.to_string(),
+                    admin,
+                    runs: false,
+                });
+            }
         }
         changes.restarts_explorer |=
             matches!(comparison, Comparison::Differs(_)) && restarts_explorer(setting);
@@ -507,7 +533,7 @@ impl Engine<'_> {
         target: Target,
         force: bool,
     ) -> Result<Done> {
-        open.state = self.settled(&open.state);
+        open.state = self.settled(&open.state)?;
         let changes = self.compare(&open.state, previous, wanted, target, force)?;
         if let Some(refusal) = changes.refusal(target, force) {
             bail!("nothing was changed: {refusal}");
@@ -526,6 +552,7 @@ impl Engine<'_> {
             taskbar_due: false,
             compared: BTreeMap::new(),
             adopted: BTreeMap::new(),
+            left: BTreeSet::new(),
         };
         let wants = wanted.settings.iter().map(|want| want.setting.key());
         work.compared.extend(wants.zip(changes.wanted));
@@ -598,7 +625,7 @@ impl Engine<'_> {
     /// Put back every setting to what it was before nix-win first set it. Apps stay. `previous` is as
     /// in [`Engine::compare`].
     pub fn restore(&self, open: &mut Open, previous: Option<&Path>) -> Result<Done> {
-        open.state = self.settled(&open.state);
+        let unread = self.settle(&mut open.state);
         open.state.explorer |=
             open.state.nova_nix && self.user_part_restarts_explorer(previous, &[]);
         open.state.current = None;
@@ -610,9 +637,15 @@ impl Engine<'_> {
             taskbar_due: false,
             compared: BTreeMap::new(),
             adopted: BTreeMap::new(),
+            left: BTreeSet::new(),
         };
         let kept = work.open.state.settings.iter();
-        let all = kept.map(|kept| kept.setting.key()).collect();
+        let mut all: BTreeSet<String> = kept.map(|kept| kept.setting.key()).collect();
+        for (key, error) in unread {
+            let target = kept_target(&work.open.state, work.at(&key)?);
+            work.failed(&target, &error);
+            all.remove(&key);
+        }
         work.administrator(&[], &all)?;
         work.undo_users(&all, false)?;
         work.undo_users(&all, true)?;
@@ -642,6 +675,8 @@ struct Work<'a, 'e> {
     /// The edits that `--force` replaces with the original, since another setting takes their
     /// places.
     adopted: BTreeMap<String, (Value, Vec<String>)>,
+    /// The places where an undo of this run left what someone else wrote.
+    left: BTreeSet<String>,
 }
 
 impl Work<'_, '_> {
@@ -711,6 +746,16 @@ impl Work<'_, '_> {
         if self.holder(&wanted.user_places, "")?.is_some() {
             return Ok(false);
         }
+        let left = self.left.iter().find(|place| {
+            wanted.user_places.contains(place) && !self.engine.is_so_at(place, wanted)
+        });
+        if let Some(place) = left {
+            let place = place.replace("\\\\", "\\");
+            self.done
+                .problems
+                .push(format!("{place}: {CHANGED_MEANWHILE}"));
+            return Ok(false);
+        }
         if wanted.by_nova_nix > 0 || self.open.state.nova_nix {
             self.open.state.nova_nix = true;
             self.open.save()?;
@@ -768,13 +813,28 @@ impl Work<'_, '_> {
         if done.is_ok() {
             self.open.state.explorer = before;
         }
-        self.undone(at, &target, done);
+        self.undone(at, &target, done)?;
         self.open.save()
     }
 
-    fn undone(&mut self, at: usize, target: &str, done: Result<Outcome>) {
+    fn undone(&mut self, at: usize, target: &str, done: Result<Outcome>) -> Result<()> {
         match done {
             Ok(outcome) => {
+                if outcome.changed_by_hand.is_some() {
+                    let kept = &self.open.state.settings[at];
+                    let live = kept.setting.read(self.engine.pc);
+                    let parts = live.and_then(|live| kept.setting.parts_of(&live, &kept.record));
+                    let left = match parts {
+                        Ok(parts) => {
+                            let parts = parts.into_iter();
+                            let left = parts
+                                .filter(|part| part.is_ours && part.undo == Undo::ChangedByHand);
+                            left.map(|part| part.place).collect()
+                        }
+                        Err(_) => kept.setting.places(),
+                    };
+                    self.left.extend(left);
+                }
                 if outcome.pending.is_none() {
                     self.open.state.settings.remove(at);
                 }
@@ -783,6 +843,7 @@ impl Work<'_, '_> {
             }
             Err(error) => self.failed(target, &error),
         }
+        Ok(())
     }
 
     fn failed(&mut self, target: &str, error: &anyhow::Error) {
@@ -822,12 +883,16 @@ impl Work<'_, '_> {
         let compared = self.compared.get(&key).context("not compared")?;
         let prepared = (|| {
             let live = setting.read(pc)?;
-            let kept = self.open.state.kept(&key);
-            if kept.is_some()
-                && live != compared.found
-                && setting.is_foreign(&live, &compared.record)?
-            {
-                bail!("someone else changed it while this ran, so it stays as it is");
+            let found = Some(&compared.found);
+            let is_foreign = match self.open.state.kept(&key) {
+                Some(kept) => setting.is_foreign(&kept.setting, found, &live, &compared.record)?,
+                None => false,
+            };
+            let mut parts = setting.parts_of(&live, &compared.record)?.into_iter();
+            let is_left =
+                |part: Part| part.is_wanted == Some(false) && self.left.contains(&part.place);
+            if is_foreign || parts.any(is_left) {
+                bail!(CHANGED_MEANWHILE);
             }
             Ok((self.engine.record(&self.open.state, setting)?, live))
         })();
@@ -838,10 +903,7 @@ impl Work<'_, '_> {
                 return self.open.save();
             }
         };
-        let writes = !matches!(
-            setting.compare(&found)?,
-            Comparison::Same | Comparison::NotHere(_)
-        );
+        let writes = applies(setting, &found, &record)?;
         let at = self.keep(want, record);
         let before = self.expect_explorer(writes && reads_at_start(setting));
         let kept = &mut self.open.state.settings[at];
@@ -992,7 +1054,7 @@ impl Work<'_, '_> {
             match undo {
                 true => {
                     let target = kept_target(&self.open.state, at);
-                    self.undone(at, &target, done);
+                    self.undone(at, &target, done)?;
                 }
                 false => self.applied(at, done),
             }
@@ -1006,10 +1068,7 @@ impl Work<'_, '_> {
             return true;
         };
         match operation {
-            Operation::Apply { .. } => !matches!(
-                setting.compare(&live),
-                Ok(Comparison::Same | Comparison::NotHere(_))
-            ),
+            Operation::Apply { record, .. } => applies(setting, &live, record).unwrap_or(true),
             Operation::Undo { record, .. } => {
                 matches!(setting.plan_undo(&live, record), Ok(Undo::PutBack) | Err(_))
             }
@@ -1066,6 +1125,16 @@ impl Work<'_, '_> {
         self.open.save()?;
         Ok(self.done)
     }
+}
+
+// Whether an apply writes anything.
+fn applies(setting: &Setting, live: &Value, record: &Record) -> Result<bool> {
+    let compared = setting.compare(live)?;
+    let dropped = setting.dropped(live, record)?;
+    Ok(
+        !matches!(compared, Comparison::Same | Comparison::NotHere(_))
+            || dropped.iter().any(|part| part.undo == Undo::PutBack),
+    )
 }
 
 fn restarts_explorer(setting: &Setting) -> bool {

@@ -268,7 +268,8 @@ fn assert_survives_an_apply(fake: &FakePc, next: &Setting, record: &Record, foun
     let pc = fake.pc();
     let before = fake.world().clone();
     let live = next.read(&pc).unwrap();
-    assert!(next.is_foreign(&live, record).unwrap(), "{next:?}");
+    let is_foreign = next.is_foreign(next, Some(found), &live, record);
+    assert!(is_foreign.unwrap(), "{next:?}");
     let refused = next.apply_since(&pc, &mut record.clone(), found);
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("stays as it is"), "{refused}");
@@ -415,10 +416,10 @@ fn a_store_app_that_came_back_is_not_removed_again_without_asking() {
     // It was updated before nix-win ever removed it.
     fake.world().installed = BTreeSet::from(["App_2_x64__h".into()]);
     let live = app.read(&pc).unwrap();
-    assert!(!app.is_foreign(&live, &record).unwrap());
+    assert!(!app.is_foreign(&app, None, &live, &record).unwrap());
     app.apply(&pc, &mut record).unwrap();
     fake.world().installed.insert("App_2_x64__h".into());
-    assert!(app.is_foreign(&live, &record).unwrap());
+    assert!(app.is_foreign(&app, None, &live, &record).unwrap());
 }
 
 #[test]

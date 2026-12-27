@@ -29,9 +29,38 @@ struct Bench {
     user: FakeNova,
     administrator: FakeAdministrator,
     apps: FakeApps,
+    /// The PC as the engine sees it.
+    seen: FakePc,
+    meanwhile: Meanwhile,
     saved: Rc<RefCell<String>>,
     replaced: Rc<RefCell<Vec<Vec<u8>>>>,
     said: RefCell<Vec<String>>,
+}
+
+/// When someone else does something while a switch runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Moment {
+    Apps,
+    NovaNix,
+    Prompt,
+}
+
+type Work = Box<dyn FnOnce()>;
+
+#[derive(Clone, Default)]
+struct Meanwhile(Rc<RefCell<Option<(Moment, Work)>>>);
+
+impl Meanwhile {
+    fn at(&self, moment: Moment, work: impl FnOnce() + 'static) {
+        *self.0.borrow_mut() = Some((moment, Box::new(work)));
+    }
+
+    fn reached(&self, moment: Moment) {
+        let due = self.0.borrow_mut().take_if(|(at, _)| *at == moment);
+        if let Some((_, work)) = due {
+            work();
+        }
+    }
 }
 
 struct MemoryDisk {
@@ -59,6 +88,7 @@ impl Disk for MemoryDisk {
 
 struct FakeAdministrator {
     fake: FakePc,
+    meanwhile: Meanwhile,
     root: PathBuf,
     how: Cell<Pretend>,
     /// The next step stands still after this many writes, and the run that asked for it is killed.
@@ -81,13 +111,15 @@ impl FakeAdministrator {
 impl Administrator for FakeAdministrator {
     fn run(&self, pc: &Pc, operations: Vec<Operation>, turn: &Turn) -> Result<Elevated> {
         self.prompts.set(self.prompts.get() + 1);
+        self.meanwhile.reached(Moment::Prompt);
         if let Some(writes) = self.outlives.take() {
             let late = Outlived::start(&self.fake, operations, turn, &self.root, writes)?;
             self.fake.refuse_after(0, true);
             self.late.replace(late);
             bail!("this run was killed");
         }
-        pretend(pc, operations, self.how.get())
+        let administrator = self.fake.as_administrator().pc();
+        pretend(pc, &administrator, operations, self.how.get())
     }
 
     fn wait_for_earlier(&self, _: &dyn Fn(&str)) -> Result<()> {
@@ -112,9 +144,10 @@ type Stopped = (Vec<Place>, Vec<Key>, Book);
 /// taken back by the next one.
 struct FakeNova {
     fake: FakePc,
+    meanwhile: Meanwhile,
     plans: RefCell<BTreeMap<PathBuf, Vec<RegistryValue>>>,
-    book: RefCell<Book>,
-    stopped: RefCell<Option<Stopped>>,
+    book: Rc<RefCell<Book>>,
+    stopped: Rc<RefCell<Option<Stopped>>>,
     calls: RefCell<Vec<&'static str>>,
     /// It fails after its dry run, before it changes anything.
     fails: Cell<bool>,
@@ -211,6 +244,7 @@ impl UserPart for FakeNova {
 
     fn switch(&self, plan: &Path, force: bool) -> Result<String> {
         self.calls.borrow_mut().push("switch");
+        self.meanwhile.reached(Moment::NovaNix);
         self.changes(plan, force)?;
         if self.fails.get() {
             bail!("it failed");
@@ -231,6 +265,7 @@ impl UserPart for FakeNova {
 #[derive(Clone)]
 struct FakeApps {
     fake: FakePc,
+    meanwhile: Meanwhile,
     plans: Rc<RefCell<BTreeMap<PathBuf, BTreeSet<String>>>>,
     installed: Rc<RefCell<BTreeSet<String>>>,
     since: Rc<RefCell<Vec<Value>>>,
@@ -284,6 +319,7 @@ impl AppChanges for FakeChanges {
     }
 
     fn apply(&self, _: &dyn Fn(&str)) -> (Value, Result<()>) {
+        self.apps.meanwhile.reached(Moment::Apps);
         let mut done = Vec::new();
         let mut failed = Vec::new();
         for app in &self.install {
@@ -311,22 +347,26 @@ impl AppChanges for FakeChanges {
 fn bench() -> Bench {
     let temp = tempfile::tempdir().unwrap();
     let fake = FakePc::default();
+    let seen = fake.with_reads_of_its_own();
+    let meanwhile = Meanwhile::default();
     let saved = Rc::new(RefCell::new(
         serde_json::to_string(&State::default()).unwrap(),
     ));
     Bench {
-        explorer: Pinning::new(&fake),
+        explorer: Pinning::new(&seen),
         unseen: Cell::default(),
         user: FakeNova {
             fake: fake.clone(),
+            meanwhile: meanwhile.clone(),
             plans: RefCell::default(),
-            book: RefCell::default(),
-            stopped: RefCell::default(),
+            book: Rc::default(),
+            stopped: Rc::default(),
             calls: RefCell::default(),
             fails: Cell::default(),
         },
         administrator: FakeAdministrator {
             fake: fake.clone(),
+            meanwhile: meanwhile.clone(),
             root: temp.path().join("elevated"),
             how: Cell::new(Pretend::Agree),
             outlives: Cell::default(),
@@ -337,11 +377,14 @@ fn bench() -> Bench {
         temp,
         apps: FakeApps {
             fake: fake.clone(),
+            meanwhile: meanwhile.clone(),
             plans: Rc::default(),
             installed: Rc::default(),
             since: Rc::default(),
         },
         fake,
+        seen,
+        meanwhile,
         saved,
         replaced: Rc::default(),
         said: RefCell::default(),
@@ -392,7 +435,8 @@ impl Bench {
     // As a new process does: with the state that was saved, and nothing else.
     fn run<T>(&self, work: impl FnOnce(&Engine, &mut Open) -> T) -> T {
         let pc = self.explorer.pc();
-        let (pins, starts) = (pins_of(&pc), self.starts());
+        let pins = || pins_of(&self.fake.pc());
+        let (before, starts) = (pins(), self.starts());
         let say = |text: &str| self.said.borrow_mut().push(text.to_string());
         let engine = Engine {
             pc: &pc,
@@ -412,7 +456,7 @@ impl Bench {
         let earlier = self.administrator.late.take();
         let done = work(&engine, &mut open);
         let was_killed = open.state != self.state();
-        if was_killed && self.starts() > starts && pins_of(&pc) != pins {
+        if was_killed && self.starts() > starts && pins() != before {
             self.unseen.set(true);
         }
         if self.explorer.is_down() {
@@ -518,17 +562,25 @@ fn holds(all: &Value, part: &Value) -> bool {
         }
 }
 
-impl Bench {
-    // Someone else writes what no config has. nova-nix answers for the values that it holds. None
-    // when what was written can't be known again.
+/// Someone else at this PC.
+#[derive(Clone)]
+struct Hands {
+    fake: FakePc,
+    book: Rc<RefCell<Book>>,
+    stopped: Rc<RefCell<Option<Stopped>>>,
+}
+
+impl Hands {
+    // They write what no config has. nova-nix answers for the values that it holds. None when what
+    // was written can't be known again.
     fn edit(&self, setting: &Setting, number: usize) -> Option<Edit> {
         let pc = self.fake.pc();
         let text = format!("mine {number}");
         let value = |key: &str, name: &str| {
-            let mut book = self.user.book.borrow().clone().into_iter();
+            let mut book = self.book.borrow().clone().into_iter();
             let at = registry(key, name, json!(0)).key();
             let held = book.any(|(held, _)| held.key() == at);
-            if held || self.user.stopped.borrow().is_some() {
+            if held || self.stopped.borrow().is_some() {
                 return None;
             }
             put(&pc, key, name, &text);
@@ -549,10 +601,8 @@ impl Bench {
                 pc.services.set_start_type(&service.name, start).unwrap();
                 Some(json!(start))
             }
-            Setting::Startup(startup) if number.is_multiple_of(2) => {
-                let run = startup.run_value().unwrap();
-                run.and_then(|run| value(&run.key.to_string(), &run.name))
-            }
+            // Also when the config of today doesn't ask for it.
+            Setting::Startup(startup) if number.is_multiple_of(2) => value(RUN, &startup.name),
             Setting::Startup(startup) => {
                 let mut other = startup.clone();
                 (other.enable, other.command) = (number % 4 == 1, None);
@@ -561,8 +611,8 @@ impl Bench {
                 other.apply(&pc, &mut record).unwrap();
                 None
             }
-            Setting::FileManager(manager) => {
-                let values = manager.values().unwrap();
+            Setting::FileManager(_) => {
+                let values = all_values_of_a_file_manager();
                 let one = &values[number % values.len()];
                 value(&one.key.to_string(), &one.name)
             }
@@ -596,6 +646,20 @@ impl Bench {
             setting: setting.clone(),
             wrote,
         })
+    }
+}
+
+impl Bench {
+    fn hands(&self) -> Hands {
+        Hands {
+            fake: self.fake.of_windows(),
+            book: self.user.book.clone(),
+            stopped: self.user.stopped.clone(),
+        }
+    }
+
+    fn edit(&self, setting: &Setting, number: usize) -> Option<Edit> {
+        self.hands().edit(setting, number)
     }
 
     // Whether it is still there, or a record or a copy has it.

@@ -169,6 +169,14 @@ impl ValueState {
         })
     }
 
+    /// Whether a program that reads it finds this value.
+    pub(crate) fn is(&self, value: Option<&RawValue>) -> bool {
+        match (&self.value, value) {
+            (Some(live), Some(value)) => live.reads_as(value),
+            (live, value) => live.is_none() && value.is_none(),
+        }
+    }
+
     /// What a lost apply left, on a PC that has this now. A value that is neither what was there
     /// nor what it wrote is an edit of what it wrote.
     pub(crate) fn after_lost_write(&self, applied: &Self, wanted: Option<RawValue>) -> Self {
@@ -186,10 +194,7 @@ impl ValueState {
     pub(crate) fn plan_undo(&self, record: &Record<Self>) -> Undo {
         let (original, applied) = (&record.original, &record.applied);
         let ours = original != applied;
-        let reads_as = |other: &Self| match (&self.value, &other.value) {
-            (Some(live), Some(other)) => live.reads_as(other),
-            (live, other) => live.is_none() && other.is_none(),
-        };
+        let reads_as = |other: &Self| self.is(other.value.as_ref());
         if self == original || (self.value.is_some() && self.value == original.value) {
             Undo::Nothing
         } else if ours && (self.value == original.value || reads_as(applied)) {
@@ -350,11 +355,7 @@ impl Kind for RegistryValue {
 
     fn compare(&self, live: &ValueState) -> Comparison {
         let wanted = self.value.to_raw();
-        let same = match (&live.value, &wanted) {
-            (Some(live), Some(wanted)) => live.reads_as(wanted),
-            (live, wanted) => live.is_none() && wanted.is_none(),
-        };
-        if same {
+        if live.is(wanted.as_ref()) {
             return Comparison::Same;
         }
         Comparison::Differs(format!(

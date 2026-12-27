@@ -53,6 +53,8 @@ pub struct World {
     pub installed: BTreeSet<String>,
     pub provisioned: BTreeSet<String>,
     pub hibernate: bool,
+    /// The services of which Windows tells only an administrator whether they run.
+    pub hidden_services: BTreeSet<String>,
     pub shell: Shell,
     /// The scripts that ran.
     pub scripts: Vec<String>,
@@ -60,12 +62,15 @@ pub struct World {
 
 /// A handle to a [`World`]. Its copies share the world.
 #[derive(Debug, Clone, Default)]
-pub struct FakePc(
-    Arc<Mutex<World>>,
-    Arc<Mutex<Vec<&'static str>>>,
-    Arc<Mutex<Refusal>>,
-    Arc<Mutex<Times>>,
-);
+pub struct FakePc {
+    world: Arc<Mutex<World>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    refusal: Arc<Mutex<Refusal>>,
+    times: Arc<Mutex<Times>>,
+    /// The read after so many more fails.
+    failing_read: Arc<Mutex<Option<usize>>>,
+    is_administrator: bool,
+}
 
 /// When each file was last written. It isn't part of the world, so putting a file back makes the
 /// same PC again.
@@ -98,28 +103,57 @@ impl FakePc {
             pause: Some((reached, go_on)),
             ..Refusal::default()
         };
-        Self(
-            self.0.clone(),
-            self.1.clone(),
-            Arc::new(Mutex::new(pause)),
-            self.3.clone(),
-        )
+        Self {
+            refusal: Arc::new(Mutex::new(pause)),
+            ..self.as_administrator()
+        }
     }
 
     /// The same PC for Windows, whose own writes are never refused.
     pub fn of_windows(&self) -> Self {
-        let never = Arc::default();
-        Self(self.0.clone(), self.1.clone(), never, self.3.clone())
+        Self {
+            refusal: Arc::default(),
+            ..self.as_administrator()
+        }
+    }
+
+    /// The same PC for a process that Windows tells everything.
+    pub fn as_administrator(&self) -> Self {
+        Self {
+            is_administrator: true,
+            ..self.with_reads_of_its_own()
+        }
+    }
+
+    /// The same PC for a process whose reads fail apart from those of the others.
+    pub fn with_reads_of_its_own(&self) -> Self {
+        Self {
+            failing_read: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Let `reads` more reads through and fail the one after them, once. `None` fails none.
+    pub fn fail_read_after(&self, reads: Option<usize>) {
+        *self.failing_read.lock().unwrap() = reads;
+    }
+
+    fn reads(&self) -> Result<()> {
+        let mut left = self.failing_read.lock().unwrap();
+        let is_due = *left == Some(0);
+        *left = left.and_then(|left| left.checked_sub(1));
+        anyhow::ensure!(!is_due, "this read failed");
+        Ok(())
     }
 
     pub fn world(&self) -> MutexGuard<'_, World> {
-        self.0.lock().unwrap()
+        self.world.lock().unwrap()
     }
 
     /// Let `writes` more writes through and refuse the one after them, and with `for_good` every
     /// later one too, as when the process ends there.
     pub fn refuse_after(&self, writes: usize, for_good: bool) {
-        *self.2.lock().unwrap() = Refusal {
+        *self.refusal.lock().unwrap() = Refusal {
             after: Some(writes),
             for_good,
             ..Refusal::default()
@@ -128,13 +162,13 @@ impl FakePc {
 
     /// Let every write through again. Tells whether one was refused.
     pub fn refuse_none(&self) -> bool {
-        std::mem::take(&mut *self.2.lock().unwrap()).refused
+        std::mem::take(&mut *self.refusal.lock().unwrap()).refused
     }
 
     /// Count one more write, as every change to the world does. A test calls it for what it writes
     /// elsewhere, so that the refused write can be any of them.
     pub fn wrote(&self) -> Result<()> {
-        let mut refusal = self.2.lock().unwrap();
+        let mut refusal = self.refusal.lock().unwrap();
         match refusal.after {
             None => return Ok(()),
             Some(0) => {}
@@ -186,6 +220,7 @@ fn id(key: &Key) -> String {
 
 impl Registry for FakePc {
     fn get(&self, key: &Key, name: &str) -> Result<Option<RawValue>> {
+        self.reads()?;
         let world = self.world();
         let found = world
             .registry
@@ -262,7 +297,7 @@ fn path_id(path: &Path) -> String {
 impl FakePc {
     /// Give a file another time of its last write, such as that of a copy that was put back.
     pub fn set_written_at(&self, path: &Path, time: u64) {
-        self.3.lock().unwrap().of.insert(path_id(path), time);
+        self.times.lock().unwrap().of.insert(path_id(path), time);
     }
 
     /// Make a folder and those above it.
@@ -277,6 +312,7 @@ impl FakePc {
 
 impl Files for FakePc {
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.reads()?;
         let world = self.world();
         Ok(world
             .files
@@ -290,7 +326,7 @@ impl Files for FakePc {
         self.add_folder(path.parent().context("not a file")?);
         let file = (path.to_path_buf(), bytes.to_vec());
         self.world().files.insert(path_id(path), file);
-        let mut times = self.3.lock().unwrap();
+        let mut times = self.times.lock().unwrap();
         times.now += 10;
         let now = times.now;
         times.of.insert(path_id(path), now);
@@ -301,17 +337,17 @@ impl Files for FakePc {
         self.wrote()?;
         self.world().files.remove(&path_id(path));
         self.world().symbolic_links.remove(&path_id(path));
-        self.3.lock().unwrap().of.remove(&path_id(path));
+        self.times.lock().unwrap().of.remove(&path_id(path));
         Ok(())
     }
 
     fn written_at(&self, path: &Path) -> Result<Option<u64>> {
-        Ok(self.3.lock().unwrap().of.get(&path_id(path)).copied())
+        Ok(self.times.lock().unwrap().of.get(&path_id(path)).copied())
     }
 
     fn make_newer(&self, path: &Path) -> Result<()> {
         self.wrote()?;
-        let mut times = self.3.lock().unwrap();
+        let mut times = self.times.lock().unwrap();
         *times.of.get_mut(&path_id(path)).context("no such file")? += 1;
         Ok(())
     }
@@ -370,6 +406,7 @@ impl FakePc {
 
 impl Services for FakePc {
     fn start_type(&self, name: &str) -> Result<Option<StartType>> {
+        self.reads()?;
         let world = self.world();
         let service = world.services.get(&name.to_lowercase());
         Ok(service.map(|service| service.startup_type))
@@ -382,7 +419,10 @@ impl Services for FakePc {
     }
 
     fn is_running(&self, name: &str) -> Result<Option<bool>> {
-        self.service(name, |service| Some(service.running))
+        let hidden = self.world().hidden_services.contains(&name.to_lowercase());
+        self.service(name, |service| {
+            (self.is_administrator || !hidden).then_some(service.running)
+        })
     }
 
     fn set_start_type(&self, name: &str, start: StartType) -> Result<()> {
@@ -424,6 +464,7 @@ impl Features for FakePc {
 
 impl Tasks for FakePc {
     fn get(&self, path: &str) -> Result<Option<FoundTask>> {
+        self.reads()?;
         Ok(self.world().tasks.get(&path.to_lowercase()).cloned())
     }
 
@@ -523,11 +564,11 @@ impl Power for FakePc {
 impl FakePc {
     /// `exit` and `start` of Explorer and `announce` of changed variables, in their order.
     pub fn calls(&self) -> Vec<&'static str> {
-        self.1.lock().unwrap().clone()
+        self.calls.lock().unwrap().clone()
     }
 
     fn called(&self, call: &'static str) -> Result<()> {
-        self.1.lock().unwrap().push(call);
+        self.calls.lock().unwrap().push(call);
         Ok(())
     }
 }
@@ -550,7 +591,7 @@ impl Explorer for FakePc {
 
 impl Announcer for FakePc {
     fn environment_changed(&self) {
-        self.1.lock().unwrap().push("announce");
+        self.calls.lock().unwrap().push("announce");
     }
 }
 

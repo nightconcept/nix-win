@@ -279,12 +279,24 @@ impl Kind for Service {
 
     // A service starts and stops by itself, so only the start type can be a hand edit.
     fn parts(&self, live: &Self::State, record: &Record<Self::State>) -> Vec<Part> {
+        let undo = plan_start(live, record);
+        let is_same = |live: &ServiceState| live.startup_type == self.startup_type;
         vec![Part {
             place: self.key(),
             name: format!("the start type of {}", self.target()),
-            undo: plan_start(live, record),
+            is_edited: Undo::of(&start_of(live), &record.part(start_of)) == Undo::ChangedByHand,
+            undo,
             is_ours: record.is_ours(),
+            is_wanted: Some(live.0.as_ref().is_none_or(is_same)),
         }]
+    }
+
+    // Whether it runs is no part: it is no reason to call the start type another one.
+    fn copy_parts(&self, from: &Self::State, to: &mut Self::State, _: &[String]) {
+        match (&from.0, &mut to.0) {
+            (Some(from), Some(to)) => to.startup_type = from.startup_type,
+            _ => *to = from.clone(),
+        }
     }
 
     fn after_lost_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Self::State {
@@ -302,7 +314,9 @@ impl Kind for Service {
         left
     }
 
-    const TELLS_EACH_PART: bool = true;
+    fn tells_each_part(&self) -> bool {
+        true
+    }
 
     fn after_lost_apply(&self, applied: &Self::State, live: &Self::State) -> Self::State {
         let (Some(last), Some(now)) = (&applied.0, &live.0) else {
@@ -341,10 +355,13 @@ impl Kind for Service {
     }
 }
 
+fn start_of(state: &Found<ServiceState>) -> Option<StartType> {
+    state.0.as_ref().map(|state| state.startup_type)
+}
+
 fn plan_start(live: &Found<ServiceState>, record: &Record<Found<ServiceState>>) -> Undo {
-    let start = |state: &Found<ServiceState>| state.0.as_ref().map(|state| state.startup_type);
-    let record = record.part(start);
-    Undo::of(&start(live), &record).unless_untouched(&record)
+    let record = record.part(start_of);
+    Undo::of(&start_of(live), &record).unless_untouched(&record)
 }
 
 // One that started or stopped since is no hand edit and stays as it is. So does one that someone

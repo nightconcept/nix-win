@@ -871,9 +871,17 @@ impl Kind for Taskbar {
     }
 
     // Pins that the user made have a place in the record of their own.
-    fn is_foreign(&self, live: &TaskbarState, record: &Record<TaskbarState>) -> bool {
+    fn is_foreign(
+        &self,
+        _: Option<&Self>,
+        found: Option<&TaskbarState>,
+        live: &TaskbarState,
+        record: &Record<TaskbarState>,
+    ) -> bool {
         let plans = live.file_plans(record);
-        plans.values().any(|plan| *plan == Undo::ChangedByHand)
+        found.is_none_or(|found| found.files != live.files)
+            && self.compare(live) != Comparison::Same
+            && plans.values().any(|plan| *plan == Undo::ChangedByHand)
     }
 
     fn put_back(
@@ -1401,6 +1409,25 @@ mod tests {
         let undone = undo_all(&wanted, &pc, policy, &mut record);
         assert_eq!(undone.changed_by_hand, None);
         assert_eq!(pins_of(&pc), ["Firefox", "Mine"]);
+    }
+
+    // The user kept their pins once, and so the file stayed too.
+    #[test]
+    fn a_layout_that_was_left_unread_still_counts_as_unread() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        set_pins(&pc, &["Firefox".into()]);
+        let wanted = taskbar(&["MSEdge"]);
+        wanted
+            .apply(&pc, &mut wanted.record(&pc, None).unwrap())
+            .unwrap();
+        let mut record = wanted.record(&pc, None).unwrap();
+        let policy = set_policy(&pc);
+        assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
+        assert_eq!(restart(&wanted, &pc, &mut record), None);
+        assert_eq!(pins_of(&pc), ["MSEdge"]);
+        assert!(undo_all(&wanted, &pc, policy, &mut record).changed);
+        assert_eq!(pins_of(&pc), ["Firefox"]);
     }
 
     #[test]

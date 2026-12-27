@@ -78,11 +78,21 @@ impl<S> Record<S> {
     }
 
     /// Marks it for an undo that is about to begin. Save it before the undo: an undo of several
-    /// writes that ends between two of them goes on where it was.
+    /// writes that ends between two of them goes on where it was. Only a kind with an
+    /// `after_lost_undo` of its own makes use of it.
     pub fn begin_undo(&mut self) {
         if self.stage == Stage::Closed {
             self.stage = Stage::Undoing;
         }
+    }
+}
+
+impl<S: Clone> Record<S> {
+    /// Without the mark of an apply that is about to begin.
+    pub(crate) fn before_the_apply(&self) -> Self {
+        let mut record = self.clone();
+        record.close();
+        record
     }
 }
 

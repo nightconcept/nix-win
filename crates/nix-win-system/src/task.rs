@@ -11,7 +11,7 @@ pub use live::LiveTasks;
 use crate::Pc;
 use crate::feature::on_off;
 use crate::record::{Placed, Record};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Part, Undo};
 
 /// A task as the Task Scheduler has it.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,7 +97,22 @@ impl TaskFound {
     }
 }
 
+impl TaskState {
+    // Whether there is a task, and the whole of one that nix-win made.
+    fn definition(&self) -> Option<Option<String>> {
+        self.task.as_ref().map(|task| task.own_xml.clone())
+    }
+
+    fn is_on(&self) -> Option<bool> {
+        self.task.as_ref().map(|task| task.enabled)
+    }
+}
+
 impl ScheduledTask {
+    fn is_on_place(&self) -> String {
+        format!("{} is on", self.key())
+    }
+
     fn refuse_theirs(&self, found: Option<&TaskFound>) -> Result<()> {
         if self.create.is_some() && found.is_some_and(|found| found.own_xml.is_none()) {
             bail!(
@@ -124,6 +139,69 @@ impl Kind for ScheduledTask {
 
     fn target(&self) -> String {
         format!("task {}", self.path)
+    }
+
+    fn places(&self) -> Vec<String> {
+        let definition = self.create.is_some().then(|| self.key());
+        definition.into_iter().chain([self.is_on_place()]).collect()
+    }
+
+    // A task that nix-win made goes as a whole, so whether it is on goes with it.
+    fn parts(&self, live: &TaskState, record: &Record<TaskState>) -> Vec<Part> {
+        let undo = self.plan_undo(live, record);
+        let (definition, is_on) = (
+            record.part(TaskState::definition),
+            record.part(TaskState::is_on),
+        );
+        let is_another = Undo::of(&live.definition(), &definition) == Undo::ChangedByHand;
+        let is_switched = Undo::of(&live.is_on(), &is_on) == Undo::ChangedByHand;
+        let is_whole = definition.is_ours() || is_another;
+        let only = |it: bool| if it { undo.clone() } else { Undo::Nothing };
+        let made = |xml: Option<String>| xml.and_then(|xml| TaskDefinition::from_xml(&xml));
+        vec![
+            Part {
+                place: self.key(),
+                name: self.target(),
+                undo: only(is_whole),
+                is_ours: definition.is_ours(),
+                is_edited: is_another,
+                is_wanted: self
+                    .create
+                    .as_ref()
+                    .map(|wanted| live.definition().and_then(made).as_ref() == Some(wanted)),
+            },
+            Part {
+                place: self.is_on_place(),
+                name: format!("the on or off of {}", self.target()),
+                undo: match &record.original.task {
+                    // The task from before comes back, on or off as the user turned this one.
+                    Some(first)
+                        if first.own_xml.is_some() && undo == Undo::PutBack && is_switched =>
+                    {
+                        Undo::ChangedByHand
+                    }
+                    _ => only(!is_whole),
+                },
+                is_ours: is_on.is_ours(),
+                is_edited: is_switched && live.task.is_some(),
+                is_wanted: Some(live.is_on().is_none_or(|on| on == self.enable)),
+            },
+        ]
+    }
+
+    fn copy_parts(&self, from: &TaskState, to: &mut TaskState, at: &[String]) {
+        if at.contains(&self.key()) {
+            match (&from.task, &mut to.task) {
+                (Some(from), Some(to)) => to.own_xml = from.own_xml.clone(),
+                _ => to.task = from.task.clone(),
+            }
+            to.missing_folders = from.missing_folders.clone();
+        }
+        if at.contains(&self.is_on_place())
+            && let (Some(from), Some(to)) = (&from.task, &mut to.task)
+        {
+            to.enabled = from.enabled;
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -310,15 +388,30 @@ impl Kind for ScheduledTask {
         }
     }
 
+    fn tells_each_part(&self) -> bool {
+        self.create.is_none()
+    }
+
     fn after_lost_apply(&self, applied: &TaskState, live: &TaskState) -> TaskState {
+        if self.create.is_none() && live.task.is_some() {
+            let mut left = applied.clone();
+            if live.is_on() == Some(self.enable) {
+                self.copy_parts(live, &mut left, &[self.is_on_place()]);
+            }
+            return left;
+        }
         let xml = |state: &TaskState| state.task.as_ref().and_then(|task| task.own_xml.clone());
         let is_new = xml(live) != xml(applied);
         let made = xml(live).and_then(|xml| TaskDefinition::from_xml(&xml));
-        // Made, but not yet turned on or off.
         if self.compare(live) == Comparison::Same
             || (is_new && made.is_some() && made == self.create)
         {
-            return live.clone();
+            let mut left = live.clone();
+            // It is on when it is made, and turned off only after that. Someone else turned it off.
+            if let Some(task) = &mut left.task {
+                task.enabled |= self.enable;
+            }
+            return left;
         }
         // The folders are made before the task.
         TaskState {

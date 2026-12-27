@@ -87,6 +87,15 @@ pub struct Part {
     pub undo: Undo,
     /// nix-win has it, or may have it.
     pub is_ours: bool,
+    /// The PC has neither the original nor what nix-win left there.
+    pub is_edited: bool,
+    /// Whether the PC has it as this setting asks. `None` when it asks for nothing there.
+    pub is_wanted: Option<bool>,
+}
+
+/// What nix-win says of what it leaves to someone else.
+pub fn left_as_it_is(name: &str) -> String {
+    format!("{name} is no longer as nix-win left it, so it stays as it is")
 }
 
 /// The place of a registry value.
@@ -163,20 +172,74 @@ pub trait Kind: Serialize + DeserializeOwned {
     }
 
     /// The things that a record tells of, each with what `undo` does to it on a PC of which `read`
-    /// gives `live`.
+    /// gives `live`. They are the same for every setting of a target, and also have those that this
+    /// one asks nothing of.
     fn parts(&self, live: &Self::State, record: &Record<Self::State>) -> Vec<Part> {
+        let undo = self.plan_undo(live, record);
         let parts = self.places().into_iter().map(|place| Part {
             place,
             name: self.target(),
-            undo: self.plan_undo(live, record),
+            is_edited: undo == Undo::ChangedByHand,
+            undo: undo.clone(),
             is_ours: record.is_ours(),
+            is_wanted: Some(!matches!(self.compare(live), Comparison::Differs(_))),
         });
         parts.collect()
     }
 
-    /// Count what is at these places as written by nix-win.
-    fn adopt(&self, found: &Self::State, record: &mut Record<Self::State>, _places: &[String]) {
-        record.applied = found.clone();
+    /// Make `to` tell the same of these places as `from`.
+    fn copy_parts(&self, from: &Self::State, to: &mut Self::State, _places: &[String]) {
+        *to = from.clone();
+    }
+
+    /// The parts that nix-win has and that this setting no longer asks for.
+    fn dropped(&self, live: &Self::State, record: &Record<Self::State>) -> Vec<Part> {
+        // An apply that is only about to begin is no doubt.
+        let record = record.before_the_apply();
+        let parts = self.parts(live, &record).into_iter();
+        parts
+            .filter(|part| part.is_wanted.is_none() && part.is_ours)
+            .collect()
+    }
+
+    /// A record of these parts alone. The others look as if nix-win never wrote them.
+    fn record_of(
+        &self,
+        parts: &[Part],
+        live: &Self::State,
+        record: &Record<Self::State>,
+    ) -> Record<Self::State> {
+        let mut only = record.before_the_apply();
+        let all = self.parts(live, record).into_iter().map(|part| part.place);
+        let others: Vec<String> = all
+            .filter(|place| !parts.iter().any(|part| part.place == *place))
+            .collect();
+        self.copy_parts(live, &mut only.original, &others);
+        self.copy_parts(live, &mut only.applied, &others);
+        only
+    }
+
+    /// From now on these parts are as nix-win found them.
+    fn forget(&self, parts: &[Part], live: &Self::State, record: &mut Record<Self::State>) {
+        let places: Vec<String> = parts.iter().map(|part| part.place.clone()).collect();
+        self.copy_parts(live, &mut record.original, &places);
+        self.copy_parts(live, &mut record.applied, &places);
+    }
+
+    /// Put back what this setting no longer asks for, as an undo does.
+    fn put_back_dropped(
+        &self,
+        pc: &Pc,
+        live: &Self::State,
+        record: &mut Record<Self::State>,
+    ) -> Result<Outcome> {
+        let dropped = self.dropped(live, record);
+        if dropped.is_empty() {
+            return Ok(Outcome::default());
+        }
+        let done = self.undo(pc, &mut self.record_of(&dropped, live, record))?;
+        self.forget(&dropped, &self.read(pc)?, record);
+        Ok(done)
     }
 
     fn validate(&self) -> Result<()>;
@@ -253,7 +316,9 @@ pub trait Kind: Serialize + DeserializeOwned {
     fn record(&self, pc: &Pc, last: Option<&Record<Self::State>>) -> Result<Record<Self::State>> {
         let live = self.read(pc)?;
         let Some(last) = last else {
-            return Ok(Record::begin(live));
+            let mut first = Record::begin(live.clone());
+            self.catch_up(pc, &live, &mut first);
+            return Ok(first);
         };
         self.check_record(last)?;
         let mut last = last.clone();
@@ -266,10 +331,38 @@ pub trait Kind: Serialize + DeserializeOwned {
         record.open();
     }
 
-    /// Whether applying would replace what someone else left there: neither the original nor what
-    /// nix-win last wrote.
-    fn is_foreign(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
-        self.changed_by_hand(live, record).is_some()
+    /// Whether applying would replace what someone else left in one of the parts: neither the
+    /// original, nor what nix-win last wrote, nor what `last` asked for, the setting that nix-win
+    /// applied before. With `found`, only what they wrote since the PC read like that.
+    fn is_foreign(
+        &self,
+        last: Option<&Self>,
+        found: Option<&Self::State>,
+        live: &Self::State,
+        record: &Record<Self::State>,
+    ) -> bool {
+        let last = last.map(|last| last.parts(live, record));
+        let differs = |part: &Part| part.is_edited && part.is_wanted == Some(false);
+        let is_new = |part: &Part| {
+            found.is_none_or(|found| {
+                let mut before = live.clone();
+                self.copy_parts(found, &mut before, std::slice::from_ref(&part.place));
+                before != *live
+            })
+        };
+        // What nix-win never had there is the original from now on.
+        let was_asked = |part: &Part| {
+            last.as_ref().is_none_or(|last| {
+                let mut last = last.iter().filter(|last| last.place == part.place);
+                last.any(|last| match last.is_wanted {
+                    Some(is_so) => !is_so,
+                    None => part.is_ours,
+                })
+            })
+        };
+        let parts = self.parts(live, record);
+        let mut parts = parts.iter().filter(|part| differs(part));
+        parts.any(|part| is_new(part) && was_asked(part))
     }
 
     /// What `undo` leaves, since it is no longer as nix-win left it.
@@ -277,14 +370,14 @@ pub trait Kind: Serialize + DeserializeOwned {
         let parts = self.parts(live, record).into_iter();
         let changed = parts.filter(|part| part.undo == Undo::ChangedByHand);
         let names: Vec<String> = changed.map(|part| part.name).collect();
-        let is = if names.len() > 1 { "are" } else { "is" };
-        let it = if names.len() > 1 {
-            "they stay as they are"
-        } else {
-            "it stays as it is"
-        };
-        let names = names.join(" and ");
-        (!names.is_empty()).then(|| format!("{names} {is} no longer as nix-win left it, so {it}"))
+        match names.as_slice() {
+            [] => None,
+            [name] => Some(left_as_it_is(name)),
+            names => Some(format!(
+                "{} are no longer as nix-win left them, so they stay as they are",
+                names.join(" and ")
+            )),
+        }
     }
 
     fn apply(&self, pc: &Pc, record: &mut Record<Self::State>) -> Result<Outcome> {
@@ -298,17 +391,33 @@ pub trait Kind: Serialize + DeserializeOwned {
         record: &mut Record<Self::State>,
         found: Option<&Self::State>,
     ) -> Result<Outcome> {
-        self.validate()?;
-        self.check_record(record)?;
-        let live = self.read(pc)?;
-        if let Some(outcome) = self.keep(&live, record) {
-            return Ok(outcome);
-        }
-        if found.is_some_and(|found| *found != live) && self.is_foreign(&live, record) {
-            bail!("someone else changed it while this ran, so it stays as it is");
-        }
-        let mut outcome = self.write_recorded(pc, &live, record)?;
-        outcome.notes.extend(self.remark(&live));
+        let prepared = (|| {
+            self.validate()?;
+            self.check_record(record)?;
+            let live = self.read(pc)?;
+            if found.is_some() && self.is_foreign(None, found, &live, record) {
+                bail!("someone else changed it while this ran, so it stays as it is");
+            }
+            let dropped = self.put_back_dropped(pc, &live, record)?;
+            let live = if dropped.changed {
+                self.read(pc)?
+            } else {
+                live
+            };
+            Ok((live, dropped))
+        })();
+        // An error that says that nothing was written leaves no doubt about that.
+        let (live, dropped) = prepared.inspect_err(|_| record.close())?;
+        let mut outcome = match self.keep(&live, record) {
+            Some(outcome) => outcome,
+            None => {
+                let mut outcome = self.write_recorded(pc, &live, record)?;
+                outcome.notes.extend(self.remark(&live));
+                outcome
+            }
+        };
+        outcome.changed |= dropped.changed;
+        outcome.changed_by_hand = dropped.changed_by_hand;
         Ok(outcome)
     }
 
@@ -356,7 +465,16 @@ pub trait Kind: Serialize + DeserializeOwned {
 
     /// What an apply does to a PC that is as wanted: it only updates the record.
     fn keep(&self, live: &Self::State, record: &mut Record<Self::State>) -> Option<Outcome> {
+        let dropped = self.dropped(live, record);
+        if dropped.iter().any(|part| part.undo == Undo::PutBack) {
+            return None;
+        }
         let mut outcome = self.nothing_to_apply(live)?;
+        if !dropped.is_empty() {
+            let only = self.record_of(&dropped, live, record);
+            outcome.changed_by_hand = self.changed_by_hand(live, &only);
+            self.forget(&dropped, live, record);
+        }
         record.set(self.merge(record, live, live));
         record.close();
         outcome.restart_explorer |= self.restart_due(&record.applied);
@@ -374,7 +492,9 @@ pub trait Kind: Serialize + DeserializeOwned {
     }
 
     /// Whether `after_lost_apply` tells for each part whether the lost apply wrote it.
-    const TELLS_EACH_PART: bool = false;
+    fn tells_each_part(&self) -> bool {
+        false
+    }
 
     /// What a lost apply left, as far as the PC tells: `applied`, with those parts of `live` that
     /// are as wanted. A setting with several writes can have been ended between two of them.
@@ -406,7 +526,8 @@ pub trait Kind: Serialize + DeserializeOwned {
         if left != record.applied {
             record.set(self.merge(record, &record.applied, &left));
         }
-        if Self::TELLS_EACH_PART || left == *live {
+        // An earlier setting may have asked for a part that this one can't tell of.
+        if left == *live || (self.tells_each_part() && !record.is_unclear()) {
             record.settled();
         }
     }
@@ -484,9 +605,17 @@ macro_rules! settings {
             pub fn adopt(&self, found: &Value, record: &mut Record, at: &[String]) -> Result<()> {
                 match self { $(Self::$variant(k) => {
                     let mut typed = record.typed()?;
-                    k.adopt(&state::<$kind>(found)?, &mut typed, at);
+                    k.copy_parts(&state::<$kind>(found)?, &mut typed.applied, at);
                     *record = typed.to_json()?;
                     Ok(())
+                })+ }
+            }
+
+            /// What an apply puts back or leaves, since nix-win has it and this setting no longer
+            /// asks for it.
+            pub fn dropped(&self, live: &Value, record: &Record) -> Result<Vec<Part>> {
+                match self { $(Self::$variant(k) => {
+                    Ok(k.dropped(&state::<$kind>(live)?, &record.typed()?))
                 })+ }
             }
 
@@ -575,14 +704,24 @@ macro_rules! settings {
                 })+ }
             }
 
-            /// Whether applying this, or another setting of the same target, would replace what
-            /// someone else left there. Ask it of a record that was settled.
-            pub fn is_foreign(&self, live: &Value, record: &Record) -> Result<bool> {
-                match self { $(Self::$variant(k) => {
-                    let live = state::<$kind>(live)?;
-                    let differs = matches!(k.compare(&live), Comparison::Differs(_));
-                    Ok(differs && k.is_foreign(&live, &record.typed()?))
-                })+ }
+            /// Whether applying this would replace what someone else left there since `last`, the
+            /// setting of the same target that nix-win applied before it. With `found`, only what
+            /// they wrote since `read` gave that. Ask it of a record that was settled.
+            pub fn is_foreign(
+                &self,
+                last: &Setting,
+                found: Option<&Value>,
+                live: &Value,
+                record: &Record,
+            ) -> Result<bool> {
+                match (self, last) {
+                    $((Self::$variant(k), Self::$variant(last)) => {
+                        let found = found.map(state::<$kind>).transpose()?;
+                        let live = state::<$kind>(live)?;
+                        Ok(k.is_foreign(Some(last), found.as_ref(), &live, &record.typed()?))
+                    })+
+                    _ => bail!("{} isn't {}", self.target(), last.target()),
+                }
             }
 
             /// What `undo` would do to a PC of which `read` gives `live`.

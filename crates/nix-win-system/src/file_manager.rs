@@ -91,20 +91,29 @@ impl Kind for FileManager {
     fn parts(&self, live: &Self::State, record: &Record<Self::State>) -> Vec<Part> {
         let values = Self::values_of_any().into_iter().flatten();
         let plans = plan_values(live, record).into_iter().enumerate();
-        let parts = values.zip(plans).map(|(value, (at, undo))| Part {
-            place: value.key(),
-            name: format!("{}, for {},", value.target(), self.target()),
-            undo,
-            is_ours: record.part(|values| values[at].value.clone()).is_ours(),
+        let wanted = self.values().unwrap_or_default();
+        let parts = values.zip(plans).map(|(value, (at, undo))| {
+            let one = record.part(|values| values[at].clone());
+            let mut wanted = wanted.iter().filter(|wanted| wanted.key() == value.key());
+            Part {
+                place: value.key(),
+                name: format!("{}, for {},", value.target(), self.target()),
+                undo,
+                is_ours: one.part(|state| state.value.clone()).is_ours(),
+                is_edited: live[at].plan_undo(&one) == Undo::ChangedByHand,
+                is_wanted: wanted
+                    .next()
+                    .map(|wanted| wanted.compare(&live[at]) == Comparison::Same),
+            }
         });
         parts.collect()
     }
 
-    fn adopt(&self, found: &Self::State, record: &mut Record<Self::State>, at: &[String]) {
+    fn copy_parts(&self, from: &Self::State, to: &mut Self::State, at: &[String]) {
         let values = Self::values_of_any().into_iter().flatten();
         for (index, value) in values.enumerate() {
             if at.contains(&value.key()) {
-                record.applied[index] = found[index].clone();
+                to[index] = from[index].clone();
             }
         }
     }
@@ -193,7 +202,9 @@ impl Kind for FileManager {
         Undo::of_parts(plan_values(live, record))
     }
 
-    const TELLS_EACH_PART: bool = true;
+    fn tells_each_part(&self) -> bool {
+        true
+    }
 
     fn after_lost_apply(&self, applied: &Self::State, live: &Self::State) -> Self::State {
         let (Ok(places), Ok(values)) = (Self::values_of_any(), self.values()) else {

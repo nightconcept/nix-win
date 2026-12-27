@@ -8,7 +8,7 @@ use crate::Pc;
 use crate::feature::check_plain_name;
 use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, Registry};
-use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::setting::{Comparison, Kind, Outcome, Part, Undo};
 use crate::tools::{Tools, succeeded};
 
 pub trait Apps: Send + Sync {
@@ -52,9 +52,21 @@ fn plan_undo(live: &[String], record: &Record<Vec<String>>, why: impl FnOnce() -
     }
 }
 
-// One that came back after it was removed. The user wants it, and removing it can't be undone.
-fn is_back(live: &[String], record: &Record<Vec<String>>) -> bool {
-    !live.is_empty() && record.applied.is_empty()
+// One that came back after it was removed counts as an edit: the user wants it, and removing it
+// can't be undone. One that is there still, in another version, doesn't.
+fn part_of(
+    app: &impl Kind<State = Vec<String>>,
+    live: &Vec<String>,
+    record: &Record<Vec<String>>,
+) -> Part {
+    Part {
+        place: app.key(),
+        name: app.target(),
+        undo: app.plan_undo(live, record),
+        is_ours: record.is_ours(),
+        is_edited: !live.is_empty() && record.applied.is_empty(),
+        is_wanted: Some(live.is_empty()),
+    }
 }
 
 impl Kind for RemoveApp {
@@ -101,8 +113,8 @@ impl Kind for RemoveApp {
         })
     }
 
-    fn is_foreign(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> bool {
-        is_back(live, record)
+    fn parts(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> Vec<Part> {
+        vec![part_of(self, live, record)]
     }
 
     fn put_back(&self, _: &Pc, _: &Vec<String>, _: &Record<Vec<String>>) -> Result<Outcome> {
@@ -153,8 +165,8 @@ impl Kind for DeprovisionApp {
         })
     }
 
-    fn is_foreign(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> bool {
-        is_back(live, record)
+    fn parts(&self, live: &Vec<String>, record: &Record<Vec<String>>) -> Vec<Part> {
+        vec![part_of(self, live, record)]
     }
 
     fn put_back(&self, _: &Pc, _: &Vec<String>, _: &Record<Vec<String>>) -> Result<Outcome> {

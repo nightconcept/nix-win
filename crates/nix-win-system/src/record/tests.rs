@@ -430,7 +430,7 @@ fn an_apply_that_was_interrupted_goes_on_and_can_be_undone() {
                 let mut kept = Some(settled.clone());
                 let live = setting.read(&pc).unwrap();
                 assert!(
-                    !setting.is_foreign(&live, &settled).unwrap(),
+                    !setting.is_foreign(&setting, None, &live, &settled).unwrap(),
                     "{name}, after {writes} writes"
                 );
                 let partly = (fake.world().clone(), kept.clone());

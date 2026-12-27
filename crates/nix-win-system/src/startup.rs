@@ -192,12 +192,21 @@ impl Kind for Startup {
             name: format!("the on or off of {}", self.target()),
             undo: plan_approved(live, record),
             is_ours: record.part(|state| state.approved.value.clone()).is_ours(),
+            is_edited: Undo::of(&live.is_on(), &record.part(StartupState::is_on))
+                == Undo::ChangedByHand,
+            is_wanted: Some(live.is_on() == self.enable),
         };
+        let runs = record.part(StartupState::run);
         let run = Part {
             place: self.run_place(),
             name: format!("the command of {}", self.target()),
             undo: self.plan_entry(live, record),
-            is_ours: record.part(|state| state.run().value).is_ours(),
+            is_ours: runs.part(|run| run.value.clone()).is_ours(),
+            is_edited: live.run().plan_undo(&runs) == Undo::ChangedByHand,
+            is_wanted: self
+                .command
+                .as_ref()
+                .map(|command| live.run().is(Data::text(command).to_raw().as_ref())),
         };
         let has_run = self.from == StartupSource::Hkcu;
         std::iter::once(approved)
@@ -205,12 +214,12 @@ impl Kind for Startup {
             .collect()
     }
 
-    fn adopt(&self, found: &StartupState, record: &mut Record<StartupState>, at: &[String]) {
+    fn copy_parts(&self, from: &StartupState, to: &mut StartupState, at: &[String]) {
         if at.contains(&registry_place(self.from.approved_path(), &self.name)) {
-            record.applied.approved = found.approved.clone();
+            to.approved = from.approved.clone();
         }
         if at.contains(&self.run_place()) {
-            record.applied.entry = found.entry.clone();
+            to.entry = from.entry.clone();
         }
     }
 
@@ -291,12 +300,7 @@ impl Kind for Startup {
     fn compare(&self, live: &StartupState) -> Comparison {
         if let (Some(command), StartupEntry::Run(run)) = (&self.command, &live.entry) {
             let wanted = Data::text(command).to_raw();
-            if !run
-                .value
-                .as_ref()
-                .zip(wanted.as_ref())
-                .is_some_and(|(a, b)| a.reads_as(b))
-            {
+            if !run.is(wanted.as_ref()) {
                 return Comparison::Differs(format!(
                     "startup entry {}: {} -> {}",
                     self.name,
@@ -346,7 +350,9 @@ impl Kind for Startup {
         Undo::of_parts([self.plan_entry(live, record), plan_approved(live, record)])
     }
 
-    const TELLS_EACH_PART: bool = true;
+    fn tells_each_part(&self) -> bool {
+        true
+    }
 
     fn after_lost_apply(&self, applied: &StartupState, live: &StartupState) -> StartupState {
         let mut left = applied.clone();

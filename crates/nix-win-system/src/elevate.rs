@@ -234,9 +234,15 @@ pub enum Pretend {
     LoseResults,
 }
 
-/// What [`run`] does, but in this process and to `pc`, without a prompt.
+/// What [`run`] does, but in this process and without a prompt. `administrator` is the PC as the
+/// administrator's step sees it.
 #[cfg(any(test, feature = "testing"))]
-pub fn pretend(pc: &Pc, operations: Vec<Operation>, how: Pretend) -> Result<Elevated> {
+pub fn pretend(
+    pc: &Pc,
+    administrator: &Pc,
+    operations: Vec<Operation>,
+    how: Pretend,
+) -> Result<Elevated> {
     let refused = |error: anyhow::Error| Elevated::Refused(format!("{error:#}"));
     if let Err(error) = operations.iter().try_for_each(check) {
         return Ok(refused(error));
@@ -249,7 +255,7 @@ pub fn pretend(pc: &Pc, operations: Vec<Operation>, how: Pretend) -> Result<Elev
         return Ok(Elevated::Declined);
     }
     let left = || operations.iter().zip(&settled).filter(|(_, s)| s.is_none());
-    if let Err(error) = left().try_for_each(|(operation, _)| operation.check_on(pc)) {
+    if let Err(error) = left().try_for_each(|(operation, _)| operation.check_on(administrator)) {
         return Ok(refused(error));
     }
     let mut count = 0;
@@ -260,7 +266,7 @@ pub fn pretend(pc: &Pc, operations: Vec<Operation>, how: Pretend) -> Result<Elev
         count += 1;
         match how {
             Pretend::EndAfter(most) if count > most => OperationResult::Unknown,
-            _ => operation.carry_out(pc),
+            _ => operation.carry_out(administrator),
         }
     });
     let results = results.collect();
