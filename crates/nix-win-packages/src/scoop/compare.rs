@@ -45,14 +45,20 @@ pub fn compare(desired: &Desired, observed: &Observed, activation: Activation) -
     // An app that has to wait keeps its old needs instead of getting new ones, which can change what
     // happens to other apps, so the walk starts again with it.
     let mut waiting = BTreeMap::new();
+    let mut moves = Moves::default();
     let walk = loop {
-        let mut walk = Walk::new(desired, observed, &blocked, waiting, buckets.clone());
+        let mut walk = Walk::new(desired, observed, &blocked, waiting, moves, buckets.clone());
         walk.run(desired);
+        if walk.move_needs(desired) {
+            (waiting, moves) = (walk.waiting, walk.moves);
+            continue;
+        }
         if walk.found.is_empty() {
             break walk;
         }
         waiting = walk.waiting;
         waiting.extend(walk.found);
+        moves = Moves::default();
     };
     let is_left = |app: &&Installed| {
         let key = app.name.to_ascii_lowercase();
@@ -124,6 +130,14 @@ fn plan_pin_or_block(bucket: &Bucket, observed: &Observed, plan: &mut crate::Pla
     true
 }
 
+/// Which undeclared needs come from the bucket that an app names, by name in lower case.
+#[derive(Default)]
+struct Moves {
+    to: BTreeMap<String, String>,
+    /// Two apps want them from two buckets.
+    refused: BTreeSet<String>,
+}
+
 struct Walk<'a> {
     observed: &'a Observed,
     declared: BTreeMap<String, &'a App>,
@@ -131,10 +145,14 @@ struct Walk<'a> {
     blocked: &'a BTreeSet<String>,
     waiting: BTreeMap<String, String>,
     found: BTreeMap<String, String>,
+    moves: Moves,
+    /// The needs that locked manifests name with a bucket, each with the app and that bucket.
+    named: BTreeMap<String, BTreeSet<(String, String)>>,
     visited: BTreeSet<String>,
     kept: BTreeSet<String>,
     unknown: Vec<String>,
-    behind: BTreeSet<String>,
+    /// The apps that can't be put as declared, each with the reason.
+    behind: BTreeMap<String, String>,
     source: BTreeMap<String, Option<String>>,
     needs: Needs,
     plan: crate::Plan,
@@ -146,6 +164,7 @@ impl<'a> Walk<'a> {
         observed: &'a Observed,
         blocked: &'a BTreeSet<String>,
         waiting: BTreeMap<String, String>,
+        moves: Moves,
         plan: crate::Plan,
     ) -> Self {
         Self {
@@ -163,10 +182,12 @@ impl<'a> Walk<'a> {
             blocked,
             waiting,
             found: BTreeMap::new(),
+            moves,
+            named: BTreeMap::new(),
             visited: BTreeSet::new(),
             kept: BTreeSet::new(),
             unknown: Vec::new(),
-            behind: BTreeSet::new(),
+            behind: BTreeMap::new(),
             source: BTreeMap::new(),
             needs: Needs::new(),
             plan,
@@ -185,16 +206,63 @@ impl<'a> Walk<'a> {
         }
         self.keep_unpackers();
         for (app, needs) in &self.needs {
-            if let Some(need) = needs.iter().find(|need| self.behind.contains(*need)) {
-                // Once this app waits, nothing visits a need that is neither declared nor installed.
-                let is_named =
-                    self.declared.contains_key(need) || self.observed.installed(need).is_some();
-                let reason = self.waiting.get(need).filter(|_| !is_named);
+            if let Some(need) = needs.iter().find(|need| self.behind.contains_key(*need)) {
+                // Once this app waits, an undeclared need may not be reported on its own.
+                let is_declared = self.declared.contains_key(need);
+                let reason = self.behind.get(need).filter(|_| !is_declared);
                 let reason = reason.map_or(String::new(), |why| format!(": {why}"));
                 let why = format!("it needs {need}, which can't be put as declared{reason}");
                 self.found.entry(app.clone()).or_insert(why);
             }
         }
+    }
+
+    /// Decide which needs to take from another bucket than this walk did. True when the walk has to start
+    /// again with that.
+    fn move_needs(&mut self, desired: &Desired) -> bool {
+        // What the apps that stay as they are name counts too.
+        let mut staying = Vec::new();
+        for app in self.observed.apps.iter().filter(|app| !app.global) {
+            let key = app.name.to_ascii_lowercase();
+            let stays = self.kept.contains(&key) || desired.cleanup == Cleanup::None;
+            if stays && !self.needs.contains_key(&key) {
+                for reference in app.depends.iter().flatten() {
+                    if let Ok((Some(bucket), need)) = parse_reference(reference) {
+                        staying.push((need, key.clone(), bucket.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+        let mut has_changed = false;
+        for (need, named) in &self.named {
+            let by = |app: &String| named.iter().any(|(by, _)| by == app);
+            let others = staying.iter().filter(|(of, app, _)| of == need && !by(app));
+            let buckets = named.iter().map(|(_, bucket)| bucket);
+            let buckets: BTreeSet<_> = buckets.chain(others.map(|(_, _, bucket)| bucket)).collect();
+            let is_open = !self.declared.contains_key(need) && !self.moves.refused.contains(need);
+            if !is_open {
+                continue;
+            }
+            if buckets.len() > 1 {
+                if self.moves.to.remove(need).is_some() {
+                    self.moves.refused.insert(need.clone());
+                    has_changed = true;
+                }
+                continue;
+            }
+            let source = self.source.get(need).and_then(Option::as_deref);
+            for bucket in buckets {
+                let is_there = source.is_some_and(|source| source.eq_ignore_ascii_case(bucket));
+                if !is_there
+                    && !self.moves.to.contains_key(need)
+                    && self.manifest(bucket, need).is_some()
+                {
+                    self.moves.to.insert(need.clone(), bucket.clone());
+                    has_changed = true;
+                }
+            }
+        }
+        has_changed
     }
 
     fn is_declared_bucket(&self, bucket: &str) -> bool {
@@ -279,6 +347,10 @@ impl<'a> Walk<'a> {
                 Ok((bucket, need)) => {
                     self.visit(&need, &need, bucket.as_deref(), name);
                     let problem = self.wrong_need(reference, bucket.as_deref(), &need);
+                    if let Some(bucket) = bucket {
+                        let named = self.named.entry(need.clone()).or_default();
+                        named.insert((key.to_string(), bucket.to_ascii_lowercase()));
+                    }
                     needs.push(need);
                     problem
                 }
@@ -366,9 +438,9 @@ impl<'a> Walk<'a> {
         if let Some(app) = installed {
             self.source.insert(key.to_string(), app.bucket.clone());
             if app.unreadable {
-                self.behind.insert(key.to_string());
                 let why =
                     "its install record can't be read, so it may be held and is left as it is";
+                self.behind.insert(key.to_string(), why.into());
                 self.plan.problem(SCOOP, name, why);
                 self.stay(app);
                 return;
@@ -380,14 +452,16 @@ impl<'a> Walk<'a> {
             }
         }
         let working = installed.filter(|app| !app.failed);
-        let bucket = match (declared, working) {
-            (Some(app), _) => Some(app.bucket.as_str()),
-            (None, Some(app)) => app.bucket.as_deref(),
-            (None, None) => wanted_bucket.or_else(|| self.find_bucket(key)),
+        let moved = self.moves.to.get(key).cloned();
+        let bucket = match (declared, &moved, working) {
+            (Some(app), _, _) => Some(app.bucket.as_str()),
+            (None, Some(bucket), _) => Some(bucket.as_str()),
+            (None, None, Some(app)) => app.bucket.as_deref(),
+            (None, None, None) => wanted_bucket.or_else(|| self.find_bucket(key)),
         };
         if let Some(why) = self.waiting.get(key).cloned() {
-            self.behind.insert(key.to_string());
-            self.plan.problem(SCOOP, name, why);
+            self.plan.problem(SCOOP, name, &why);
+            self.behind.insert(key.to_string(), why);
             if let Some(app) = installed {
                 self.stay(app);
             }
@@ -408,8 +482,8 @@ impl<'a> Walk<'a> {
         }
         self.source.insert(key.to_string(), bucket.map(Into::into));
         if let Some(bucket) = bucket.filter(|bucket| self.is_blocked(bucket)) {
-            self.behind.insert(key.to_string());
             let why = format!("bucket {bucket} can't be put at its locked commit");
+            self.behind.insert(key.to_string(), why.clone());
             match working {
                 Some(app) => {
                     self.leave(name, &why);
@@ -482,9 +556,9 @@ impl<'a> Walk<'a> {
         let key = app.name.to_ascii_lowercase();
         let version = app.version.as_deref().unwrap_or("an unknown version");
         if app.failed || app.broken {
-            self.behind.insert(key);
             let why =
                 format!("it is held at {version}, so its unfinished install is left as it is");
+            self.behind.insert(key, why.clone());
             match declared {
                 Some(_) => self.plan.problem(SCOOP, &app.name, why),
                 None => self.leave(&app.name, &why),
@@ -535,13 +609,13 @@ impl<'a> Walk<'a> {
             Some(Action::Update { from, to })
         };
         if let (Some(_), Some(programs)) = (&action, self.observed.running.get(&key)) {
-            self.behind.insert(key);
             let message = format!(
                 "can't change to {} while it runs; close {} and run this again",
                 manifest.version,
                 list(programs)
             );
-            self.plan.problem(SCOOP, name, message);
+            self.plan.problem(SCOOP, name, &message);
+            self.behind.insert(key, message);
             self.stay(app);
             return;
         }
@@ -563,16 +637,16 @@ impl<'a> Walk<'a> {
     }
 
     fn missing(&mut self, key: &str, name: &str, bucket: Option<&str>, needed_by: &str) {
-        self.behind.insert(key.to_string());
         let installed = self.observed.installed(key);
+        let place = match bucket.map(|b| (b, self.locked.get(&b.to_ascii_lowercase()))) {
+            Some((bucket, Some(rev))) => format!("bucket {bucket} at {}", &rev[..8]),
+            Some((bucket, None)) => format!("bucket {bucket}"),
+            None => "any declared bucket".to_string(),
+        };
+        let mut message = format!("there is no such app in {place}");
+        self.behind.insert(key.to_string(), message.clone());
         // An app that is only a need and not installed is reported by the app that needs it.
         if installed.is_some() || self.declared.contains_key(key) {
-            let place = match bucket.map(|b| (b, self.locked.get(&b.to_ascii_lowercase()))) {
-                Some((bucket, Some(rev))) => format!("bucket {bucket} at {}", &rev[..8]),
-                Some((bucket, None)) => format!("bucket {bucket}"),
-                None => "any declared bucket".to_string(),
-            };
-            let mut message = format!("there is no such app in {place}");
             if needed_by != name {
                 message += &format!(" (needed by {needed_by})");
             }
@@ -1441,6 +1515,95 @@ mod tests {
     }
 
     #[test]
+    fn a_need_named_with_its_bucket_moves_there() {
+        let both = |apps: &[&str], main: &[(&str, Manifest)], lib: Installed| {
+            let mut desired = desired(&[], Cleanup::None);
+            desired.buckets.push(Bucket {
+                name: "extras".into(),
+                url: "https://h/extras".into(),
+                rev: REV.into(),
+            });
+            for app in apps {
+                let (bucket, name) = app.split_once('/').unwrap();
+                desired.apps.push(App {
+                    bucket: bucket.into(),
+                    name: name.into(),
+                    hold: None,
+                });
+            }
+            let extras = [
+                ("app", manifest("2.0", &["Extras/Lib"])),
+                ("lib", manifest("2.0", &[])),
+            ];
+            let observed = Observed {
+                apps: vec![lib],
+                buckets: vec![bucket("main", REV, main), bucket("extras", REV, &extras)],
+                ..Observed::default()
+            };
+            (desired, observed)
+        };
+        let main = [
+            ("lib", manifest("1.0", &[])),
+            ("other", manifest("1.0", &["lib"])),
+            ("strict", manifest("1.0", &["main/lib"])),
+        ];
+        let lib = || installed("lib", "1.0", "main");
+        let moves = "reinstall lib 1.0 -> 2.0 from extras";
+        let install = "install app 2.0 from extras";
+
+        let (desired, observed) = both(&["extras/app"], &main, lib());
+        assert_eq!(switch(&desired, &observed), [moves, install]);
+        // Also when an app without a preference is looked at first.
+        let (desired, observed) = both(&["main/other", "extras/app"], &main, lib());
+        assert_eq!(
+            switch(&desired, &observed),
+            [moves, "install other 1.0 from main", install]
+        );
+        // Two apps that each name another bucket.
+        let (desired, observed) = both(&["main/strict", "extras/app"], &main, lib());
+        assert_eq!(
+            switch(&desired, &observed),
+            [
+                "install strict 1.0 from main",
+                "app: it needs Extras/Lib, but lib comes from bucket main",
+            ]
+        );
+        // One that stays as it is names the other bucket.
+        let (desired, mut observed) = both(&["main/strict", "extras/app"], &main, lib());
+        observed.apps.push(Installed {
+            depends: Some(vec!["main/lib".into()]),
+            held: true,
+            ..installed("strict", "0.9", "main")
+        });
+        let lines = switch(&desired, &observed);
+        assert!(lines.contains(&"app: it needs Extras/Lib, but lib comes from bucket main".into()));
+
+        let held = Installed {
+            held: true,
+            ..lib()
+        };
+        let (desired, observed) = both(&["extras/app"], &main, held);
+        let lines = switch(&desired, &observed);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("but lib comes from bucket main")
+        );
+        let (desired, mut observed) = both(&["extras/app"], &main, lib());
+        observed
+            .running
+            .insert("lib".into(), BTreeSet::from(["lib.exe".to_string()]));
+        assert_eq!(
+            switch(&desired, &observed),
+            [
+                "app: it needs lib, which can't be put as declared: can't change to 2.0 while it \
+                 runs; close lib.exe and run this again"
+            ]
+        );
+    }
+
+    #[test]
     fn a_blocked_bucket_claims_only_the_needs_it_has() {
         let refused = |manifests: &[(&str, Manifest)]| {
             let mut bucket = bucket("extras", "x", manifests);
@@ -1638,6 +1801,20 @@ mod tests {
 
     const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "7zip"];
 
+    /// Some name the bucket.
+    fn needs(random: &mut Random) -> Vec<String> {
+        let mut needs = random.some(12);
+        for need in &mut needs {
+            if random.chance(30) {
+                *need = format!(
+                    "{}/{need}",
+                    ["main", "extras", "undeclared"][random.below(3)]
+                );
+            }
+        }
+        needs
+    }
+
     fn world(random: &mut Random) -> (Desired, Observed) {
         let mut buckets = Vec::new();
         for name in ["main", "extras", "undeclared"] {
@@ -1645,7 +1822,7 @@ mod tests {
             for app in NAMES {
                 if random.chance(80) {
                     let version = ["1.0", "2.0", "nightly"][random.below(3)];
-                    let depends = random.some(12);
+                    let depends = needs(random);
                     let depends: Vec<_> = depends.iter().map(String::as_str).collect();
                     manifests.push((app, manifest(version, &depends)));
                 }
@@ -1671,7 +1848,7 @@ mod tests {
                 broken: random.chance(10),
                 unreadable: random.chance(3),
                 global: random.chance(10),
-                depends: random.chance(97).then(|| random.some(12)),
+                depends: random.chance(97).then(|| needs(random)),
                 ..installed(&name, version, from)
             });
             if random.chance(5) {
@@ -1891,7 +2068,8 @@ mod tests {
                     continue;
                 }
                 for need in app.depends.iter().flatten() {
-                    assert!(!removed(need), "{} needs {need}", app.name);
+                    let need = app_key(need).unwrap();
+                    assert!(!removed(&need), "{} needs {need}", app.name);
                 }
             }
         });
