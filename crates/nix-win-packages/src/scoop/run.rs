@@ -26,7 +26,7 @@ fn new_version(action: &Action) -> Option<&str> {
 }
 
 impl Scoop<'_> {
-    /// Carry out a plan.
+    /// Carry out a plan, and `say` each step before it starts.
     ///
     /// Everything is downloaded before the first app changes. An app keeps its installed version, and
     /// what that version needs stays installed, when the new version or anything it needs can't be
@@ -34,7 +34,7 @@ impl Scoop<'_> {
     ///
     /// Scoop's config ends as it was; when it can't be put back, that is a problem that names the file,
     /// and the next `read` or `apply` tries again.
-    pub fn apply(&self, plan: &Plan) -> Report {
+    pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan);
         if let Err(error) = recover(&self.setup) {
             report.problem(SCOOP, "nothing was changed", &error);
@@ -50,7 +50,7 @@ impl Scoop<'_> {
                 return report;
             }
         };
-        self.change_all(plan, &mut report);
+        self.change_all(plan, say, &mut report);
         if let Err(error) = paused.end(&self.setup.config) {
             let error = error.context("Scoop's config is not as it was");
             report.problem(SCOOP, "config", &error);
@@ -58,17 +58,18 @@ impl Scoop<'_> {
         report
     }
 
-    fn change_all(&self, plan: &Plan, report: &mut Report) {
-        let failed_buckets = self.pin_all(plan, report);
+    fn change_all(&self, plan: &Plan, say: &dyn Fn(&str), report: &mut Report) {
+        let failed_buckets = self.pin_all(plan, say, report);
         let mut failed = BTreeSet::new();
         for change in &plan.changes {
-            if new_version(&change.action).is_none() {
+            let Some(version) = new_version(&change.action) else {
                 continue;
-            }
+            };
             let bucket = change.source.clone().unwrap_or_default();
             let result = if failed_buckets.contains(&bucket.to_ascii_lowercase()) {
                 Err(anyhow!("bucket {bucket} is not at its locked commit"))
             } else {
+                say(&format!("{SCOOP}: download {} {version}", change.name));
                 self.download(change, plan)
             };
             if let Err(error) = result {
@@ -79,11 +80,15 @@ impl Scoop<'_> {
         hold_back(plan, &mut failed, report);
 
         for change in &plan.changes {
+            let is_later = matches!(
+                change.action,
+                Action::Pin { .. } | Action::Leave { .. } | Action::Uninstall | Action::Purge
+            );
+            if is_later || failed.contains(&lower(change)) {
+                continue;
+            }
+            say(&change.to_string());
             let result = match &change.action {
-                Action::Pin { .. } | Action::Leave { .. } | Action::Uninstall | Action::Purge => {
-                    continue;
-                }
-                _ if failed.contains(&lower(change)) => continue,
                 Action::Hold => self.set_hold(&change.name, true),
                 Action::Unhold => self.set_hold(&change.name, false),
                 action => self.install(change, action, plan),
@@ -93,15 +98,16 @@ impl Scoop<'_> {
                 hold_back(plan, &mut failed, report);
             }
         }
-        self.remove_all(plan, &failed_buckets, failed, report);
+        self.remove_all(plan, &failed_buckets, failed, say, report);
     }
 
-    fn pin_all(&self, plan: &Plan, report: &mut Report) -> BTreeSet<String> {
+    fn pin_all(&self, plan: &Plan, say: &dyn Fn(&str), report: &mut Report) -> BTreeSet<String> {
         let mut failed = BTreeSet::new();
         for change in &plan.changes {
             if !matches!(change.action, Action::Pin { .. }) {
                 continue;
             }
+            say(&change.to_string());
             let mut buckets = plan.buckets.iter();
             let bucket = buckets.find(|bucket| bucket.name == change.name);
             let result = bucket
@@ -119,6 +125,7 @@ impl Scoop<'_> {
         plan: &Plan,
         failed_buckets: &BTreeSet<String>,
         mut failed: BTreeSet<String>,
+        say: &dyn Fn(&str),
         report: &mut Report,
     ) {
         let is_uninstall = |change: &&Change| change.action == Action::Uninstall;
@@ -145,6 +152,7 @@ impl Scoop<'_> {
                 ..change.clone()
             };
             let with_data = plan.changes.contains(&purge);
+            say(&change.to_string());
             if !report.record(change, self.uninstall(&change.name, with_data)) {
                 failed.insert(lower(change));
             } else if with_data {
@@ -168,20 +176,17 @@ impl Scoop<'_> {
         let urls = urls
             .filter(|urls| !urls.is_empty())
             .with_context(|| format!("it has no download for {}", architecture.name()))?;
-        let private = self.setup.private_host.as_ref().filter(|host| {
-            let prefix = host.url_prefix.trim_end_matches('/').to_ascii_lowercase() + "/";
-            let mut urls = urls.iter();
-            urls.any(|url| url.to_ascii_lowercase().starts_with(&prefix))
-        });
-        let output = match private {
-            None => run(self.runner, &cmd, WHAT)?,
-            Some(host) => {
-                let config = TokenConfig::create(self.runner, &self.setup, host)?;
-                cmd = cmd.env("XDG_CONFIG_HOME", config.folder.to_string_lossy());
-                let output = run(self.runner, &cmd, WHAT);
-                config.delete()?;
-                output?.without(&config.token)
-            }
+        let private = self.setup.private_hosts.iter();
+        let private: Vec<_> = private.filter(|host| host.serves_any(urls)).collect();
+        let output = if private.is_empty() {
+            run(self.runner, &cmd, WHAT)?
+        } else {
+            let config = TokenConfig::create(self.runner, &self.setup, &private)?;
+            cmd = cmd.env("XDG_CONFIG_HOME", config.folder.to_string_lossy());
+            let output = run(self.runner, &cmd, WHAT);
+            config.delete()?;
+            let tokens = config.tokens.iter();
+            tokens.fold(output?, |output, token| output.without(token))
         };
         let output = check(output, WHAT)?;
         let text = output.text();
@@ -423,10 +428,10 @@ mod tests {
                 powershell: "pwsh".into(),
                 git: "git".into(),
                 scratch: self.path("scratch"),
-                private_host: Some(PrivateHost {
+                private_hosts: vec![PrivateHost {
                     url_prefix: "https://forge.example/".into(),
                     token_file: self.path("token"),
-                }),
+                }],
                 env: Vec::new(),
             }
         }
@@ -519,7 +524,7 @@ mod tests {
 
         fn apply(&self, runner: &Fake) -> Report {
             let setup = self.setup();
-            Scoop { runner, setup }.apply(&self.plan())
+            Scoop { runner, setup }.apply(&self.plan(), &|_| {})
         }
     }
 

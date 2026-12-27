@@ -146,8 +146,7 @@ impl Record {
 
 impl Scoop<'_> {
     /// Look at the installed apps, the buckets and the running programs. Changes nothing outside
-    /// [`Setup::scratch`](super::Setup::scratch), except that Scoop's config is repaired when an earlier
-    /// run was killed.
+    /// [`Setup::scratch`](super::Setup::scratch).
     ///
     /// A list that can't be read is an error, so that it is never taken for an empty one. One app or
     /// bucket that can't be read is marked so in the result, for [`compare`](super::compare) to leave.
@@ -156,7 +155,7 @@ impl Scoop<'_> {
     }
 
     fn look(&self, desired: &Desired) -> Result<Observed> {
-        super::config::recover(&self.setup).context("scoop")?;
+        super::config::delete_token(&self.setup).context("scoop")?;
         desired.validate()?;
         if !self.setup.core().join("bin/scoop.ps1").exists() {
             bail!(
@@ -165,6 +164,7 @@ impl Scoop<'_> {
             );
         }
         let config = super::config::read(&self.setup.config).context("scoop")?;
+        let paused = super::config::left_paused(&self.setup.config).context("scoop")?;
         if config
             .get("no_junction")
             .is_some_and(|value| *value == true)
@@ -199,12 +199,18 @@ impl Scoop<'_> {
         }
         // Where Scoop itself looks.
         let is_arm = std::env::var_os("ProgramFiles(Arm)").is_some_and(|path| !path.is_empty());
+        let private = self.setup.private_hosts.iter();
         Ok(Observed {
             apps,
             unlisted,
             buckets,
             running: self.running()?,
             architecture: Architecture::of_scoop(config.get("default_architecture"), is_arm),
+            without_token: private
+                .filter(|host| !host.token_file.is_file())
+                .cloned()
+                .collect(),
+            config_left_changed: paused.is_some(),
         })
     }
 

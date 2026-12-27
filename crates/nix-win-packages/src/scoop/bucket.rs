@@ -480,7 +480,7 @@ mod tests {
                     powershell: PathBuf::new(),
                     git: "git".into(),
                     scratch: self.temp.path().join("scratch"),
-                    private_host: None,
+                    private_hosts: Vec::new(),
                     env: Vec::new(),
                 },
             }

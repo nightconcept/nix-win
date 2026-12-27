@@ -31,6 +31,11 @@ const HELPERS: [&str; 7] = [
 pub fn compare(desired: &Desired, observed: &Observed, activation: Activation) -> Result<Plan> {
     desired.validate()?;
     let mut buckets = crate::Plan::default();
+    if observed.config_left_changed {
+        let why = "an earlier run was stopped, and its `last_update` is still set ahead; the next \
+                   switch puts it back";
+        leave(&mut buckets, "Scoop's config", why);
+    }
     let mut blocked = BTreeSet::new();
     for bucket in &desired.buckets {
         if !plan_pin_or_block(bucket, observed, &mut buckets) {
@@ -56,7 +61,7 @@ pub fn compare(desired: &Desired, observed: &Observed, activation: Activation) -
         mut plan,
         ..
     } = walk;
-    if desired.cleanup != Cleanup::None {
+    if desired.cleanup != Cleanup::None || !desired.retired.is_empty() {
         let protected = Protected {
             kept,
             unknown,
@@ -267,7 +272,24 @@ impl<'a> Walk<'a> {
         }
         if changes {
             self.needs.insert(key.to_string(), needs);
+            if let Some(why) = self.missing_token(key, manifest) {
+                self.found.entry(key.to_string()).or_insert(why);
+            }
         }
+    }
+
+    fn missing_token(&self, key: &str, manifest: &Manifest) -> Option<String> {
+        let installed = self.observed.installed(key);
+        let own = installed.and_then(|app| app.architecture);
+        let urls = manifest
+            .urls
+            .get(&own.unwrap_or(self.observed.architecture))?;
+        let mut hosts = self.observed.without_token.iter();
+        let host = hosts.find(|host| host.serves_any(urls))?;
+        let file = host.token_file.display();
+        Some(format!(
+            "its download needs the token in {file}, which doesn't exist"
+        ))
     }
 
     fn wrong_need(&self, reference: &str, wanted: Option<&str>, need: &str) -> Option<String> {
@@ -570,12 +592,21 @@ fn remove(
     protected: &Protected,
     plan: &mut crate::Plan,
 ) -> Result<()> {
-    if desired.apps.is_empty() {
+    let mut cleanup = desired.cleanup;
+    if cleanup != Cleanup::None && desired.apps.is_empty() {
         leave(
             plan,
             UNDECLARED,
             "no apps are declared, so none are removed",
         );
+        cleanup = Cleanup::None;
+    }
+    let keys = |names: &[String]| {
+        let keys = names.iter().map(|name| app_key(name));
+        keys.collect::<Result<BTreeSet<_>>>()
+    };
+    let retired = keys(&desired.retired)?;
+    if cleanup == Cleanup::None && retired.is_empty() {
         return Ok(());
     }
     let doubt = if !protected.blocked.is_empty() {
@@ -598,17 +629,19 @@ fn remove(
         );
         return Ok(());
     }
-    let keep_data = desired
-        .keep_data
-        .iter()
-        .map(|name| app_key(name))
-        .collect::<Result<BTreeSet<_>>>()?;
+    let keep_data = keys(&desired.keep_data)?;
     let mut apps: Vec<_> = observed.apps.iter().collect();
     apps.sort_by_key(|app| app.name.to_ascii_lowercase());
     let mut going = Vec::new();
     let mut staying = Vec::new();
     for app in apps {
         let key = app.name.to_ascii_lowercase();
+        if cleanup == Cleanup::None && !retired.contains(&key) {
+            if !app.global {
+                staying.push(key);
+            }
+            continue;
+        }
         if app.global {
             let mut declared = desired.apps.iter();
             if !declared.any(|declared| declared.name.eq_ignore_ascii_case(&key)) {
@@ -650,7 +683,7 @@ fn remove(
     }
     for app in needing_apps_first(going) {
         plan.push(SCOOP, &app.name, None, Action::Uninstall);
-        let zap = desired.cleanup == Cleanup::Zap && activation == Activation::Switch;
+        let zap = cleanup == Cleanup::Zap && activation == Activation::Switch;
         if zap && !keep_data.contains(&app.name.to_ascii_lowercase()) {
             plan.push(SCOOP, &app.name, None, Action::Purge);
         }
@@ -766,7 +799,7 @@ mod tests {
                 rev: REV.into(),
             }],
             cleanup,
-            keep_data: Vec::new(),
+            ..Desired::default()
         }
     }
 
@@ -1237,6 +1270,86 @@ mod tests {
     }
 
     #[test]
+    fn retired_apps_go_whatever_cleanup_is_and_keep_their_data() {
+        let needing = |name: &str, need: &str| Installed {
+            depends: Some(vec![need.into()]),
+            ..installed(name, "1.0", "main")
+        };
+        let observed = Observed {
+            apps: vec![
+                installed("added", "1.0", "main"),
+                installed("runtime", "1.0", "main"),
+                needing("by-hand", "runtime"),
+                installed("held", "1.0", "main"),
+                installed("git", "1.0", "main"),
+            ],
+            buckets: vec![bucket("main", REV, &[("git", manifest("1.0", &[]))])],
+            ..Observed::default()
+        };
+        for apps in [&["git"][..], &[]] {
+            let mut desired = desired(apps, Cleanup::None);
+            assert!(switch(&desired, &observed).is_empty());
+            desired.retired = ["Added", "runtime", "never-there"].map(Into::into).into();
+            assert_eq!(
+                switch(&desired, &observed),
+                [
+                    "leave runtime: an app that stays needs it",
+                    "uninstall added"
+                ]
+            );
+        }
+        let mut zap = desired(&["git"], Cleanup::Zap);
+        zap.retired = vec!["added".into()];
+        let plan = compare(&zap, &observed, Activation::Rollback).unwrap();
+        assert!(lines(&plan).iter().any(|line| line == "uninstall added"));
+        assert!(!lines(&plan).iter().any(|line| line.contains("data")));
+    }
+
+    #[test]
+    fn a_missing_token_stops_only_what_it_is_needed_for() {
+        let private = |version: &str, host: &str| Manifest {
+            urls: BTreeMap::from([(
+                Architecture::X64,
+                vec![format!("https://{host}/{version}.zip")],
+            )]),
+            ..manifest(version, &[])
+        };
+        let offers = [
+            ("new", private("2.0", "Forge.example")),
+            ("old", private("2.0", "forge.example")),
+            ("same", private("1.0", "forge.example")),
+            ("other", private("2.0", "forge.example.org")),
+        ];
+        let observed = Observed {
+            apps: vec![
+                installed("old", "1.0", "main"),
+                installed("same", "1.0", "main"),
+            ],
+            buckets: vec![bucket("main", REV, &offers)],
+            without_token: vec![crate::scoop::PrivateHost {
+                url_prefix: "https://forge.example".into(),
+                token_file: "C:/token".into(),
+            }],
+            ..Observed::default()
+        };
+        let desired = desired(&["new", "old", "same", "other"], Cleanup::None);
+        let why = "its download needs the token in C:/token, which doesn't exist";
+        assert_eq!(
+            switch(&desired, &observed),
+            [
+                "install other 2.0 from main".to_string(),
+                format!("new: {why}"),
+                format!("old: {why}"),
+            ]
+        );
+        let observed = Observed {
+            without_token: Vec::new(),
+            ..observed
+        };
+        assert_eq!(switch(&desired, &observed).len(), 3);
+    }
+
+    #[test]
     fn a_need_named_with_its_bucket_is_not_met_by_another_buckets_app_for_all_users() {
         for (need, from, problem) in [
             ("main/lib", Some("main"), None),
@@ -1523,7 +1636,7 @@ mod tests {
             buckets,
             running: running.collect(),
             architecture: Architecture::X64,
-            unlisted: Vec::new(),
+            ..Observed::default()
         };
         let wanted = if random.chance(10) {
             Vec::new()

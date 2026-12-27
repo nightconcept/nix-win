@@ -19,8 +19,8 @@
 //!
 //! # After a run that was killed
 //!
-//! [`Scoop::read`] and [`Scoop::apply`] first undo what a killed run left: Scoop's config and the
-//! temporary one with the token. So only one of them may run at a time.
+//! [`Scoop::read`] and [`Scoop::apply`] first delete the temporary config with the token that a killed run
+//! left, and `apply` puts Scoop's own config back. So only one of them may run at a time.
 
 mod bucket;
 mod cache;
@@ -53,6 +53,10 @@ pub struct Desired {
     /// Apps whose saved data is never deleted.
     #[serde(default)]
     pub keep_data: Vec<String>,
+    /// Apps to uninstall whatever `cleanup` is, unless something that stays needs them. For a rollback,
+    /// the ones that were added since.
+    #[serde(default)]
+    pub retired: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +130,9 @@ impl Desired {
         for name in &self.keep_data {
             app_key(name).context("scoop: keepData")?;
         }
+        for name in &self.retired {
+            app_key(name).context("scoop: retired")?;
+        }
         Ok(())
     }
 }
@@ -143,6 +150,10 @@ pub struct Observed {
     pub running: BTreeMap<String, BTreeSet<String>>,
     /// What Scoop installs apps for.
     pub architecture: Architecture,
+    /// The private hosts whose token file isn't there.
+    pub without_token: Vec<PrivateHost>,
+    /// A killed run left Scoop's config changed, which the next `apply` undoes.
+    pub config_left_changed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -229,6 +240,18 @@ pub struct PrivateHost {
     pub token_file: PathBuf,
 }
 
+impl PrivateHost {
+    fn prefix(&self) -> String {
+        format!("{}/", self.url_prefix.trim_end_matches('/'))
+    }
+
+    fn serves_any(&self, urls: &[String]) -> bool {
+        let prefix = self.prefix().to_ascii_lowercase();
+        let mut urls = urls.iter();
+        urls.any(|url| url.to_ascii_lowercase().starts_with(&prefix))
+    }
+}
+
 /// Where Scoop lives and which programs to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setup {
@@ -243,7 +266,7 @@ pub struct Setup {
     /// during a private download, the config with the token; before that, everyone but this user loses
     /// their access to it.
     pub scratch: PathBuf,
-    pub private_host: Option<PrivateHost>,
+    pub private_hosts: Vec<PrivateHost>,
     /// Extra environment for every Scoop command.
     pub env: Vec<(String, String)>,
 }
@@ -283,7 +306,7 @@ impl Setup {
             powershell: "pwsh.exe".into(),
             git: "git.exe".into(),
             scratch,
-            private_host: None,
+            private_hosts: Vec::new(),
             env: Vec::new(),
         })
     }

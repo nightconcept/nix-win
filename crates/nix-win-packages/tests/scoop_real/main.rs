@@ -25,6 +25,7 @@ fn desired(url: &str, rev: &str, apps: &[&str]) -> Desired {
         }],
         cleanup: Cleanup::Zap,
         keep_data: vec!["ember".into()],
+        ..Desired::default()
     }
 }
 
@@ -38,7 +39,7 @@ fn apply(sandbox: &Sandbox, desired: &Desired, activation: Activation) -> Report
     let config = fs::read(&scoop.setup.config).unwrap();
     let observed = scoop.read(desired).unwrap();
     let plan = compare(desired, &observed, activation).unwrap();
-    let report = scoop.apply(&plan);
+    let report = scoop.apply(&plan, &|_| {});
     assert_eq!(
         fs::read(&scoop.setup.config).unwrap(),
         config,
@@ -275,7 +276,7 @@ fn another_file_in_the_cache_does_not_pass_for_the_download() {
             runner: &AlwaysZero,
             ..sandbox.scoop()
         };
-        let report = scoop.apply(&plan(sandbox, &wanted, Activation::Switch));
+        let report = scoop.apply(&plan(sandbox, &wanted, Activation::Switch), &|_| {});
         let names: Vec<_> = report.problems.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["updated", "moved"], "{:?}", report.problems);
         assert_versions(sandbox, &[("updated", Some("1.0")), ("moved", Some("1.0"))]);
@@ -356,7 +357,7 @@ fn a_config_without_last_update_or_no_config_stays_so() {
         let back = desired(&url, &first, &["tool"]);
         let report = sandbox
             .scoop()
-            .apply(&plan(sandbox, &back, Activation::Switch));
+            .apply(&plan(sandbox, &back, Activation::Switch), &|_| {});
         assert_eq!(report.problems, []);
         assert_versions(sandbox, &[("tool", Some("1.0"))]);
         assert_eq!(fs::read_dir(folder).unwrap().count(), 0);

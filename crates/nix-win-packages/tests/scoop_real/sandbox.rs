@@ -464,10 +464,10 @@ impl Sandbox {
             powershell: "pwsh.exe".into(),
             git: "git.exe".into(),
             scratch: self.path("scratch"),
-            private_host: Some(PrivateHost {
+            private_hosts: vec![PrivateHost {
                 url_prefix: format!("http://{}/secret", self.server.address),
                 token_file: self.path("token"),
-            }),
+            }],
             env: [
                 ("SCOOP_GLOBAL", "global"),
                 ("XDG_CONFIG_HOME", "config"),

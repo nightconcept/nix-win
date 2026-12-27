@@ -311,10 +311,13 @@ fn parse_list(output: &str, id: &str) -> Option<Option<String>> {
 }
 
 /// winget lists the newest version first.
-fn parse_versions(output: &str) -> Option<String> {
+fn parse_versions(output: &str) -> Vec<String> {
     let mut lines = output.split(['\n', '\r']).map(str::trim);
-    lines.find(|line| line.len() > 2 && line.bytes().all(|b| b == b'-'))?;
-    lines.find(|line| !line.is_empty()).map(Into::into)
+    lines.find(|line| line.len() > 2 && line.bytes().all(|b| b == b'-'));
+    lines
+        .filter(|line| !line.is_empty())
+        .map(Into::into)
+        .collect()
 }
 
 /// Reads and changes winget packages.
@@ -402,11 +405,61 @@ impl Winget<'_> {
         Ok(Observed { packages })
     }
 
-    /// Carry out a plan. One package that fails doesn't stop the others. winget is asked for the version
+    /// Take out the changes to a version that winget doesn't offer, and make each a problem. Asks winget
+    /// about each package that would change.
+    pub fn without_unavailable(&self, plan: Plan) -> Plan {
+        let Plan(mut plan) = plan;
+        for change in std::mem::take(&mut plan.changes) {
+            let wanted = match &change.action {
+                Action::Install {
+                    version: Some(version),
+                    ..
+                } => version,
+                Action::Update { to, .. } | Action::Downgrade { to, .. } => to,
+                _ => {
+                    plan.changes.push(change);
+                    continue;
+                }
+            };
+            let source = change.source.as_deref().unwrap_or("winget");
+            let is_wanted = |version: &String| version::compare(version, wanted).is_eq();
+            let why = match self.versions(&change.name, source) {
+                Ok(versions) if versions.iter().any(is_wanted) => None,
+                Ok(_) => Some(format!("winget no longer offers version {wanted}")),
+                Err(error) => Some(format!("can't tell if {wanted} is offered: {error:#}")),
+            };
+            match why {
+                Some(why) => plan.problem(WINGET, &change.name, why),
+                None => plan.changes.push(change),
+            }
+        }
+        Plan(plan)
+    }
+
+    fn versions(&self, id: &str, source: &str) -> Result<Vec<String>> {
+        let args = [
+            "show",
+            "--id",
+            id,
+            "--exact",
+            "--source",
+            source,
+            "--versions",
+        ];
+        let output = run_ok(self.runner, &self.command(args), "winget show")?;
+        let versions = parse_versions(&output.text());
+        if versions.is_empty() {
+            bail!("winget lists no version");
+        }
+        Ok(versions)
+    }
+
+    /// Carry out a plan, and `say` each change before it starts. One package that fails doesn't stop the others. winget is asked for the version
     /// after each change, and one that is missing, unknown or not the wanted one is a problem.
-    pub fn apply(&self, plan: &Plan) -> Report {
+    pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan);
         for change in plan.changes.iter().filter(|change| change.is_change()) {
+            say(&change.to_string());
             report.record(change, self.apply_one(change));
         }
         report
@@ -467,22 +520,9 @@ impl Winget<'_> {
         };
         for package in desired.packages.iter().filter(|p| p.version.is_some()) {
             let id = &package.id;
-            let args = [
-                "show",
-                "--id",
-                id,
-                "--exact",
-                "--source",
-                &package.source,
-                "--versions",
-            ];
-            let found =
-                run_ok(self.runner, &self.command(args), "winget show").and_then(|output| {
-                    parse_versions(&output.text()).context("winget lists no version")
-                });
-            match found {
-                Ok(version) => {
-                    latest.versions.insert(id.clone(), version);
+            match self.versions(id, &package.source) {
+                Ok(mut versions) => {
+                    latest.versions.insert(id.clone(), versions.swap_remove(0));
                 }
                 Err(error) => {
                     let problem = Problem::new(WINGET, id, &format!("{error:#}"));
@@ -762,7 +802,7 @@ mod tests {
             },
         )
         .unwrap();
-        let report = winget(&runner, temp.path()).apply(&plan);
+        let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
         let end = "--accept-source-agreements --disable-interactivity";
         let install = |id: &str| {
             format!(
@@ -809,7 +849,7 @@ mod tests {
             });
             let packages = before.to_vec();
             let plan = compare(desired, &Observed { packages }).unwrap();
-            let report = winget(&runner, temp.path()).apply(&plan);
+            let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
             assert_eq!(report.done.len() + report.problems.len(), 1);
             let error = report.into_result().err();
             error.map_or(String::new(), |error| error.to_string())
@@ -847,7 +887,7 @@ mod tests {
             });
             let packages = vec![installed("Valve.Steam", Some("2.9"))];
             let plan = compare(desired, &Observed { packages }).unwrap();
-            winget(&runner, temp.path()).apply(&plan)
+            winget(&runner, temp.path()).apply(&plan, &|_| {})
         };
         let update = Desired {
             packages: vec![package("valve.steam", Some("2.10"))],
@@ -862,6 +902,51 @@ mod tests {
         };
         let there = after(&remove, "2.9").problems;
         assert!(there[0].message.contains("still installed"));
+    }
+
+    #[test]
+    fn a_version_that_is_not_offered_is_a_problem_and_no_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = Fake::new(|cmd| match cmd.args[2].as_str() {
+            "A.Unknown" => exit(1, "ERROR offline"),
+            _ => ok("Version\n-------\n3.0.0\n2.0\n"),
+        });
+        let desired = Desired {
+            packages: vec![
+                package("A.Here", Some("3.0")),
+                package("A.Gone", Some("1.5")),
+                package("A.Unknown", Some("3.0")),
+                package("A.Any", None),
+                package("A.Newer", Some("0.1")),
+            ],
+            absent: vec!["A.Bad".into()],
+            ..Desired::default()
+        };
+        let packages = vec![
+            installed("A.Gone", Some("1.0")),
+            installed("A.Newer", Some("1.0")),
+            installed("A.Bad", None),
+        ];
+        let plan = compare(&desired, &Observed { packages }).unwrap();
+        let plan = winget(&runner, temp.path()).without_unavailable(plan);
+        let changes: Vec<_> = plan.changes.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            changes,
+            [
+                "winget: install A.Here 3.0 from winget",
+                "winget: install A.Any from winget",
+                "winget: leave A.Newer: it is at 1.0, newer than the locked 0.1",
+                "winget: uninstall A.Bad",
+            ]
+        );
+        let problems: Vec<_> = plan.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            problems[0],
+            "winget: A.Gone: winget no longer offers version 1.5"
+        );
+        assert!(problems[1].contains("A.Unknown: can't tell if 3.0 is offered"));
+        assert_eq!(problems.len(), 2);
+        assert_eq!(runner.lines().len(), 3);
     }
 
     #[test]

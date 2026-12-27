@@ -94,9 +94,22 @@ pub(super) fn recover(setup: &Setup) -> Result<()> {
     if half_written.exists() {
         delete_file(&half_written)?;
     }
+    let Some(paused) = left_paused(path)? else {
+        let backup = backup_path(path);
+        // Scoop was updated by hand since then, or the run was killed before it changed the config.
+        return match backup.exists() {
+            true => delete_file(&backup),
+            false => Ok(()),
+        };
+    };
+    paused.restore(path)
+}
+
+/// What a killed run left Scoop's config as, when it is still so.
+pub(super) fn left_paused(path: &Path) -> Result<Option<Paused>> {
     let backup = backup_path(path);
     let Some(bytes) = read_bytes(&backup)? else {
-        return Ok(());
+        return Ok(None);
     };
     // The parse error is dropped: it can quote the config, which may hold a token.
     let Ok(paused) = serde_json::from_slice::<Paused>(&bytes) else {
@@ -107,11 +120,7 @@ pub(super) fn recover(setup: &Setup) -> Result<()> {
         );
     };
     let is_paused = read(path)?.get(LAST_UPDATE) == Some(&paused.until.as_str().into());
-    if is_paused {
-        return paused.restore(path);
-    }
-    // Scoop was updated by hand since then, or the run was killed before it changed the config.
-    delete_file(&backup)
+    Ok(is_paused.then_some(paused))
 }
 
 fn temporary_path(config: &Path) -> PathBuf {
@@ -198,7 +207,7 @@ fn token_folder(setup: &Setup) -> PathBuf {
     setup.scratch.join("private-download")
 }
 
-fn delete_token(setup: &Setup) -> Result<()> {
+pub(super) fn delete_token(setup: &Setup) -> Result<()> {
     let folder = token_folder(setup);
     match fs::remove_dir_all(&folder) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error).with_context(|| {
@@ -234,12 +243,28 @@ fn make_private(runner: &dyn Runner, setup: &Setup, folder: &Path) -> Result<()>
 
 pub(super) struct TokenConfig<'a> {
     pub folder: PathBuf,
-    pub token: String,
+    pub tokens: Vec<String>,
     setup: &'a Setup,
 }
 
+fn read_token(host: &PrivateHost) -> Result<(String, String)> {
+    let prefix = host.prefix();
+    let local = prefix.starts_with("http://127.0.0.1:");
+    if !prefix.starts_with("https://") && !local {
+        bail!("the token is only sent over https");
+    }
+    let token = fs::read_to_string(&host.token_file)
+        .with_context(|| format!("couldn't read {}", host.token_file.display()))?;
+    let token = token.trim().to_string();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b);
+    if token.is_empty() || !token.bytes().all(plain) {
+        bail!("{} doesn't hold one token", host.token_file.display());
+    }
+    Ok((prefix, token))
+}
+
 impl<'a> TokenConfig<'a> {
-    pub fn create(runner: &dyn Runner, setup: &'a Setup, host: &PrivateHost) -> Result<Self> {
+    pub fn create(runner: &dyn Runner, setup: &'a Setup, private: &[&PrivateHost]) -> Result<Self> {
         if setup.root.join("config.json").exists() {
             bail!(
                 "Scoop's config is in {}, where Scoop ignores the temporary one with the token; \
@@ -247,29 +272,22 @@ impl<'a> TokenConfig<'a> {
                 setup.root.display()
             );
         }
-        let prefix = format!("{}/", host.url_prefix.trim_end_matches('/'));
-        let local = prefix.starts_with("http://127.0.0.1:");
-        if !prefix.starts_with("https://") && !local {
-            bail!("the token is only sent over https");
-        }
-        let token = fs::read_to_string(&host.token_file)
-            .with_context(|| format!("couldn't read {}", host.token_file.display()))?;
-        let token = token.trim().to_string();
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b);
-        if token.is_empty() || !token.bytes().all(plain) {
-            bail!("{} doesn't hold one token", host.token_file.display());
-        }
-
+        let private: Vec<_> = private
+            .iter()
+            .map(|host| read_token(host))
+            .collect::<Result<_>>()?;
         let mut config = read(&setup.config)?;
         let mut hosts = match config.remove("private_hosts") {
             Some(Value::Array(hosts)) => hosts,
             Some(Value::Null) | None => Vec::new(),
             Some(one) => vec![one],
         };
-        hosts.push(json!({
-            "match": format!("^{}", escape_regex(&prefix)),
-            "headers": format!("Authorization=token {token}"),
-        }));
+        for (prefix, token) in &private {
+            hosts.push(json!({
+                "match": format!("^{}", escape_regex(prefix)),
+                "headers": format!("Authorization=token {token}"),
+            }));
+        }
         config.insert("private_hosts".into(), hosts.into());
         // aria2 doesn't know private hosts.
         config.insert("aria2-enabled".into(), false.into());
@@ -278,7 +296,7 @@ impl<'a> TokenConfig<'a> {
         make_private(runner, setup, &setup.scratch)?;
         let this = Self {
             folder: token_folder(setup),
-            token,
+            tokens: private.into_iter().map(|(_, token)| token).collect(),
             setup,
         };
         write(&this.folder.join("scoop/config.json"), &encode(&config))?;
@@ -368,12 +386,15 @@ mod tests {
         );
         drop(handle);
         assert_ne!(fs::read(&setup.config).unwrap(), original);
+        assert!(left_paused(&setup.config).unwrap().is_some());
         recover(&setup).unwrap();
+        assert!(left_paused(&setup.config).unwrap().is_none());
         assert_eq!(fs::read(&setup.config).unwrap(), original);
         assert!(!backup_path(&setup.config).exists());
 
         drop(Paused::begin(&setup.config).unwrap());
         fs::write(&setup.config, r#"{"last_update":"2026-01-01"}"#).unwrap();
+        assert!(left_paused(&setup.config).unwrap().is_none());
         recover(&setup).unwrap();
         assert_eq!(read(&setup.config).unwrap()[LAST_UPDATE], "2026-01-01");
         assert!(!backup_path(&setup.config).exists());
@@ -397,13 +418,13 @@ mod tests {
         icacls(&["/grant", "*S-1-1-0:(OI)(CI)R"]);
         let entries = |text: &str| text.matches(":(").count();
         assert!(entries(&icacls(&[])) > 1);
-        let config = TokenConfig::create(&SystemRunner, &setup, &host).unwrap();
+        let config = TokenConfig::create(&SystemRunner, &setup, &[&host]).unwrap();
         assert_eq!(entries(&icacls(&[])), 1);
         assert!(config.folder.exists());
         drop(config);
 
         let refuses = Fake::new(|_| exit(1, "Exception: others have access"));
-        assert!(TokenConfig::create(&refuses, &setup, &host).is_err());
+        assert!(TokenConfig::create(&refuses, &setup, &[&host]).is_err());
         assert!(!token_folder(&setup).exists());
     }
 
@@ -454,7 +475,7 @@ mod tests {
             powershell: "pwsh.exe".into(),
             git: PathBuf::new(),
             scratch: folder.join("scratch"),
-            private_host: None,
+            private_hosts: Vec::new(),
             env: Vec::new(),
         };
         let host = PrivateHost {
@@ -465,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn the_token_config_adds_one_host_and_is_deleted() {
+    fn the_token_config_adds_its_hosts_and_is_deleted() {
         let temp = tempfile::tempdir().unwrap();
         let (setup, host) = setup(temp.path());
         fs::write(
@@ -474,7 +495,11 @@ mod tests {
         )
         .unwrap();
         let runner = Fake::new(|_| ok(""));
-        let config = TokenConfig::create(&runner, &setup, &host).unwrap();
+        let other = PrivateHost {
+            url_prefix: "https://other.example/x/".into(),
+            token_file: temp.path().join("token"),
+        };
+        let config = TokenConfig::create(&runner, &setup, &[&host, &other]).unwrap();
         let written = read(&config.folder.join("scoop/config.json")).unwrap();
         assert_eq!(written["proxy"], "p");
         assert_eq!(written["aria2-enabled"], false);
@@ -482,6 +507,10 @@ mod tests {
         assert_eq!(
             written["private_hosts"][1],
             json!({"match": r"^https://forge\.example/", "headers": "Authorization=token fake-token"})
+        );
+        assert_eq!(
+            written["private_hosts"][2]["match"],
+            r"^https://other\.example/x/"
         );
         let folder = config.folder.clone();
         drop(config);
@@ -499,7 +528,7 @@ mod tests {
         let (setup, mut host) = setup(temp.path());
         let fail = |setup: &Setup, host: &PrivateHost| {
             let runner = Fake::new(|_| ok(""));
-            let error = TokenConfig::create(&runner, setup, host).err().unwrap();
+            let error = TokenConfig::create(&runner, setup, &[host]).err().unwrap();
             assert!(!setup.scratch.join("private-download").exists());
             format!("{error:#}")
         };
