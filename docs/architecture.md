@@ -65,6 +65,53 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   out of URLs. A command gives its text to `say` or returns it.
 - **Slow to evaluate:** the `outPath` of a package. Compare and name packages with `lib.getName`.
 
+## A switch, and what is saved when
+
+What nix-win remembers about a PC is in one folder, `%LOCALAPPDATA%\nix-win\state`: `state.json`, `plans/` with the plan
+and files of each generation, `replaced/` with files that `--force` replaced, and `lock`. `state.json` is one file, so that
+no two parts of it can disagree. It is written beside itself, put on the disk and moved into place.
+
+| In `state.json` | Is |
+|---|---|
+| `generations` | Number, time, plan, and how it ended: `unfinished`, `partial` with the reasons, or `finished` |
+| `current` | The generation this PC was last brought to, or was on the way to. None after a `restore` |
+| `settings` | What win-rebuild set and hasn't put back, each with its `Record`, in the order it was first set |
+| `runs` | Each time a generation was applied, with the record of its apps |
+| `novaNix`, `explorer` | nova-nix may hold settings of ours; Explorer has to restart |
+
+The records belong to the PC and not to a generation. One setting has one record, with what was there before nix-win
+first set it, however many generations and rollbacks came since.
+
+The steps, with every save (**S**). A save that fails ends the switch at once, so nothing changes that couldn't be written down.
+
+1. Take the lock and keep it to the end. Read the state.
+2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, the administrator's step
+   wouldn't be allowed, two options set one thing, or something is no longer as nix-win left it (unless `--force`).
+3. Open the generation as unfinished, with a record for every wanted setting. **S**
+4. Apps: save what is expected (**S**), apply, save what was done (**S**). A problem with an app is kept for the end.
+5. Undo the user's settings that were dropped, the last one first, except the taskbar. **S** after each.
+6. The user's part, by `nova-nix pc switch`, which is all or nothing. Before it, note that nova-nix may hold something (**S**).
+   If it fails, the switch ends here as partial.
+7. Apply the user's other settings. **S** after each.
+8. The administrator's step, with at most one prompt: undo what was dropped, the last one first, apply the rest, then run
+   `system.activationScripts`. **S** with every record it gives back.
+9. Undo a dropped taskbar, once its policies are gone. **S**
+10. Restart Explorer if a change needs it and no folder window is open. Else it stays due for the next switch. **S** before and after.
+11. Run `windows.activation`. **S** after each.
+12. The generation is finished, or partial with the reasons. **S**
+
+- **After a kill or a failure** the next `switch`, `--rollback` or `restore` starts from `settings`, whatever step the last
+  one reached: a setting that isn't wanted is undone, the others are applied. A record that may be behind the PC says so itself.
+- **Undo comes before nova-nix**, so that a value that moves from win-rebuild to nova-nix is first put back, and nova-nix
+  records the first original. In the other direction nova-nix puts it back in step 6, before step 7 applies it.
+- **The taskbar waits** for the administrator's step: Windows would read the layout again while its policies are set.
+- **App removals** happen in step 4 and not at the end: the package managers remove and install in an order of their own.
+- **The same plan again** continues the current generation and makes no new one.
+- **A rollback** makes no generation. It applies the plan of an older one in the same steps.
+- **`restore`** first says that no generation is current (**S**), then does the administrator's undos, the user's undos and
+  `nova-nix pc remove`, the last one first. Apps stay.
+- **By hand or not:** win-rebuild can tell that a setting is no longer as it left it, but not who changed it. It says only that.
+
 ## The plan
 
 `plans/<hash>/plan.json`, beside `pc.json` (the user's part in nova-nix's `pc-1` form) and `files/<sha256>`:
