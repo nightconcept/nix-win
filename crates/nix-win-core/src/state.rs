@@ -125,7 +125,7 @@ impl State {
         since.filter_map(|run| run.apps.clone()).collect()
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         let value: Value = serde_json::from_str(text)?;
         if value["version"] != VERSION {
             bail!(

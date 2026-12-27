@@ -87,7 +87,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 1. Take the lock and keep it to the end. Read the state.
 2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, the administrator's step
    wouldn't be allowed, two options set one thing, or something is no longer as nix-win left it (unless `--force`).
-3. Open the generation as unfinished, with a record for every wanted setting. **S**
+3. Open the generation as unfinished, with a record for every wanted setting. A value that nova-nix may hold now gets its
+   record in step 7. **S**
 4. Apps: save what is expected (**S**), apply, save what was done (**S**). A problem with an app is kept for the end.
 5. Undo the user's settings that were dropped, the last one first, except the taskbar. **S** after each.
 6. The user's part, by `nova-nix pc switch`, which is all or nothing. Before it, note that nova-nix may hold something (**S**).
@@ -101,9 +102,12 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 12. The generation is finished, or partial with the reasons. **S**
 
 - **After a kill or a failure** the next `switch`, `--rollback` or `restore` starts from `settings`, whatever step the last
-  one reached: a setting that isn't wanted is undone, the others are applied. A record that may be behind the PC says so itself.
+  one reached: a setting that isn't wanted is undone, the others are applied. A record that may be behind the PC says so
+  itself: if the PC then is as the setting wants it, the run that was killed did that. Anything else that can't be
+  explained stays as it is and is named.
 - **Undo comes before nova-nix**, so that a value that moves from win-rebuild to nova-nix is first put back, and nova-nix
-  records the first original. In the other direction nova-nix puts it back in step 6, before step 7 applies it.
+  records the first original. If the undo fails, the switch ends there as partial. In the other direction nova-nix puts
+  it back in step 6, before step 7 applies it.
 - **The taskbar waits** for the administrator's step: Windows would read the layout again while its policies are set.
 - **App removals** happen in step 4 and not at the end: the package managers remove and install in an order of their own.
 - **The same plan again** continues the current generation and makes no new one.

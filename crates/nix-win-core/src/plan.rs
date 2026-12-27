@@ -16,7 +16,7 @@ use crate::packages::Wanted;
 pub const PLAN_VERSION: u64 = 1;
 
 const PLAN_FILE: &str = "plan.json";
-const PC_DATA: &str = "pc.json";
+pub(crate) const PC_DATA: &str = "pc.json";
 const PC_FILE: &str = "pc.nix";
 const FILES: &str = "files";
 const PC_EXPRESSION: &str = "builtins.fromJSON (builtins.readFile ./pc.json)\n";
