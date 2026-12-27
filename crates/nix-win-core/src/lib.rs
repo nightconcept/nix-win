@@ -1,3 +1,4 @@
+pub mod commands;
 pub mod fetch;
 pub mod flake;
 pub mod kinds;
