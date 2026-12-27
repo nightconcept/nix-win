@@ -49,6 +49,12 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   An alias with arguments steps through its pipeline, so input reaches the command as it arrives, as text or objects. A
   value with several statements (`;`, `&&`) or a redirection (`> log`, `2>&1`) collects its piped input first, since
   PowerShell can't step through those. Inside quotes, `{ }` and `( )` they don't count.
+  Such a value also hides a program's failure from `&&` and `$?`, but not from `$LASTEXITCODE`: with
+  `build = "cargo build 2>&1"`, `build && deploy` goes on after a failed build.
+  The module finds a redirection by its own reading of the text, which misses rare forms. A `>` after a quote inside
+  `"$( )"`, after quotes of mixed kinds such as `“a"`, or after a `<# #>` with a quote in it, leaves its file empty. A
+  `>` that redirects nothing, such as in `first>marker` or in curly quotes, and one two brackets deep make the alias
+  wait for all its input. A body in `programs.powershell.functions` runs as it is written.
 - **Stale locks.** `flake.rs` compares flake.lock with flake.nix before the evaluation. A `follows` that an
   input's own flake may declare is checked after it, when that input is here.
 - **Output.** Everything is printed by `print_out` and `print_err` in `win-rebuild`'s `main.rs`, which take logins
