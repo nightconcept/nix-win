@@ -252,7 +252,10 @@ impl<'a> Session<'a> {
     /// Build, and compare the plan with this PC.
     pub fn check(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let path = self.build(flake)?;
-        self.changes(&self.look()?, &self.wanted(&path)?, false)?;
+        let changes = self.changes(&self.look()?, &self.wanted(&path)?, false)?;
+        if let Some(why) = changes.refused_by_nova_nix {
+            bail!("{why}");
+        }
         self.say_package_problems(&path)?;
         Ok(path)
     }
@@ -287,7 +290,7 @@ impl<'a> Session<'a> {
             .open(self.say, &*environment.administrator)
     }
 
-    fn plan_of_current(&self, state: &State) -> Result<Option<PathBuf>> {
+    pub(crate) fn plan_of_current(&self, state: &State) -> Result<Option<PathBuf>> {
         let current = state.current.map(|number| state.generation(number));
         let plan = |generation| self.environment.state.plan_of(generation);
         Ok(current.transpose()?.map(plan))
@@ -335,7 +338,11 @@ impl<'a> Session<'a> {
                 _ => indented(lines),
             });
         };
-        part("Your settings, by nova-nix:", &changes.user);
+        let user = match changes.refused_by_nova_nix {
+            Some(_) => "not listed, since nova-nix refuses them; see below",
+            None => &changes.user,
+        };
+        part("Your settings, by nova-nix:", user);
         if let Some(apps) = changes.apps() {
             let lines = [apps.lines(), apps.problems()].concat();
             part("\nApps:", &lines.join("\n"));
@@ -348,6 +355,12 @@ impl<'a> Session<'a> {
             part(&format!("\n{NOT_APPLIED}"), &wanted.not_applied.join("\n"));
         }
         out.push_str(&self.package_changes(&wanted.path)?);
+        if changes.restarts_explorer {
+            out.push_str(
+                "\nExplorer restarts at the end; while a folder window is open, that waits for a \
+                 later switch\n",
+            );
+        }
         if let Some(refusal) = changes.refusal(false) {
             out.push_str(&format!("\nA switch wouldn't start: {refusal}\n"));
         }

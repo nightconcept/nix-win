@@ -78,6 +78,8 @@ pub enum Target {
 pub struct Changes {
     /// What nova-nix would change, in its words.
     pub user: String,
+    /// Why nova-nix wouldn't do its part.
+    pub refused_by_nova_nix: Option<String>,
     apps: Option<Box<dyn AppChanges>>,
     lines: Vec<Line>,
     /// One for each wanted setting, in their order.
@@ -85,7 +87,10 @@ pub struct Changes {
     edited: Vec<Edited>,
     /// What the administrator's step wouldn't do.
     refused: Vec<String>,
+    /// The user's part has something that Explorer reads when it starts.
     explorer: bool,
+    /// Explorer has to restart for this or for an earlier switch.
+    pub restarts_explorer: bool,
 }
 
 struct Compared {
@@ -154,20 +159,21 @@ impl Changes {
             .map(|edited| format!("{} ({})", edited.setting.target(), edited.option))
             .collect();
         let list = |items: &[String]| format!("\n  - {}", items.join("\n  - "));
+        let mut why: Vec<String> = self.refused_by_nova_nix.clone().into_iter().collect();
         if !self.refused.is_empty() {
-            Some(format!(
+            why.push(format!(
                 "the administrator's step wouldn't do this:{}",
                 list(&self.refused)
-            ))
-        } else if !force && !edited.is_empty() {
-            Some(format!(
+            ));
+        }
+        if !force && !edited.is_empty() {
+            why.push(format!(
                 "these are no longer as nix-win left them:{}\n\
                  Put them in the config, or give --force to replace them; a copy is kept",
                 list(&edited)
-            ))
-        } else {
-            None
+            ));
         }
+        (!why.is_empty()).then(|| why.join("\n"))
     }
 }
 
@@ -203,10 +209,6 @@ fn is_script(setting: &Setting) -> bool {
 
 fn place(value: &RegistryValue) -> String {
     Setting::Registry(value.clone()).key()
-}
-
-fn restarts_explorer(value: &RegistryValue, pc: &Pc) -> bool {
-    explorer_reads_at_start(&value.key) && !is_so_registry(value, pc)
 }
 
 fn is_so_registry(value: &RegistryValue, pc: &Pc) -> bool {
@@ -251,9 +253,14 @@ impl Engine<'_> {
     ) -> Result<Changes> {
         let state = &self.settled(state);
         let user = match wanted.by_nova_nix > 0 || state.nova_nix {
-            true => self.user.changes(&wanted.path, force)?,
-            false => String::new(),
+            true => self.user.changes(&wanted.path, force),
+            false => Ok(String::new()),
         };
+        let (user, refused_by_nova_nix) = match user {
+            Ok(user) => (user, None),
+            Err(error) => (String::new(), Some(format!("{error:#}"))),
+        };
+        let explorer = self.user_part_restarts_explorer(previous, &wanted.user_registry);
         let goal = match target {
             Target::Config => AppsGoal::Switch,
             Target::Generation(number) => AppsGoal::Rollback(state.apps_since(number)),
@@ -261,12 +268,14 @@ impl Engine<'_> {
         let apps = self.apps.map(|apps| apps.compare(&wanted.path, goal));
         let mut changes = Changes {
             user,
+            refused_by_nova_nix,
             apps: apps.transpose()?,
             lines: Vec::new(),
             wanted: Vec::new(),
             edited: Vec::new(),
             refused: Vec::new(),
-            explorer: self.user_part_restarts_explorer(previous, wanted),
+            explorer,
+            restarts_explorer: explorer || state.explorer,
         };
         for kept in state.settings.iter().rev() {
             if !is_wanted(wanted, &kept.setting.key()) {
@@ -282,20 +291,23 @@ impl Engine<'_> {
         Ok(changes)
     }
 
-    fn user_part_restarts_explorer(&self, previous: Option<&Path>, wanted: &Wanted) -> bool {
+    fn user_part_restarts_explorer(
+        &self,
+        previous: Option<&Path>,
+        wanted: &[RegistryValue],
+    ) -> bool {
         let earlier = previous.and_then(|plan| {
             let part = std::fs::read(plan.with_file_name(crate::plan::PC_DATA)).ok()?;
             Some(user_registry(&serde_json::from_slice(&part).ok()?))
         });
-        let still: Vec<String> = wanted.user_registry.iter().map(place).collect();
+        let still: Vec<String> = wanted.iter().map(place).collect();
         let dropped = earlier.iter().flatten();
         dropped
             .filter(|value| !still.contains(&place(value)))
             .any(|value| explorer_reads_at_start(&value.key))
             || wanted
-                .user_registry
                 .iter()
-                .any(|value| restarts_explorer(value, self.pc))
+                .any(|value| explorer_reads_at_start(&value.key) && !is_so_registry(value, self.pc))
     }
 
     fn compare_dropped(&self, kept: &Kept, wanted: &Wanted, changes: &mut Changes) -> Result<()> {
@@ -323,6 +335,7 @@ impl Engine<'_> {
             }
             Undo::Impossible(why) => why,
         };
+        changes.restarts_explorer |= puts_back && restarts_explorer(setting);
         let admin = setting.needs_admin() && puts_back;
         if admin {
             self.check(
@@ -373,6 +386,8 @@ impl Engine<'_> {
                 found: live.clone(),
             });
         }
+        changes.restarts_explorer |=
+            matches!(comparison, Comparison::Differs(_)) && restarts_explorer(setting);
         let runs = matches!(comparison, Comparison::Runs(_));
         if let Comparison::Differs(text) | Comparison::Runs(text) = comparison {
             changes.lines.push(Line {
@@ -519,9 +534,12 @@ impl Engine<'_> {
         Ok(number)
     }
 
-    /// Put back every setting to what it was before nix-win first set it. Apps stay.
-    pub fn restore(&self, open: &mut Open) -> Result<Done> {
+    /// Put back every setting to what it was before nix-win first set it. Apps stay. `previous` is as
+    /// in [`Engine::compare`].
+    pub fn restore(&self, open: &mut Open, previous: Option<&Path>) -> Result<Done> {
         open.state = self.settled(&open.state);
+        open.state.explorer |=
+            open.state.nova_nix && self.user_part_restarts_explorer(previous, &[]);
         open.state.current = None;
         open.save()?;
         let mut work = Work {
@@ -925,6 +943,10 @@ impl Work<'_, '_> {
         self.open.save()?;
         Ok(self.done)
     }
+}
+
+fn restarts_explorer(setting: &Setting) -> bool {
+    reads_at_start(setting) || matches!(setting, Setting::Taskbar(_))
 }
 
 fn reads_at_start(setting: &Setting) -> bool {

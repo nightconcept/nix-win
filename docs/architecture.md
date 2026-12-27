@@ -138,7 +138,7 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **A rollback** makes no generation. It applies the plan of an older one in the same steps. After one that didn't
   finish, `--rollback` finishes it and goes no further.
 - **`restore`** first says that no generation is current (**S**), then does the administrator's undos, the user's undos and
-  `nova-nix pc remove`, the last one first. Apps stay.
+  `nova-nix pc remove`, the last one first, and restarts Explorer as step 10 does. Apps stay.
 - **By hand or not:** win-rebuild can tell that a setting is no longer as it left it, but not who changed it. It says only that.
 
 ## The plan

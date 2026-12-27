@@ -52,6 +52,9 @@ impl Session<'_> {
                 if !changes_nothing(&changes.user) {
                     differs("Your settings, by nova-nix:", &changes.user);
                 }
+                if let Some(why) = &changes.refused_by_nova_nix {
+                    differs("nova-nix refuses your settings:", why);
+                }
                 let apps = changes.apps().map(|apps| [apps.lines(), apps.problems()]);
                 let apps = apps.map(|lines| lines.concat()).unwrap_or_default();
                 if !apps.is_empty() {
@@ -87,11 +90,18 @@ impl Session<'_> {
     /// Put back what was there before nix-win. Tells whether all of it worked.
     pub fn restore(&self) -> Result<bool> {
         let mut open = self.open()?;
-        let done = self.engine().restore(&mut open)?;
+        let previous = self.plan_of_current(&open.state)?;
+        let done = self.engine().restore(&mut open, previous.as_deref())?;
         let worked = self.tell(&done);
         let state = &open.state;
         if state.settings.is_empty() && !state.nova_nix {
-            (self.say)("Everything that nix-win set is put back. The apps stay installed");
+            let except = match done.left.is_empty() {
+                true => "",
+                false => ", except what is named above",
+            };
+            (self.say)(&format!(
+                "Everything that nix-win set is put back{except}. The apps stay installed"
+            ));
         }
         Ok(worked)
     }

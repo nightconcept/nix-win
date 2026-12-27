@@ -145,6 +145,13 @@ impl Bench {
         open.read(true).share_mode(1).open(self.at(name)).unwrap()
     }
 
+    /// One for nova-nix that Explorer reads when it starts. The stand-in never writes it.
+    fn explorer_value(&self) -> Value {
+        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+        let value = json!({ "key": key, "name": "NixWinTest", "value": 1 });
+        entry("registry", "explorer value", value)
+    }
+
     fn binary(&self, name: &str, hex: &str) -> Value {
         let value = json!({ "type": "binary", "value": hex });
         self.registry(name, value)
@@ -327,6 +334,40 @@ fn a_rollback_that_did_not_finish_is_finished_by_the_next_one() {
     bench.works(&["--rollback"]);
     assert_eq!(read(&bench.at("f")), "one");
     bench.works(&["restore"]);
+}
+
+#[test]
+fn a_dry_run_lists_our_part_also_when_nova_nix_refuses_its_own() {
+    let bench = bench();
+    bench.config(json!([bench.file("f", "ours"), bench.explorer_value()]));
+    let said = bench.works(&["dry-activate"]);
+    assert!(said.contains("Explorer restarts"), "{said}");
+    std::fs::write(bench.at("nova-nix-fails"), "").unwrap();
+    let said = bench.works(&["dry-activate"]);
+    assert!(
+        said.contains("(file f)") && said.contains("it failed"),
+        "{said}"
+    );
+    assert!(said.contains("A switch wouldn't start"), "{said}");
+    assert!(bench.fails(&["switch"]).contains("nothing was changed"));
+    assert!(!bench.at("f").exists());
+
+    std::fs::remove_file(bench.at("nova-nix-fails")).unwrap();
+    bench.config(json!([bench.file("f", "ours")]));
+    let said = bench.works(&["dry-activate"]);
+    assert!(!said.contains("Explorer"), "{said}");
+}
+
+#[test]
+fn restore_restarts_explorer_as_a_switch_does_and_tells_what_it_left() {
+    let bench = bench();
+    bench.config(json!([bench.file("f", "ours"), bench.explorer_value()]));
+    assert!(bench.works(&["switch"]).contains("Restarting Explorer"));
+    std::fs::write(bench.at("f"), "mine").unwrap();
+    let said = bench.works(&["restore"]);
+    assert!(said.contains("Restarting Explorer"), "{said}");
+    assert!(said.contains("except what is named above"), "{said}");
+    assert_eq!(read(&bench.at("f")), "mine");
 }
 
 #[test]

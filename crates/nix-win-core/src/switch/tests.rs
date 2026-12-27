@@ -408,7 +408,7 @@ impl Bench {
     }
 
     fn restore(&self) -> Done {
-        self.run(|engine, open| engine.restore(open)).unwrap()
+        self.run(|engine, open| engine.restore(open, None)).unwrap()
     }
 }
 
@@ -781,7 +781,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             let numbers = bench.state().generations;
             let older = random.below(4) == 0 && !numbers.is_empty();
             let (what, done) = if random.below(8) == 0 {
-                let done = bench.run(|engine, open| engine.restore(open));
+                let done = bench.run(|engine, open| engine.restore(open, None));
                 ("restore".to_string(), done)
             } else if older {
                 let generation = random.pick(&numbers).clone();
@@ -1189,6 +1189,32 @@ fn a_dropped_taskbar_goes_in_the_same_switch_as_its_policies() {
     assert_eq!(bench.state().settings.len(), 3);
     bench.switch(&bench.plan("2", vec![]));
     assert_eq!(bench.state().settings, []);
+}
+
+#[test]
+fn restore_restarts_explorer_for_what_nova_nix_puts_back() {
+    let advanced = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    for (key, calls) in [
+        (advanced, &["exit", "start"][..]),
+        ("HKCU\\Software\\N", &[]),
+    ] {
+        let bench = bench();
+        bench.fake.world().shell.taskbar_process = 1;
+        let mut plan = bench.plan("1", vec![registry(key, "HideFileExt", json!(0))]);
+        plan.path = bench.temp.path().join("plan.json");
+        let change = json!({ "kind": "registry", "key": key, "name": "HideFileExt",
+            "type": "dword", "value": 0 });
+        let part = json!({ "changes": [change] });
+        std::fs::write(bench.temp.path().join("pc.json"), part.to_string()).unwrap();
+        let mut plans = bench.user.plans.borrow_mut();
+        plans.insert(plan.path.clone(), plan.user_registry.clone());
+        drop(plans);
+        bench.switch(&plan);
+        let before = bench.fake.calls().len();
+        bench.run(|engine, open| engine.restore(open, Some(&plan.path)).unwrap());
+        assert_eq!(bench.fake.calls()[before..], *calls, "{key}");
+        assert!(!bench.state().explorer);
+    }
 }
 
 #[test]
