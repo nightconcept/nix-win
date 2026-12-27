@@ -284,15 +284,15 @@ fn parse_export(text: &str) -> Result<Vec<Installed>> {
 fn parse_list(output: &str, id: &str) -> Option<Option<String>> {
     let mut seen: Option<Option<String>> = None;
     for line in output.split(['\n', '\r']) {
-        let mut words = line.split_whitespace().skip(1);
-        let is_id = |word: &str| match word.strip_suffix('…') {
-            Some(start) => {
-                !start.is_empty() && id.to_lowercase().starts_with(&start.to_lowercase())
-            }
-            None => word.eq_ignore_ascii_case(id),
+        let words: Vec<_> = line.split_whitespace().skip(1).collect();
+        let is_start = |word: &&str| {
+            let start = word.strip_suffix('…').unwrap_or_default().to_lowercase();
+            !start.is_empty() && id.to_lowercase().starts_with(&start)
         };
-        if words.any(is_id) {
-            let found = words.next().and_then(known_version);
+        // The name before the id can be shortened too, to something the id starts with.
+        let whole = words.iter().position(|word| word.eq_ignore_ascii_case(id));
+        if let Some(at) = whole.or_else(|| words.iter().rposition(is_start)) {
+            let found = words.get(at + 1).copied().and_then(known_version);
             if seen
                 .as_ref()
                 .is_none_or(|seen| is_newer(found.as_deref(), seen.as_deref()))
@@ -342,7 +342,17 @@ impl Winget<'_> {
         parse_export(&text)
     }
 
-    fn installed_version(&self, id: &str) -> Result<Option<Option<String>>> {
+    /// Looks in both places, as [`read`](Self::read) does: winget exports some packages that it can't
+    /// find by id.
+    fn version_now(&self, id: &str) -> Result<Option<Option<String>>> {
+        let mut exported = self.export()?.into_iter();
+        match exported.find(|package| package.id.eq_ignore_ascii_case(id)) {
+            Some(package) => Ok(Some(package.version)),
+            None => self.listed_version(id),
+        }
+    }
+
+    fn listed_version(&self, id: &str) -> Result<Option<Option<String>>> {
         let args = ["list", "--id", id, "--exact"];
         let output = run(self.runner, &self.command(args), "winget list")?;
         if output.code == NOT_FOUND {
@@ -371,7 +381,7 @@ impl Winget<'_> {
             if packages.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
                 continue;
             }
-            if let Some(version) = self.installed_version(id)? {
+            if let Some(version) = self.listed_version(id)? {
                 packages.push(Installed {
                     id: id.into(),
                     version,
@@ -401,7 +411,7 @@ impl Winget<'_> {
             Action::Uninstall => {
                 args.extend(["uninstall", "--id", id, "--exact", "--silent"]);
                 let restart = self.finish(&args, "winget uninstall")?;
-                if self.installed_version(id)?.is_some() {
+                if self.version_now(id)?.is_some() {
                     bail!("winget said it worked, but it is still installed{restart}");
                 }
                 return Ok(());
@@ -416,7 +426,7 @@ impl Winget<'_> {
             args.push("--force");
         }
         let restart = self.finish(&args, "winget install")?;
-        match (self.installed_version(id)?, wanted) {
+        match (self.version_now(id)?, wanted) {
             (None, _) => bail!("winget said it worked, but it is not installed{restart}"),
             (Some(None), Some(wanted)) => bail!(
                 "winget said it worked, but can't tell its version, so it may not be \
@@ -634,6 +644,8 @@ mod tests {
         let cut = "Name Id Version\n---\nLong Microsoft.VisualStud… 1.88.0\n";
         let id = "Microsoft.VisualStudioCode";
         assert_eq!(parse_list(cut, id), Some(Some("1.88.0".into())));
+        let cut = "Name Id Version\n---\nTool For M… Microsoft.VisualStudioCode 1.88.0\n";
+        assert_eq!(parse_list(cut, id), Some(Some("1.88.0".into())));
         let cut = "Name Id Version\n---\nLong Microsoft.VisualStudioCode 1.88…\n";
         assert_eq!(parse_list(cut, id), Some(None));
         let limit = "Name Id Version\n---\nUbisoft Connect Ubisoft.Connect < 175.4 175.4 winget\n";
@@ -655,6 +667,13 @@ mod tests {
             std::fs::write(&cmd.args[2], EXPORT).unwrap();
             ok("")
         })
+    }
+
+    fn exporting_nothing(cmd: &Cmd) -> Output {
+        if cmd.args[0] == "export" {
+            std::fs::write(&cmd.args[2], r#"{"Sources":[]}"#).unwrap();
+        }
+        ok("")
     }
 
     #[test]
@@ -716,7 +735,7 @@ mod tests {
             ("list", "A.Stuck") => ok("Name Id Version\n---\nStuck A.Stuck 0.9\n"),
             ("list", "A.Down") => ok("Name Id Version\n---\nDown A.Down 1.0\n"),
             ("list", _) => exit(NOT_FOUND, ""),
-            _ => ok(""),
+            _ => exporting_nothing(cmd),
         });
         let plan = compare(
             &Desired {
@@ -777,7 +796,7 @@ mod tests {
             let runner = Fake::new(move |cmd| match (cmd.args[0].as_str(), list) {
                 ("list", None) => exit(NOT_FOUND, ""),
                 ("list", Some(now)) => ok(&format!("Name Id Version\n---\nApp A.App {now}\n")),
-                _ => ok(""),
+                _ => exporting_nothing(cmd),
             });
             let packages = before.to_vec();
             let plan = compare(desired, &Observed { packages }).unwrap();
@@ -802,6 +821,38 @@ mod tests {
             assert_eq!(error.is_empty(), reason.is_empty(), "{error}");
             assert!(error.contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn a_package_only_the_export_knows_is_read_back_from_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let after = |desired: &Desired, exported: &'static str| {
+            let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
+                "export" => {
+                    let export = EXPORT.replace("2.10", exported);
+                    std::fs::write(&cmd.args[2], export).unwrap();
+                    ok("")
+                }
+                "list" => exit(NOT_FOUND, ""),
+                _ => ok(""),
+            });
+            let packages = vec![installed("Valve.Steam", Some("2.9"))];
+            let plan = compare(desired, &Observed { packages }).unwrap();
+            winget(&runner, temp.path()).apply(&plan)
+        };
+        let update = Desired {
+            packages: vec![package("valve.steam", Some("2.10"))],
+            ..Desired::default()
+        };
+        assert_eq!(after(&update, "2.10").problems, []);
+        let stale = after(&update, "2.9").problems;
+        assert!(stale[0].message.contains("it is at 2.9, not at 2.10"));
+        let remove = Desired {
+            absent: vec!["Valve.Steam".into()],
+            ..Desired::default()
+        };
+        let there = after(&remove, "2.9").problems;
+        assert!(there[0].message.contains("still installed"));
     }
 
     #[test]
