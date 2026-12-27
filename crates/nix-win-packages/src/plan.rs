@@ -215,6 +215,8 @@ impl Plan {
 #[serde(rename_all = "camelCase")]
 enum Fate {
     Added,
+    /// It came with another app, by the manager's own choice.
+    AddedBeside,
     Removed,
     /// It wasn't there, and was to be installed. What came of that wasn't seen.
     MaybeAdded,
@@ -256,6 +258,10 @@ impl AppRecord {
             record.set(manager, name, Fate::Unread);
         }
         record
+    }
+
+    pub(crate) fn add_beside(&mut self, manager: Manager, name: &str) {
+        self.set(manager, name, Fate::AddedBeside);
     }
 
     /// A change that is planned.
@@ -300,6 +306,7 @@ impl AppRecord {
     pub fn since(records: &[Self], manager: Manager) -> Since {
         const UNSURE: &str = "a run that was to change it was stopped or couldn't read the outcome, so \
                               it is unknown if nix-win installed it";
+        const BESIDE: &str = "it was installed beside another app, and others may need it by now";
         let mut first_and_last: BTreeMap<_, (Fate, Fate)> = BTreeMap::new();
         for (name, fate) in records.iter().filter_map(|r| r.0.get(&manager)).flatten() {
             let seen = first_and_last.entry(name).or_insert((*fate, *fate));
@@ -311,6 +318,9 @@ impl AppRecord {
                 (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed) => {}
                 (Fate::Unread, _) | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread) => {
                     since.left.insert(name.clone(), UNSURE.into());
+                }
+                (_, Fate::AddedBeside) => {
+                    since.left.insert(name.clone(), BESIDE.into());
                 }
                 (_, Fate::Added) => since.ours.push(name.clone()),
             }
@@ -376,7 +386,7 @@ mod tests {
 
     #[test]
     fn only_apps_that_were_not_there_and_came_from_nix_win_are_ours() {
-        use Fate::{Added, MaybeAdded, MaybeRemoved, Removed, Unread};
+        use Fate::{Added, AddedBeside, MaybeAdded, MaybeRemoved, Removed, Unread};
         let record = |apps: &[(&str, Fate)]| {
             let apps = apps.iter().map(|(name, fate)| (name.to_string(), *fate));
             AppRecord(BTreeMap::from([(Manager::Npm, apps.collect())]))
@@ -401,13 +411,18 @@ mod tests {
                 ("was-there", Added),
                 ("unread", Added),
             ]),
-            record(&[("more", Added)]),
+            record(&[("more", Added), ("beside", AddedBeside)]),
         ];
         let kept = serde_json::to_string(&records).unwrap();
         let records: Vec<AppRecord> = serde_json::from_str(&kept).unwrap();
         let since = AppRecord::since(&records, Manager::Npm);
         assert_eq!(since.ours, ["done-later", "more", "new"]);
-        assert!(since.left.keys().eq(["changed", "killed", "unread"]));
+        assert!(
+            since
+                .left
+                .keys()
+                .eq(["beside", "changed", "killed", "unread"])
+        );
         let none = Since::default();
         assert_eq!(AppRecord::since(&records, Manager::Scoop), none);
         assert_eq!(AppRecord::since(&[], Manager::Npm), none);

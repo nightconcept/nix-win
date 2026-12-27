@@ -645,6 +645,8 @@ impl Winget<'_> {
     /// others. winget is asked for the version after each change, and one that is missing, unknown or not
     /// the wanted one is a problem.
     ///
+    /// What winget itself installed beside them, such as a dependency, is in the record too.
+    ///
     /// Accepts the terms of winget's sources. When they kept the plan from being made, it is made now.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let winget = Winget {
@@ -681,7 +683,7 @@ impl Winget<'_> {
             return report;
         }
         // A package can come by hand after the plan was made.
-        let before = self.export().unwrap_or_default();
+        let before = self.export();
         for change in changes {
             say(&change.to_string());
             let ran = self.change(change);
@@ -696,9 +698,30 @@ impl Winget<'_> {
             };
             let is_same = |package: &Installed| package.id.eq_ignore_ascii_case(&change.name);
             let is_install = matches!(change.action, Action::Install { .. });
-            let was_there = !is_install || before.iter().any(is_same);
+            let was_there = !is_install || before.iter().flatten().any(is_same);
             report.apps.note(change, was_there, is_there);
             report.record(change, result);
+        }
+        let installs = |change: &Change| change.is_change() && change.action != Action::Uninstall;
+        if plan.changes.iter().any(installs) {
+            match before.and_then(|before| Ok((before, self.export()?))) {
+                Ok((before, after)) => {
+                    let is_known = |id: &str| {
+                        let planned = plan.changes.iter().map(|change| &change.name);
+                        let known = before.iter().map(|package| &package.id).chain(planned);
+                        known
+                            .into_iter()
+                            .any(|known| known.eq_ignore_ascii_case(id))
+                    };
+                    for package in after.iter().filter(|package| !is_known(&package.id)) {
+                        report.apps.add_beside(WINGET, &package.id);
+                    }
+                }
+                Err(error) => {
+                    let error = error.context("can't tell what winget installed beside them");
+                    report.problem(WINGET, "installed packages", &error);
+                }
+            }
         }
         report
     }
@@ -1174,6 +1197,40 @@ mod tests {
         let report = winget.apply(&plan, &|_| {});
         assert_eq!(report.problems, []);
         assert_eq!(report.done.len(), 1);
+    }
+
+    #[test]
+    fn what_winget_installs_beside_an_app_is_recorded() {
+        for code in [0, 1] {
+            let temp = tempfile::tempdir().unwrap();
+            let ran = std::cell::Cell::new(false);
+            let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
+                "install" => {
+                    ran.set(true);
+                    exit(code, "")
+                }
+                "export" => {
+                    let new = r#"{"PackageIdentifier":"Gyan.FFmpeg","Version":"9"},
+                                 {"PackageIdentifier":"A.New","Version":"1.0"},"#;
+                    let new = if ran.get() { new } else { "" };
+                    let start = r#""Packages":["#;
+                    let export = EXPORT.replacen(start, &format!("{start}{new}"), 1);
+                    std::fs::write(&cmd.args[2], export).unwrap();
+                    ok("")
+                }
+                _ => exit(NOT_FOUND, ""),
+            });
+            let desired = Desired {
+                packages: vec![package("A.New", Some("1.0"))],
+                ..Desired::default()
+            };
+            let plan = compare(&desired, &Observed::default()).unwrap();
+            let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
+            let record = serde_json::to_string(&report.apps).unwrap();
+            assert!(record.contains("a.new"), "{record}");
+            assert!(record.contains("gyan.ffmpeg"), "{record}");
+            assert!(!record.contains("steam"), "{record}");
+        }
     }
 
     #[test]
