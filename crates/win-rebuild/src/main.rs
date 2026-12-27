@@ -61,7 +61,7 @@ struct SwitchArgs {
     flake: FlakeArgs,
     #[command(flatten)]
     generations: Generations,
-    /// Replace what is no longer as nix-win left it
+    /// Replace what is no longer as nix-win left it, and keep a copy
     #[arg(long)]
     force: bool,
 }

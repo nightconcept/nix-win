@@ -2,6 +2,7 @@
 //! and a registry key of their own. With `NIX_WIN_CACHE` set, `win-rebuild` never asks for an
 //! administrator and never restarts Explorer.
 
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -254,6 +255,39 @@ fn a_hand_edit_is_shown_and_only_replaced_by_force() {
     let said = bench.works(&["switch"]);
     assert!(said.contains("so it stays as it is"), "{said}");
     assert_eq!(read(&bench.at("f")), "mine again");
+}
+
+#[test]
+fn an_edit_after_a_switch_that_failed_is_not_lost() {
+    for way in ["nova-nix fails", "the file is open"] {
+        let bench = bench();
+        bench.config(json!([bench.file("f", "ours")]));
+        bench.works(&["switch"]);
+        bench.config(json!([
+            bench.file("f", "newer"),
+            bench.registry("C", json!(1))
+        ]));
+        if way == "nova-nix fails" {
+            std::fs::write(bench.at("nova-nix-fails"), "").unwrap();
+            bench.fails(&["switch"]);
+            std::fs::remove_file(bench.at("nova-nix-fails")).unwrap();
+        } else {
+            // As an editor that lets others read the file, but not replace it.
+            let mut open = std::fs::File::options();
+            let open = open.read(true).share_mode(1).open(bench.at("f")).unwrap();
+            bench.fails(&["switch"]);
+            drop(open);
+        }
+        std::fs::write(bench.at("f"), "mine").unwrap();
+        let refusal = bench.fails(&["switch"]);
+        assert!(refusal.contains("(file f)"), "{way}: {refusal}");
+        assert_eq!(read(&bench.at("f")), "mine");
+        bench.works(&["switch", "--force"]);
+        assert_eq!(read(&bench.at("f")), "newer");
+        let mut kept = std::fs::read_dir(bench.at("cache/state/replaced")).unwrap();
+        assert_eq!(read(&kept.next().unwrap().unwrap().path()), "mine");
+        bench.works(&["restore"]);
+    }
 }
 
 #[test]

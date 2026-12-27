@@ -1,6 +1,7 @@
 //! Brings this PC to a plan, and back. The order of the steps, and what is saved when, is in
 //! `docs/architecture.md`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +10,7 @@ use nix_win_system::{
     Comparison, Outcome, Pc, Record, RegistryValue, Restart, Setting, Undo,
     explorer_reads_at_start, restart_explorer,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::state::{Ended, Generation, Kept, Open, Run, State, now};
 use crate::wanted::{Want, Wanted, user_registry};
@@ -76,6 +77,7 @@ pub struct Changes {
     lines: Vec<Line>,
     /// One for each wanted setting, in their order.
     wanted: Vec<Compared>,
+    edited: Vec<Edited>,
     /// What the administrator's step wouldn't do.
     refused: Vec<String>,
     explorer: bool,
@@ -83,9 +85,15 @@ pub struct Changes {
 
 struct Compared {
     record: Record,
-    held: bool,
-    /// Why it is no longer as nix-win left it, although the plan wants to change it.
-    edited: Option<String>,
+    found: Value,
+}
+
+/// Something that the plan wants to change, and that has neither what nix-win last left there nor
+/// the original.
+struct Edited {
+    option: String,
+    setting: Setting,
+    found: Value,
 }
 
 struct Line {
@@ -104,7 +112,7 @@ impl std::fmt::Display for Line {
 }
 
 /// How a switch or a restore ended.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Done {
     pub generation: Option<u64>,
     /// What failed. Running it again continues.
@@ -133,10 +141,12 @@ impl Changes {
 
     /// Why a switch wouldn't start.
     pub fn refusal(&self, force: bool) -> Option<String> {
-        let edited: Vec<String> = self
-            .wanted
+        let refused = self
+            .edited
             .iter()
-            .filter_map(|w| w.edited.clone())
+            .filter(|edited| !edited.is_nix_wins_own());
+        let edited: Vec<String> = refused
+            .map(|edited| format!("{} ({})", edited.setting.target(), edited.option))
             .collect();
         let list = |items: &[String]| format!("\n  - {}", items.join("\n  - "));
         if !self.refused.is_empty() {
@@ -147,7 +157,7 @@ impl Changes {
         } else if !force && !edited.is_empty() {
             Some(format!(
                 "these are no longer as nix-win left them:{}\n\
-                 Put them in the config, or give --force to replace them; replaced files are kept",
+                 Put them in the config, or give --force to replace them; a copy is kept",
                 list(&edited)
             ))
         } else {
@@ -156,13 +166,46 @@ impl Changes {
     }
 }
 
+impl Edited {
+    // The layout of the taskbar says itself that nix-win writes it again. A copy is enough.
+    fn is_nix_wins_own(&self) -> bool {
+        matches!(self.setting, Setting::Taskbar(_))
+    }
+
+    /// The name and the contents of the copy to keep before it is replaced.
+    fn copy(&self, pc: &Pc) -> Result<(String, Vec<u8>)> {
+        let path = match &self.setting {
+            Setting::File(file) => Some(&file.path),
+            Setting::Shortcut(shortcut) => Some(&shortcut.path),
+            _ => None,
+        };
+        if let Some(path) = path
+            && let Some(name) = path.file_name()
+            && let Some(contents) = pc.files.read(path)?
+        {
+            return Ok((name.to_string_lossy().into_owned(), contents));
+        }
+        let target = self.setting.target();
+        let copy = json!({ "target": target, "found": self.found });
+        let copy = serde_json::to_vec_pretty(&copy)?;
+        Ok((format!("{target}.json"), copy))
+    }
+}
+
 fn is_script(setting: &Setting) -> bool {
     matches!(setting, Setting::ActivationScript(_))
 }
 
+fn place(value: &RegistryValue) -> String {
+    Setting::Registry(value.clone()).key()
+}
+
 fn restarts_explorer(value: &RegistryValue, pc: &Pc) -> bool {
-    let setting = Setting::Registry(value.clone());
-    explorer_reads_at_start(&value.key) && !is_so(&setting, pc)
+    explorer_reads_at_start(&value.key) && !is_so_registry(value, pc)
+}
+
+fn is_so_registry(value: &RegistryValue, pc: &Pc) -> bool {
+    is_so(&Setting::Registry(value.clone()), pc)
 }
 
 fn is_users_registry(setting: &Setting) -> bool {
@@ -216,12 +259,13 @@ impl Engine<'_> {
             apps: apps.transpose()?,
             lines: Vec::new(),
             wanted: Vec::new(),
+            edited: Vec::new(),
             refused: Vec::new(),
             explorer: self.user_part_restarts_explorer(previous, wanted),
         };
         for kept in state.settings.iter().rev() {
             if !is_wanted(wanted, &kept.setting.key()) {
-                self.compare_dropped(kept, &mut changes)
+                self.compare_dropped(kept, wanted, &mut changes)
                     .with_context(|| kept.option.clone())?;
             }
         }
@@ -238,7 +282,6 @@ impl Engine<'_> {
             let part = std::fs::read(plan.with_file_name(crate::plan::PC_DATA)).ok()?;
             Some(user_registry(&serde_json::from_slice(&part).ok()?))
         });
-        let place = |value: &RegistryValue| Setting::Registry(value.clone()).key();
         let still: Vec<String> = wanted.user_registry.iter().map(place).collect();
         let dropped = earlier.iter().flatten();
         dropped
@@ -250,10 +293,22 @@ impl Engine<'_> {
                 .any(|value| restarts_explorer(value, self.pc))
     }
 
-    fn compare_dropped(&self, kept: &Kept, changes: &mut Changes) -> Result<()> {
+    fn compare_dropped(&self, kept: &Kept, wanted: &Wanted, changes: &mut Changes) -> Result<()> {
         let setting = &kept.setting;
         let target = setting.target();
-        let undo = setting.plan_undo(&setting.read(self.pc)?, &kept.record)?;
+        let live = setting.read(self.pc)?;
+        let undo = setting.plan_undo(&live, &kept.record)?;
+        // nova-nix sets it from now on, and would take the edit for the original.
+        let mut moved = wanted.user_registry.iter();
+        if moved.any(|value| place(value) == setting.key() && !is_so_registry(value, self.pc))
+            && setting.is_foreign(&live, &kept.record)?
+        {
+            changes.edited.push(Edited {
+                option: kept.option.clone(),
+                setting: setting.clone(),
+                found: live,
+            });
+        }
         let puts_back = undo == Undo::PutBack;
         let text = match undo {
             Undo::Nothing => return Ok(()),
@@ -303,13 +358,15 @@ impl Engine<'_> {
                 changes,
             );
         }
-        let same = comparison == Comparison::Same;
-        let mut edited = None;
         if let Comparison::Differs(_) = comparison
-            && let Some(kept) = kept.filter(|kept| kept.held)
-            && let Comparison::Differs(_) = kept.setting.compare(&live)?
+            && let Some(kept) = kept
+            && kept.setting.is_foreign(&live, &kept.record)?
         {
-            edited = Some(format!("{} ({option})", setting.target()));
+            changes.edited.push(Edited {
+                option: option.to_string(),
+                setting: setting.clone(),
+                found: live.clone(),
+            });
         }
         let runs = matches!(comparison, Comparison::Runs(_));
         if let Comparison::Differs(text) | Comparison::Runs(text) = comparison {
@@ -322,8 +379,7 @@ impl Engine<'_> {
         }
         changes.wanted.push(Compared {
             record,
-            held: same && kept.is_some_and(|kept| kept.held && kept.setting == *setting),
-            edited,
+            found: live,
         });
         Ok(())
     }
@@ -374,7 +430,14 @@ impl Engine<'_> {
                 ..Done::default()
             },
             taskbar_due: false,
+            found: BTreeMap::new(),
         };
+        let wants = wanted.settings.iter().map(|want| want.setting.key());
+        let found = changes.wanted.iter().map(|w| w.found.clone());
+        work.found.extend(wants.zip(found));
+        let edited = changes.edited.iter();
+        work.found
+            .extend(edited.map(|edited| (edited.setting.key(), edited.found.clone())));
         work.apps(changes.apps.as_deref())?;
         if work.settings(wanted, force)? {
             work.explorer()?;
@@ -393,10 +456,14 @@ impl Engine<'_> {
         let folder = wanted.path.parent().and_then(Path::file_name);
         let plan = folder.context("the plan has no folder")?;
         let plan = plan.to_string_lossy().into_owned();
-        for (want, compared) in wanted.settings.iter().zip(&changes.wanted) {
-            if compared.edited.is_some() {
-                self.keep_edited_file(open, &want.setting)?;
-            }
+        for edited in &changes.edited {
+            let (name, contents) = edited.copy(self.pc)?;
+            let copy = open.keep_replaced(&name, &contents)?;
+            (self.say)(&format!(
+                "{} is replaced; what was there is in {}",
+                edited.setting.target(),
+                copy.display()
+            ));
         }
         let state = &mut open.state;
         let number = match (target, state.current) {
@@ -430,7 +497,6 @@ impl Engine<'_> {
                 option: want.option.clone(),
                 setting: want.setting.clone(),
                 record: compared.record.clone(),
-                held: compared.held,
             };
             let key = want.setting.key();
             match state.settings.iter_mut().find(|k| k.setting.key() == key) {
@@ -444,24 +510,6 @@ impl Engine<'_> {
         Ok(number)
     }
 
-    // `--force` replaces what someone else wrote. A registry value is in the message; a file isn't.
-    fn keep_edited_file(&self, open: &Open, setting: &Setting) -> Result<()> {
-        let path = match setting {
-            Setting::File(file) => &file.path,
-            Setting::Shortcut(shortcut) => &shortcut.path,
-            _ => return Ok(()),
-        };
-        if let Some(contents) = self.pc.files.read(path)? {
-            let copy = open.keep_replaced(path, &contents)?;
-            (self.say)(&format!(
-                "{} is replaced; what was there is in {}",
-                path.display(),
-                copy.display()
-            ));
-        }
-        Ok(())
-    }
-
     /// Put back every setting to what it was before nix-win first set it. Apps stay.
     pub fn restore(&self, open: &mut Open) -> Result<Done> {
         open.state = self.settled(&open.state);
@@ -472,6 +520,7 @@ impl Engine<'_> {
             open,
             done: Done::default(),
             taskbar_due: false,
+            found: BTreeMap::new(),
         };
         let is_dropped = |_: &str| true;
         work.administrator(Vec::new(), &is_dropped)?;
@@ -497,6 +546,9 @@ struct Work<'a, 'e> {
     open: &'a mut Open,
     done: Done,
     taskbar_due: bool,
+    /// What the PC had when the changes were listed, by the key of the setting. Only that may be
+    /// replaced.
+    found: BTreeMap<String, Value>,
 }
 
 impl Work<'_, '_> {
@@ -548,10 +600,7 @@ impl Work<'_, '_> {
         let is_dropped = |key: &str| !is_wanted(wanted, key);
         self.undo_users(&is_dropped, false)?;
         // nova-nix would take the value for the user's own, and put it back one day.
-        let still_ours = |value: &RegistryValue| {
-            let key = Setting::Registry(value.clone()).key();
-            self.open.state.kept(&key).is_some()
-        };
+        let still_ours = |value: &RegistryValue| self.open.state.kept(&place(value)).is_some();
         if wanted.user_registry.iter().any(still_ours) {
             return Ok(false);
         }
@@ -588,8 +637,9 @@ impl Work<'_, '_> {
                 option: want.option.clone(),
                 setting: want.setting.clone(),
                 record,
-                held: false,
             });
+            let found = want.setting.read(self.engine.pc)?;
+            self.found.insert(want.setting.key(), found);
         }
         Ok(())
     }
@@ -614,12 +664,20 @@ impl Work<'_, '_> {
 
     fn undo(&mut self, key: &str) -> Result<()> {
         let at = self.at(key)?;
-        self.open.state.settings[at].held = false;
         let reads = reads_at_start(&self.open.state.settings[at].setting);
         let before = self.expect_explorer(reads)?;
         let kept = &mut self.open.state.settings[at];
         let target = kept.setting.target();
-        let done = kept.setting.undo(self.engine.pc, &mut kept.record);
+        // An edit that `--force` replaces, before nova-nix takes over the value.
+        let ours_again = match self.found.remove(key) {
+            Some(found) => {
+                let pc = self.engine.pc;
+                let done = kept.setting.apply_since(pc, &mut kept.record, &found);
+                done.map(drop)
+            }
+            None => Ok(()),
+        };
+        let done = ours_again.and_then(|()| kept.setting.undo(self.engine.pc, &mut kept.record));
         if done.is_ok() {
             self.open.state.explorer = before;
         }
@@ -666,7 +724,9 @@ impl Work<'_, '_> {
         let reads = reads_at_start(&self.open.state.settings[at].setting);
         let before = self.expect_explorer(reads)?;
         let kept = &mut self.open.state.settings[at];
-        let done = kept.setting.apply(self.engine.pc, &mut kept.record);
+        let found = self.found.get(key).context("not compared")?;
+        let pc = self.engine.pc;
+        let done = kept.setting.apply_since(pc, &mut kept.record, found);
         if done.is_ok() {
             self.open.state.explorer = before;
         }
@@ -679,17 +739,13 @@ impl Work<'_, '_> {
         let target = kept.setting.target();
         match done {
             Ok(outcome) => {
-                kept.held = is_so(&kept.setting, self.engine.pc);
                 match kept.setting {
                     Setting::Taskbar(_) => self.taskbar_due |= outcome.restart_explorer,
                     _ => self.open.state.explorer |= outcome.restart_explorer,
                 }
                 self.heed(&target, outcome);
             }
-            Err(error) => {
-                kept.held = false;
-                self.failed(&target, &error);
-            }
+            Err(error) => self.failed(&target, &error),
         }
     }
 
@@ -707,18 +763,15 @@ impl Work<'_, '_> {
             return Ok(());
         }
         let mut operations = Vec::new();
-        let mut held = Vec::new();
         for (key, undo) in &steps {
             let at = self.at(key)?;
-            let kept = &mut self.open.state.settings[at];
-            held.push(std::mem::take(&mut kept.held));
             let Kept {
                 setting, record, ..
-            } = kept.clone();
+            } = self.open.state.settings[at].clone();
             operations.push(match undo {
                 true => Operation::Undo { setting, record },
                 false => Operation::Apply {
-                    found: setting.read(self.engine.pc)?,
+                    found: self.found.get(key).context("not compared")?.clone(),
                     setting,
                     record,
                 },
@@ -741,12 +794,12 @@ impl Work<'_, '_> {
                     "the administrator prompt was declined, so what needs an administrator waits"
                         .into(),
                 );
-                self.keep_records(&steps, records, &held)?
+                self.keep_records(&steps, records)?
             }
             Ok(Elevated::Refused { reason, records }) => {
                 let why = format!("the administrator's step did nothing: {reason}");
                 self.done.problems.push(why);
-                self.keep_records(&steps, records, &held)?
+                self.keep_records(&steps, records)?
             }
             Err(error) => {
                 let why = format!("the administrator's step: {error:#}");
@@ -790,12 +843,10 @@ impl Work<'_, '_> {
         &mut self,
         steps: &[(String, bool)],
         records: Vec<Record>,
-        held: &[bool],
     ) -> Result<Vec<Option<OperationResult>>> {
-        for (((key, _), record), held) in steps.iter().zip(records).zip(held) {
+        for ((key, _), record) in steps.iter().zip(records) {
             let at = self.at(key)?;
-            let kept = &mut self.open.state.settings[at];
-            (kept.record, kept.held) = (record, *held);
+            self.open.state.settings[at].record = record;
         }
         Ok(steps.iter().map(|_| None).collect())
     }

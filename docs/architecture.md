@@ -74,7 +74,7 @@ administrator step counts as declined and Explorer is left alone, so a test of t
 ## A switch, and what is saved when
 
 What nix-win remembers about a PC is in one folder, `%LOCALAPPDATA%\nix-win\state`: `state.json`, `plans/` with the plan
-and files of each generation, `replaced/` with files that `--force` replaced, and `lock`. `state.json` is one file, so that
+and files of each generation, `replaced/` with a copy of everything that `--force` replaced, and `lock`. `state.json` is one file, so that
 no two parts of it can disagree. It is written beside itself, put on the disk and moved into place.
 
 | In `state.json` | Is |
@@ -92,7 +92,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 
 1. Take the lock and keep it to the end. Read the state.
 2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, the administrator's step
-   wouldn't be allowed, two options set one thing, or something is no longer as nix-win left it (unless `--force`).
+   wouldn't be allowed, two options set one thing, or something is no longer as nix-win left it (unless `--force`,
+   which first puts a copy of it in `replaced/`).
 3. Open the generation as unfinished, with a record for every wanted setting. A value that nova-nix may hold now gets its
    record in step 7. **S**
 4. Apps: save what is expected (**S**), apply, save what was done (**S**). A problem with an app is kept for the end.
@@ -109,8 +110,13 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 
 - **After a kill or a failure** the next `switch`, `--rollback` or `restore` starts from `settings`, whatever step the last
   one reached: a setting that isn't wanted is undone, the others are applied. A record that may be behind the PC says so
-  itself: if the PC then is as the setting wants it, the run that was killed did that. Anything else that can't be
-  explained stays as it is and is named.
+  itself: a part of the setting that then is as the setting wants it is the work of the run that was killed.
+- **An edit by someone else** is told from the records and the PC alone, however the last run ended: the value is not
+  what nix-win last wrote, not the original, not what the last config asked for and not what is wanted now. A switch
+  then refuses before it changes anything, and an undo leaves it and names it. What someone else writes after step 2,
+  such as while the prompt is open, stays too, and the switch ends as partial. For a service only the start type
+  counts, since services start and stop by themselves. A Store app that is back after nix-win removed it counts. The
+  taskbar's layout is nix-win's own file: it is written again, and a copy of the edited one is kept.
 - **Undo comes before nova-nix**, so that a value that moves from win-rebuild to nova-nix is first put back, and nova-nix
   records the first original. If the undo fails, the switch ends there as partial. In the other direction nova-nix puts
   it back in step 6, before step 7 applies it.

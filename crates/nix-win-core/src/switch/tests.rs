@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use nix_win_system::elevate::{Pretend, pretend};
 use nix_win_system::testing::{FakePc, FakeService, Random};
-use nix_win_system::{Key, RawValue, StartType, nova_nix_takes};
+use nix_win_system::{Contents, Key, RawValue, StartType, nova_nix_takes};
 use serde_json::json;
 
 use super::*;
@@ -36,9 +36,9 @@ impl Disk for MemoryDisk {
         Ok(())
     }
 
-    fn keep_replaced(&self, path: &Path, contents: &[u8]) -> Result<PathBuf> {
+    fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
         self.replaced.borrow_mut().push(contents.to_vec());
-        Ok(path.to_path_buf())
+        Ok(name.into())
     }
 }
 
@@ -65,6 +65,8 @@ struct FakeNova {
     book: RefCell<Book>,
     stopped: RefCell<Option<(Vec<Place>, Book)>>,
     calls: RefCell<Vec<&'static str>>,
+    /// It fails after its dry run, before it changes anything.
+    fails: Cell<bool>,
 }
 
 impl FakeNova {
@@ -151,6 +153,9 @@ impl UserPart for FakeNova {
     fn switch(&self, plan: &Path, force: bool) -> Result<String> {
         self.calls.borrow_mut().push("switch");
         self.changes(plan, force)?;
+        if self.fails.get() {
+            bail!("it failed");
+        }
         let wanted = self.plans.borrow()[plan].clone();
         self.go_to(&wanted)?;
         Ok(String::new())
@@ -256,6 +261,7 @@ fn bench() -> Bench {
             book: RefCell::default(),
             stopped: RefCell::default(),
             calls: RefCell::default(),
+            fails: Cell::default(),
         },
         administrator: FakeAdministrator {
             how: Cell::new(Pretend::Agree),
@@ -376,6 +382,8 @@ fn add_service(fake: &FakePc, name: &str, startup_type: StartType, running: bool
 
 const POLICIES: &str = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer";
 
+const ENVIRONMENT: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+
 const TARGETS: usize = 20;
 
 // One of the settings, by a number that stays with its target.
@@ -455,8 +463,7 @@ fn random_pc(random: &mut Random) -> Bench {
     fake.world().hibernate = random.chance();
     let pc = fake.pc();
     pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
-    let path = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
-    put(&pc, path, "Path", "C:\\Windows");
+    put(&pc, ENVIRONMENT, "Path", "C:\\Windows");
     for (key, name) in [
         ("HKCU\\Software\\N", "A"),
         ("HKCU\\Software\\N", "C"),
@@ -481,16 +488,152 @@ fn put(pc: &Pc, key: &str, name: &str, text: &str) {
 }
 
 // What each setting finds, without the empty keys and folders around it.
+fn seen_of(pc: &Pc, setting: &Setting) -> Value {
+    let mut state = setting.read(pc).unwrap();
+    if let Some(state) = state.as_object_mut() {
+        state.retain(|name, _| !name.starts_with("missing"));
+    }
+    state
+}
+
 fn seen(pc: &Pc, settings: &BTreeMap<String, Setting>) -> BTreeMap<String, Value> {
-    let read = |setting: &Setting| {
-        let mut state = setting.read(pc).unwrap();
-        if let Some(state) = state.as_object_mut() {
-            state.retain(|name, _| !name.starts_with("missing"));
-        }
-        state
-    };
-    let found = settings.values().map(|s| (s.target(), read(s)));
+    let found = settings.values().map(|s| (s.target(), seen_of(pc, s)));
     found.collect()
+}
+
+/// What someone else wrote last at the place of a setting.
+struct Edit {
+    setting: Setting,
+    wrote: Value,
+}
+
+fn holds(all: &Value, part: &Value) -> bool {
+    all == part
+        || match all {
+            Value::Array(items) => items.iter().any(|item| holds(item, part)),
+            Value::Object(fields) => fields.values().any(|field| holds(field, part)),
+            _ => false,
+        }
+}
+
+impl Bench {
+    // Someone else writes what no config has. nova-nix answers for the values that it holds.
+    fn edit(&self, setting: &Setting, number: usize) -> Option<Edit> {
+        let pc = self.fake.pc();
+        let text = format!("mine {number}");
+        let field = match setting {
+            Setting::Registry(value) => {
+                let mut book = self.user.book.borrow().clone().into_iter();
+                let held = book.any(|(held, _)| held.key() == setting.key());
+                if held || self.user.stopped.borrow().is_some() {
+                    return None;
+                }
+                put(&pc, &value.key.to_string(), &value.name, &text);
+                "value"
+            }
+            Setting::MachineVariable(variable) => {
+                put(&pc, ENVIRONMENT, &variable.name, &text);
+                "value"
+            }
+            Setting::File(file) => {
+                pc.files.write(&file.path, text.as_bytes()).unwrap();
+                "contents"
+            }
+            Setting::Shortcut(shortcut) => {
+                pc.files.write(&shortcut.path, text.as_bytes()).unwrap();
+                "file"
+            }
+            Setting::Service(service) if service.name != "none" => {
+                let start = StartType::Other(100 + number as u32);
+                pc.services.set_start_type(&service.name, start).unwrap();
+                "startupType"
+            }
+            _ => return None,
+        };
+        Some(Edit {
+            setting: setting.clone(),
+            wrote: setting.read(&pc).unwrap()[field].clone(),
+        })
+    }
+
+    // Whether it is still there, or a record or a copy has it.
+    fn has(&self, edit: &Edit) -> bool {
+        let live = edit.setting.read(&self.fake.pc()).unwrap();
+        let state = self.state();
+        let book = self.user.book.borrow();
+        let records = state.settings.iter().map(|kept| &kept.record);
+        let records = records.chain(book.iter().map(|(_, record)| record));
+        let originals = records.map(|record| json!(record)["original"].clone());
+        let copies = self.replaced.borrow();
+        let copies = copies.iter().map(|copy| {
+            let as_file = || json!(Contents(copy.clone()));
+            serde_json::from_slice(copy).unwrap_or_else(|_| as_file())
+        });
+        // What a run of nova-nix that was stopped puts back first.
+        let stopped = self.user.stopped.borrow().clone();
+        let stopped = json!(stopped.map(|(places, _)| places));
+        let mut all = originals.chain(copies).chain([live, stopped]);
+        all.any(|found| holds(&found, &edit.wrote))
+    }
+}
+
+/// What a seed did so far.
+struct Story<'a> {
+    bench: &'a Bench,
+    steps: Vec<String>,
+    places: Vec<Setting>,
+    edits: BTreeMap<String, Edit>,
+    /// Everything that someone else ever wrote, with its target.
+    wrote: Vec<(String, Value)>,
+}
+
+impl Story<'_> {
+    fn others_edit(&mut self, random: &mut Random) {
+        for _ in 0..random.below(3) {
+            if self.places.is_empty() {
+                return;
+            }
+            let place = random.pick(&self.places);
+            if let Some(edit) = self.bench.edit(place, self.wrote.len()) {
+                let step = format!("someone else sets {} to {}", place.target(), edit.wrote);
+                self.steps.push(step);
+                self.wrote.push((place.target(), edit.wrote.clone()));
+                self.edits.insert(place.key(), edit);
+            }
+        }
+    }
+
+    fn ran(&mut self, what: &str, done: &Result<Done>) {
+        self.steps.push(format!("{what}: {done:#?}"));
+        for edit in self.edits.values() {
+            let gone = format!("{} at {} is gone", edit.wrote, edit.setting.target());
+            assert!(self.bench.has(edit), "{gone}\n{self}");
+        }
+        if let Err(error) = done {
+            let refused = error.to_string().contains("no longer as nix-win");
+            assert!(!refused || !self.edits.is_empty(), "nobody edited\n{self}");
+        }
+    }
+
+    // As a user who reads the refusal and then insists.
+    fn goes_to(&mut self, wanted: &Wanted, target: Target) -> Done {
+        let mut done = self.bench.try_switch(wanted, target, false);
+        self.ran(&format!("then to {target:?} {:?}", wanted.path), &done);
+        if done.is_err() {
+            done = self.bench.try_switch(wanted, target, true);
+            self.ran("with --force", &done);
+        }
+        let done = done.unwrap_or_else(|e| panic!("{e:#}\n{self}"));
+        assert_eq!(done.problems, Vec::<String>::new(), "{self}");
+        assert_reached(self.bench, wanted, &done, &self.to_string());
+        done
+    }
+}
+
+impl std::fmt::Display for Story<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.steps.join("\n"))
+    }
 }
 
 fn waits(done: &Done, kept: &Kept) -> bool {
@@ -537,7 +680,6 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         let pc = bench.fake.pc();
         let mut generations: Vec<Wanted> = Vec::new();
         let mut settings: BTreeMap<String, Setting> = BTreeMap::new();
-        let mut steps = Vec::new();
         let mut last: BTreeMap<usize, Setting> = BTreeMap::new();
         let mut plans: Vec<(String, Vec<Setting>)> = Vec::new();
         for number in 0..2 + random.below(3) {
@@ -554,9 +696,22 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             }
         }
         let before = seen(&pc, &settings);
+        let mut story = Story {
+            bench: &bench,
+            steps: vec![format!("seed {seed}")],
+            places: settings.values().cloned().collect(),
+            edits: BTreeMap::new(),
+            wrote: Vec::new(),
+        };
+        // Half of them have nobody else, to see that none of nix-win's own work looks like it.
+        let others = random.chance();
 
         for (name, wanted) in plans {
             let wanted = bench.plan(&name, wanted);
+            if others {
+                story.others_edit(random);
+            }
+            let force = random.below(4) == 0;
             let how = [
                 Pretend::Agree,
                 Pretend::Agree,
@@ -569,50 +724,39 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             bench.fake.refuse_after(writes, for_good);
             let numbers = bench.state().generations;
             let older = random.below(4) == 0 && !numbers.is_empty();
-            let done = if random.below(8) == 0 {
-                steps.push("restore".to_string());
-                bench.run(|engine, open| engine.restore(open))
+            let (what, done) = if random.below(8) == 0 {
+                let done = bench.run(|engine, open| engine.restore(open));
+                ("restore".to_string(), done)
             } else if older {
                 let generation = random.pick(&numbers).clone();
                 let plan = generations
                     .iter()
                     .find(|w| w.path.ends_with(format!("{}/plan.json", generation.plan)));
-                steps.push(format!("rollback to {}", generation.number));
                 let target = Target::Generation(generation.number);
-                bench.try_switch(plan.unwrap(), target, false)
+                let done = bench.try_switch(plan.unwrap(), target, force);
+                (format!("rollback to {}", generation.number), done)
             } else {
-                let wants = wanted.settings.iter().map(|want| &want.setting);
-                let wants = wants
-                    .chain(
-                        wanted
-                            .user_registry
-                            .iter()
-                            .cloned()
-                            .map(Setting::Registry)
-                            .collect::<Vec<_>>()
-                            .iter(),
-                    )
-                    .map(|s| serde_json::to_string(s).unwrap())
-                    .collect::<Vec<_>>();
-                steps.push(format!("switch to\n    {}", wants.join("\n    ")));
-                bench.try_switch(&wanted, Target::Config, false)
+                let own = wanted.settings.iter().map(|want| json!(want.setting));
+                let user = wanted.user_registry.iter().map(|value| json!(value));
+                let wants: Vec<String> = own.chain(user).map(|s| format!("\n    {s}")).collect();
+                let done = bench.try_switch(&wanted, Target::Config, force);
+                (format!("switch to{}\n ", wants.concat()), done)
             };
             let refused = bench.fake.refuse_none();
-            steps.push(format!(
-                "{:?}, {writes} writes, for good {for_good}, refused {refused}: {done:#?}",
-                bench.administrator.how.get()
-            ));
+            let how = bench.administrator.how.get();
+            let what = format!(
+                "{what} (force {force}, {how:?}, {writes} writes, for good {for_good}, refused {refused})"
+            );
+            story.ran(&what, &done);
             generations.push(wanted);
         }
 
         bench.administrator.how.set(Pretend::Agree);
-        let context = |steps: &Vec<String>| format!("seed {seed}\n{}", steps.join("\n"));
         for at in [generations.len() - 1, random.below(generations.len())] {
-            let done = bench.try_switch(&generations[at], Target::Config, false);
-            steps.push(format!("then to {at}: {done:#?}"));
-            let done = done.unwrap_or_else(|e| panic!("{e:#}\n{}", context(&steps)));
-            assert_eq!(done.problems, Vec::<String>::new(), "{}", context(&steps));
-            assert_reached(&bench, &generations[at], &done, &context(&steps));
+            if others {
+                story.others_edit(random);
+            }
+            story.goes_to(&generations[at], Target::Config);
         }
         let state = bench.state();
         let older = random.pick(&state.generations).clone();
@@ -620,28 +764,32 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             .iter()
             .find(|w| w.path.ends_with(format!("{}/plan.json", older.plan)))
             .unwrap();
-        let done = bench.rollback(wanted, older.number);
-        steps.push(format!("rollback to {}: {done:#?}", older.number));
-        assert_eq!(done.problems, Vec::<String>::new(), "{}", context(&steps));
-        assert_reached(&bench, wanted, &done, &context(&steps));
+        story.goes_to(wanted, Target::Generation(older.number));
+        if others {
+            story.others_edit(random);
+        }
 
         let done = bench.restore();
-        steps.push(format!("restore: {done:#?}"));
-        assert_eq!(done.problems, Vec::<String>::new(), "{}", context(&steps));
-        let left = bench.said.borrow();
+        story.ran("restore", &Ok(done.clone()));
+        assert_eq!(done.problems, Vec::<String>::new(), "{story}");
+        let said = bench.said.borrow();
+        let left = |target| {
+            let mut said = said.iter().filter(|text| text.contains("stays as it is"));
+            said.any(|text| text.contains(target))
+        };
         for (target, was) in &before {
             let now = &seen(&pc, &settings)[target];
+            let mut wrote = story.wrote.iter();
+            let is_theirs = wrote.any(|(at, wrote)| at == target && holds(now, wrote));
             assert!(
-                now == was || left.iter().any(|left| left.contains(target)),
-                "{target} was {was}, now {now}\n{}",
-                context(&steps)
+                now == was || is_theirs || left(target),
+                "{target} was {was}, now {now}\n{story}"
             );
         }
         let state = bench.state();
         assert!(
             state.settings.iter().all(|kept| waits(&done, kept)),
-            "{}",
-            context(&steps)
+            "{story}"
         );
         assert!(!state.nova_nix && state.current.is_none());
     }
@@ -675,10 +823,133 @@ fn a_hand_edit_stops_the_switch_until_it_is_forced() {
     let done = bench.try_switch(&next, Target::Config, true).unwrap();
     assert_eq!(done.problems, Vec::<String>::new());
     assert_eq!(*bench.replaced.borrow(), [b"mine".to_vec()]);
+    bench.replaced.borrow_mut().clear();
     assert_eq!(
         pc.files.read("D:\\data\\f".as_ref()).unwrap().unwrap(),
         b"bb"
     );
+}
+
+// Two generations of a machine value, a user value, a file, a shortcut and a value for nova-nix.
+fn two_generations(bench: &Bench) -> [Wanted; 2] {
+    [(1, "YQ==", "x"), (2, "YmI=", "y")].map(|(number, contents, program)| {
+        let link = json!({ "target": format!("C:\\{program}.exe") });
+        let settings = vec![
+            registry("HKLM\\SOFTWARE\\M", "W", json!(number)),
+            binary("A", &format!("0{number}")),
+            registry("HKCU\\Software\\N", "C", json!(number)),
+            setting(
+                "file",
+                json!({ "path": "D:\\data\\f", "contents": contents }),
+            ),
+            setting(
+                "shortcut",
+                json!({ "path": "C:\\menu\\a.lnk", "link": link }),
+            ),
+        ];
+        bench.plan(&number.to_string(), settings)
+    })
+}
+
+#[test]
+fn an_edit_after_a_switch_that_did_not_finish_is_refused_or_kept() {
+    type Prepare = fn(&Bench);
+    let ways: [(&str, Prepare); 5] = [
+        ("declined", |bench| {
+            bench.administrator.how.set(Pretend::Decline)
+        }),
+        ("no result", |bench| {
+            bench.administrator.how.set(Pretend::LoseResults)
+        }),
+        ("ended early", |bench| {
+            bench.administrator.how.set(Pretend::EndAfter(0))
+        }),
+        ("nova-nix failed", |bench| bench.user.fails.set(true)),
+        ("killed at its first write", |bench| {
+            bench.fake.refuse_after(1, true)
+        }),
+    ];
+    for (way, prepare) in ways {
+        let bench = bench();
+        let [one, two] = two_generations(&bench);
+        bench.switch(&one);
+        prepare(&bench);
+        let done = bench.try_switch(&two, Target::Config, false);
+        assert!(done.is_err() || !done.unwrap().problems.is_empty(), "{way}");
+        bench.administrator.how.set(Pretend::Agree);
+        bench.user.fails.set(false);
+        bench.fake.refuse_none();
+
+        for (number, want) in two.settings.iter().enumerate() {
+            let edit = bench.edit(&want.setting, number).unwrap();
+            for wanted in [&one, &two] {
+                let before = bench.fake.world().clone();
+                let refusal = bench.try_switch(wanted, Target::Config, false);
+                let refusal = refusal.unwrap_err().to_string();
+                assert!(refusal.contains(&want.setting.target()), "{way}: {refusal}");
+                assert_eq!(*bench.fake.world(), before, "{way}");
+            }
+            let done = bench.try_switch(&two, Target::Config, true).unwrap();
+            assert_eq!(done.problems, Vec::<String>::new(), "{way}");
+            assert_eq!(bench.replaced.borrow().len(), number + 1, "{way}");
+            assert!(bench.has(&edit), "{way}");
+        }
+        bench.restore();
+        for want in &two.settings {
+            let undone = seen_of(&bench.fake.pc(), &want.setting);
+            assert!(!undone.to_string().contains("REG") && !undone.to_string().contains("target"));
+        }
+    }
+}
+
+#[test]
+fn an_edit_that_the_config_took_over_can_be_changed_by_the_config() {
+    let bench = bench();
+    let value = |number: u32| registry("HKLM\\SOFTWARE\\M", "W", json!(number));
+    let plan = |name: &str, number| bench.plan(name, vec![value(number)]);
+    bench.switch(&plan("1", 1));
+    value(2)
+        .apply(
+            &bench.fake.pc(),
+            &mut value(2).record(&bench.fake.pc(), None).unwrap(),
+        )
+        .unwrap();
+    bench.switch(&plan("2", 2));
+    let done = bench.switch(&plan("3", 3));
+    assert_eq!(done.problems, Vec::<String>::new());
+    assert!(is_so(&value(3), &bench.fake.pc()));
+}
+
+#[test]
+fn an_edited_value_that_goes_to_nova_nix_is_refused_too() {
+    let bench = bench();
+    put(&bench.fake.pc(), "HKCU\\Software\\N", "A", "theirs");
+    let theirs = live(&bench, &binary("A", "01"));
+    bench.switch(&bench.plan("1", vec![binary("A", "01")]));
+    let edit = bench.edit(&binary("A", "01"), 1).unwrap();
+    let next = bench.plan("2", vec![registry("HKCU\\Software\\N", "A", json!("two"))]);
+    assert!(bench.try_switch(&next, Target::Config, false).is_err());
+    let done = bench.try_switch(&next, Target::Config, true).unwrap();
+    assert_eq!((done.problems.len(), done.left.len()), (0, 0));
+    assert!(bench.has(&edit));
+    bench.restore();
+    assert_eq!(live(&bench, &binary("A", "01")), theirs);
+}
+
+#[test]
+fn a_layout_of_the_taskbar_that_was_edited_is_written_again_and_a_copy_is_kept() {
+    let bench = bench();
+    let pc = bench.fake.pc();
+    pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
+    let pinned =
+        |pins: &[&str]| bench.plan(pins[0], vec![setting("taskbar", json!({ "pins": pins }))]);
+    bench.switch(&pinned(&["C:\\arke.exe"]));
+    let layout = pc.folders.taskbar.join("LayoutModification.xml");
+    pc.files.write(&layout, b"mine").unwrap();
+    bench.switch(&pinned(&["App.Id"]));
+    assert_ne!(pc.files.read(&layout).unwrap().unwrap(), b"mine");
+    let kept = String::from_utf8(bench.replaced.borrow()[0].clone()).unwrap();
+    assert!(kept.contains("bWluZQ=="), "{kept}");
 }
 
 #[test]

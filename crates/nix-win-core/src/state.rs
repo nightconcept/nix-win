@@ -2,7 +2,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -54,9 +54,6 @@ pub struct Kept {
     pub option: String,
     pub setting: Setting,
     pub record: Record,
-    /// The PC had it as `setting` says when win-rebuild last looked. If it hasn't any more, someone
-    /// else changed it.
-    pub held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,8 +142,8 @@ pub fn now() -> u64 {
 /// Where a state is written. Tests keep it in memory.
 pub trait Disk {
     fn save(&self, state: &str) -> Result<()>;
-    /// Keep a copy of a file that is about to be replaced. Gives the path of the copy.
-    fn keep_replaced(&self, path: &Path, contents: &[u8]) -> Result<PathBuf>;
+    /// Keep a copy of something that is about to be replaced. Gives the path of the copy.
+    fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf>;
 }
 
 /// The folder of the state.
@@ -243,9 +240,21 @@ impl Disk for Locked {
         write().with_context(|| format!("failed to write {}", path.display()))
     }
 
-    fn keep_replaced(&self, path: &Path, contents: &[u8]) -> Result<PathBuf> {
+    fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
         let folder = self.folder.join("replaced");
-        let name = path.file_name().context("not a file")?.to_string_lossy();
+        // The end tells more than the start, which is the same for many keys.
+        let long = name.chars().count().saturating_sub(100);
+        let name: String = name
+            .chars()
+            .skip(long)
+            .map(|c| {
+                if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
         let mut number = 1;
         let mut write = || -> std::io::Result<PathBuf> {
             std::fs::create_dir_all(&folder)?;
@@ -262,7 +271,7 @@ impl Disk for Locked {
                 }
             }
         };
-        write().with_context(|| format!("failed to keep a copy of {}", path.display()))
+        write().with_context(|| format!("failed to keep a copy of {name}"))
     }
 }
 
@@ -285,8 +294,8 @@ impl Open {
         Ok(())
     }
 
-    pub fn keep_replaced(&self, path: &Path, contents: &[u8]) -> Result<PathBuf> {
-        self.disk.keep_replaced(path, contents)
+    pub fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
+        self.disk.keep_replaced(name, contents)
     }
 }
 
@@ -348,7 +357,7 @@ mod tests {
         open.save().unwrap();
         assert_eq!(store.read().unwrap(), open.state);
         let copies = [b"a", b"b"].map(|bytes| {
-            let copy = open.keep_replaced(Path::new("D:/x/f.txt"), bytes);
+            let copy = open.keep_replaced("HKLM\\X\\\"f\".txt", bytes);
             std::fs::read(copy.unwrap()).unwrap()
         });
         assert_eq!(copies, [b"a", b"b"]);
