@@ -647,6 +647,7 @@ fn a_process_that_ends_early_leaves_the_rest_unknown() {
 fn protected_places_are_refused() {
     let cv = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
     let nt = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    let control = "HKLM\\SYSTEM\\CurrentControlSet\\Control";
     let ifeo = "Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options";
     for (key, name) in [
         (format!("HKLM\\SOFTWARE\\{ifeo}\\sethc.exe"), "Debugger"),
@@ -686,6 +687,30 @@ fn protected_places_are_refused() {
             "Path",
         ),
         ("HKCU\\Software\\Microsoft".into(), "Own"),
+        (
+            format!("HKLM\\{nt}\\Winlogon\\GPExtensions\\{{x}}"),
+            "DllName",
+        ),
+        (format!("HKLM\\{nt}\\AeDebug"), "Debugger"),
+        (
+            format!("HKLM\\{cv}\\Authentication\\Credential Providers\\{{x}}"),
+            "",
+        ),
+        (
+            format!("{control}\\Session Manager"),
+            "PendingFileRenameOperations",
+        ),
+        (format!("{control}\\Session Manager\\SubSystems"), "Windows"),
+        (format!("{control}\\Print\\Providers\\x"), "Name"),
+        (format!("{control}\\SafeBoot"), "AlternateShell"),
+        (
+            "HKLM\\SOFTWARE\\Microsoft\\Command Processor".into(),
+            "AutoRun",
+        ),
+        (
+            "HKCU\\Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop".into(),
+            "SCRNSAVE.EXE",
+        ),
     ] {
         assert!(check(&dword(&key, name)).is_err(), "{key}\\{name}");
     }
@@ -697,6 +722,11 @@ fn protected_places_are_refused() {
         (format!("HKLM\\{cv}\\Policies\\System"), "EnableLUA"),
         (format!("HKLM\\{nt}\\Winlogon"), "AutoRestartShell"),
         (format!("HKLM\\{cv}\\RunNot"), "X"),
+        (format!("HKLM\\{cv}\\Authentication\\LogonUI"), "X"),
+        (
+            "HKLM\\SOFTWARE\\Microsoft\\Command Processor".into(),
+            "CompletionChar",
+        ),
         (
             "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power".into(),
             "X",

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use nix_win_system::elevate::{self, Operation};
 use nix_win_system::{Comparison, Pc, Pin, Setting, Taskbar};
 use serde_json::{Value, json};
 
@@ -260,6 +261,10 @@ fn this_pc_already_has_what_yuki_applied() {
     let mut total = 0;
     for setting in settings(&pc, &profile, &roaming) {
         setting.validate().unwrap();
+        if setting.needs_admin() {
+            let setting = setting.clone();
+            elevate::check(&Operation::Apply { setting }).unwrap();
+        }
         total += 1;
         match setting.read(&pc).and_then(|live| setting.compare(&live)) {
             Ok(Comparison::Same) => {}
