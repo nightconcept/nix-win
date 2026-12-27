@@ -124,12 +124,21 @@ and `Packages` compares and applies them. `kinds/package.rs` only lets their ent
   the commit, straight from `flake.lock`. So the build doesn't fetch a bucket.
 - **Names.** `modules/home/packages.nix` turns a `home.packages` entry into a Scoop app with `scoop.names`, then
   `data/scoop-names.nix`. A package in neither stops the build. One such as `nodejs_22` goes by that name and not
-  by its `pname`; `modules/system/nixpkgs.nix` notes it on the package.
+  by its `pname`; `modules/system/nixpkgs.nix` notes it on the package. After an overlay such as
+  `nodejs = prev.nodejs_22`, the version tells which one it is. The version is lost where the attribute's name
+  isn't the `pname` with digits, as with `jdk21`, whose `pname` is `openjdk`, and for a package from a second nixpkgs.
 - **Versions** of winget and npm apps are in the user's file that `nix-win.versionsFile` names.
-  `win-rebuild update-versions` writes the newest ones there; a build only reads it.
+  `win-rebuild update-versions` writes the newest ones there; a build only reads it. An app that updates itself
+  needs one too, for its first install. One from msstore has none.
 - **Tokens** for a private bucket stay in the file that `scoop.tokenFiles` names. The plan holds its path only.
+- **Planned, seen or unknown.** What a run plans, and what can't be read, never counts as what is on the PC. npm is
+  unknown until Scoop has installed Node, so a dry run lists no removals for it.
 - **Rollback.** `apply` gives an `AppRecord` of the apps that came and went, to keep with the generation. A rollback
-  gets the records since the older generation, and removes only what nix-win installed in that time.
+  gets the records since the older generation, and removes only what nix-win was seen to install in that time. It
+  leaves and names an app that a killed run may have changed, and one that winget installed beside another.
+- **Scoop's downloads.** A cached file saves a download only if it has the hash of the locked manifest. An app
+  without a download for this PC is a problem in the plan. A need named with its bucket moves the app there.
 - **The lock.** A `Session` has one `RunLock`. A command takes it with `hold_lock`, and can then call others.
 - **winget** gets `--accept-source-agreements` only from `apply`. Its cleanup leaves what Scoop installed, which
-  `winget/origin.rs` finds out.
+  `winget/origin.rs` finds out. An app whose version or origin is unknown stays, and all stay while the version of
+  a declared one is unknown. Cleanup can't tell that an app is there because another one needs it: declare such an app.
