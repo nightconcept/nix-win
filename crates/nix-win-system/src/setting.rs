@@ -209,6 +209,8 @@ pub trait Kind: Serialize + DeserializeOwned {
             return Ok(Record::begin(live));
         };
         self.check_record(last)?;
+        let mut last = last.clone();
+        self.catch_up(pc, &live, &mut last);
         Ok(last.reopened(|last| self.merge(last, &live, &live)))
     }
 
@@ -219,10 +221,7 @@ pub trait Kind: Serialize + DeserializeOwned {
         if let Some(outcome) = self.keep(&live, record) {
             return Ok(outcome);
         }
-        let done = self.write(pc, &live);
-        let written = self.write_down(pc, record, &live);
-        let mut outcome = done?;
-        written?;
+        let mut outcome = self.write_recorded(pc, &live, record)?;
         outcome.notes.extend(self.remark(&live));
         Ok(outcome)
     }
@@ -231,6 +230,23 @@ pub trait Kind: Serialize + DeserializeOwned {
     fn apply_once(&self, pc: &Pc) -> Result<Outcome> {
         self.apply(pc, &mut self.record(pc, None)?)
     }
+
+    /// Write, and update the record whether or not that failed.
+    fn write_recorded(
+        &self,
+        pc: &Pc,
+        live: &Self::State,
+        record: &mut Record<Self::State>,
+    ) -> Result<Outcome> {
+        let done = self.write(pc, live);
+        let written = self.write_down(pc, record, live);
+        let outcome = done?;
+        written?;
+        Ok(outcome)
+    }
+
+    /// Bring a record up to date with what happened since, where the PC still tells.
+    fn catch_up(&self, _pc: &Pc, _live: &Self::State, _record: &mut Record<Self::State>) {}
 
     /// Update the record after a write, whether or not it failed.
     fn write_down(
@@ -275,6 +291,7 @@ pub trait Kind: Serialize + DeserializeOwned {
         self.validate()?;
         self.check_record(record)?;
         let live = self.read(pc)?;
+        self.catch_up(pc, &live, record);
         if let Some(outcome) = self.nothing_to_undo(&self.plan_undo(&live, record)) {
             return Ok(outcome);
         }

@@ -96,7 +96,8 @@ pub struct TaskbarState {
 #[serde(rename_all = "camelCase")]
 pub enum LayoutRead {
     Read,
-    /// The Explorer with this process still has to.
+    /// Explorer still has to restart for it. As long as the one with this process runs, none has
+    /// read it. With 0 that isn't known, so an earlier one may have.
     WaitsFor(u32),
     /// Another Explorer did, such as that of the next sign-in, and nobody can tell its pins from
     /// those that the user made since.
@@ -328,7 +329,10 @@ impl TaskbarState {
     fn plan_pins(&self, record: &Record<Self>) -> Undo {
         let (original, applied) = (&record.original, &record.applied);
         let ours = !original.same_pins(applied);
-        if self.same_pins(original) {
+        if !ours && applied.layout == LayoutRead::Unseen {
+            // The pins that the user had when Explorer restarted aren't those of the original.
+            Undo::ChangedByHand
+        } else if self.same_pins(original) {
             Undo::Nothing
         } else if ours && self.pins() == applied.pins() {
             // The same pins as before may still have the marks of the layout beside them.
@@ -384,6 +388,14 @@ fn merge_pins(
     }
 }
 
+fn waits_for(record: &Record<TaskbarState>, process: u32) -> LayoutRead {
+    match record.applied.layout {
+        LayoutRead::Read if !record.is_unclear() => LayoutRead::WaitsFor(process),
+        LayoutRead::Read | LayoutRead::Unseen => LayoutRead::WaitsFor(0),
+        waits => waits,
+    }
+}
+
 fn after_restart(
     record: &Record<TaskbarState>,
     process: u32,
@@ -391,18 +403,14 @@ fn after_restart(
     after: &TaskbarState,
 ) -> (TaskbarState, TaskbarState) {
     let (mut first, mut last) = (record.original.clone(), record.applied.clone());
-    let unseen = match last.layout {
-        LayoutRead::Read => false,
-        LayoutRead::WaitsFor(waited) => waited != process,
-        LayoutRead::Unseen => true,
-    };
+    let seen = process != 0 && last.layout == LayoutRead::WaitsFor(process);
     let ours = !first.same_pins(&last);
     last.layout = LayoutRead::Read;
     if ours && before.is_between(&first, &last) {
         last.set_pins(after);
     } else if ours {
         // The user's own pins are among them, so none of them count as ours.
-    } else if unseen && before.pins() != first.pins() {
+    } else if !seen && before.pins() != first.pins() {
         last.layout = LayoutRead::Unseen;
     } else {
         first.set_pins(before);
@@ -433,7 +441,8 @@ impl Taskbar {
 
     /// Restart Explorer so that it reads a changed layout, and make the record of the taskbar tell
     /// the new pins. Gives why that still waits, if it does. Call it when `apply` asks for a
-    /// restart of Explorer, which it does at each switch until this has worked.
+    /// restart of Explorer, once the policy is set, and save the record afterwards, also after an
+    /// error. Until this has worked and its record is saved, `apply` asks at each switch.
     pub fn restart(&self, pc: &Pc, record: &mut Record) -> Result<Option<String>> {
         if !Self::policy_is_on(pc)? {
             return Ok(Some(
@@ -443,6 +452,8 @@ impl Taskbar {
         let mut typed = record.typed::<TaskbarState>()?;
         self.check_record(&typed)?;
         let process = pc.explorer.shell()?.taskbar_process;
+        typed.applied.layout = waits_for(&typed, process);
+        *record = typed.to_json()?;
         let mut before = None;
         // Explorer saves its pins as it exits, so only now they are all there.
         let restarted = restart_around(pc, || {
@@ -454,10 +465,8 @@ impl Taskbar {
         {
             wait_for_pins(pc)?;
             typed.set(after_restart(&typed, process, &before, &self.read(pc)?));
-        } else if typed.applied.layout == LayoutRead::Read {
-            typed.applied.layout = LayoutRead::WaitsFor(process);
+            *record = typed.to_json()?;
         }
-        *record = typed.to_json()?;
         Ok(restarted.pending())
     }
 
@@ -622,6 +631,41 @@ impl Kind for Taskbar {
             state(before, files.0, missing_folders, &pins.0),
             state(after, files.1, after.missing_folders.clone(), &pins.1),
         )
+    }
+
+    fn catch_up(&self, pc: &Pc, live: &TaskbarState, record: &mut Record<TaskbarState>) {
+        let layout = Path::new(LAYOUT);
+        if record.in_doubt() && live.files.get(layout) != record.applied.files.get(layout) {
+            record.applied.layout = waits_for(record, 0);
+        }
+        // The Explorer from before the layout is still there, so what changed is the user's.
+        if let LayoutRead::WaitsFor(process @ 1..) = record.applied.layout
+            && record.original.same_pins(&record.applied)
+            && !record.original.same_pins(live)
+            && matches!(pc.explorer.shell(), Ok(shell) if shell.taskbar_process == process)
+        {
+            record.original.set_pins(live);
+            record.applied.set_pins(live);
+            record.applied.layout = LayoutRead::WaitsFor(process);
+        }
+    }
+
+    fn write_recorded(
+        &self,
+        pc: &Pc,
+        live: &TaskbarState,
+        record: &mut Record<TaskbarState>,
+    ) -> Result<Outcome> {
+        // Asked before the write: an Explorer that starts later may read the new layout.
+        let process = pc.explorer.shell().map_or(0, |shell| shell.taskbar_process);
+        let (earlier, waits) = (record.applied.layout, waits_for(record, process));
+        let done = self.write(pc, live);
+        let written = self.write_down(pc, record, live);
+        let changed = record.applied.files != live.files;
+        record.applied.layout = if changed { waits } else { earlier };
+        let outcome = done?;
+        written?;
+        Ok(outcome)
     }
 
     fn restart_due(&self, applied: &TaskbarState) -> bool {
@@ -833,24 +877,68 @@ mod tests {
         waits
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fault {
+        ExitFails,
+        StartFailsAfterPinning,
+    }
+
+    type NextFault = std::sync::Arc<std::sync::Mutex<Option<Fault>>>;
+
     // An Explorer that pins what a changed layout names as it starts, and keeps the pins that the
     // user made since the last one.
     struct Pinning {
         fake: FakePc,
         read: std::sync::Mutex<Option<Vec<String>>>,
+        fault: NextFault,
     }
 
     impl Pinning {
         fn on(fake: &FakePc) -> Pc {
+            Self::with_faults(fake).0
+        }
+
+        fn with_faults(fake: &FakePc) -> (Pc, NextFault) {
             fake.world().shell.taskbar_process = 1;
+            let fault = NextFault::default();
             let explorer = Pinning {
                 fake: fake.clone(),
                 read: Default::default(),
+                fault: fault.clone(),
             };
-            Pc {
+            let pc = Pc {
                 explorer: Box::new(explorer),
                 ..fake.pc()
+            };
+            (pc, fault)
+        }
+
+        fn pin_the_layout(&self) -> Result<()> {
+            let pc = self.fake.pc();
+            let layout = pc.files.read(&pc.folders.taskbar.join(LAYOUT))?;
+            let (true, Some(layout)) = (Taskbar::policy_is_on(&pc)?, layout) else {
+                return Ok(());
+            };
+            let layout = String::from_utf8(layout)?;
+            let named: Vec<String> = layout
+                .lines()
+                .filter(|line| line.contains("PinGeneration"))
+                .filter_map(|line| line.split('"').nth(1).map(str::to_string))
+                .collect();
+            let mut read = self.read.lock().unwrap();
+            if read.as_ref() == Some(&named) {
+                return Ok(());
             }
+            let users = match read.replace(named.clone()) {
+                Some(last) => pins_of(&pc)
+                    .into_iter()
+                    .filter(|p| !last.contains(p))
+                    .collect(),
+                None => Vec::new(),
+            };
+            set_pins(&pc, &[named, users].concat());
+            band(&pc, "", "EnterprisePinData", &[1]);
+            Ok(())
         }
     }
 
@@ -879,37 +967,24 @@ mod tests {
         }
 
         fn exit(&self, process: u32) -> Result<()> {
+            if *self.fault.lock().unwrap() == Some(Fault::ExitFails) {
+                bail!("Explorer didn't exit");
+            }
             self.fake.exit(process)
         }
 
         fn start(&self) -> Result<()> {
-            let pc = self.fake.pc();
-            self.fake.start()?;
-            self.fake.world().shell.taskbar_process += 1;
-            let layout = pc.files.read(&pc.folders.taskbar.join(LAYOUT))?;
-            let (true, Some(layout)) = (Taskbar::policy_is_on(&pc)?, layout) else {
-                return Ok(());
-            };
-            let layout = String::from_utf8(layout)?;
-            let named: Vec<String> = layout
-                .lines()
-                .filter(|line| line.contains("PinGeneration"))
-                .filter_map(|line| line.split('"').nth(1).map(str::to_string))
-                .collect();
-            let mut read = self.read.lock().unwrap();
-            if read.as_ref() == Some(&named) {
+            let fault = self.fault.lock().unwrap().take();
+            if fault == Some(Fault::ExitFails) {
                 return Ok(());
             }
-            let users = match read.replace(named.clone()) {
-                Some(last) => pins_of(&pc)
-                    .into_iter()
-                    .filter(|p| !last.contains(p))
-                    .collect(),
-                None => Vec::new(),
-            };
-            set_pins(&pc, &[named, users].concat());
-            band(&pc, "", "EnterprisePinData", &[1]);
-            Ok(())
+            self.fake.start()?;
+            self.fake.world().shell.taskbar_process += 1;
+            self.pin_the_layout()?;
+            match fault {
+                Some(_) => bail!("no taskbar came back"),
+                None => Ok(()),
+            }
         }
 
         fn wait(&self) {}
@@ -1179,6 +1254,191 @@ mod tests {
         assert_eq!(pins_of(&pc), ["MSEdge"]);
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Restarting {
+        Fails(Fault),
+        EndsBeforeItsRecordIsSaved,
+        IsNeverCalled,
+        WaitsForThePolicy,
+    }
+
+    fn try_restart(
+        how: Restarting,
+        wanted: &Taskbar,
+        pc: &Pc,
+        fault: &NextFault,
+        record: &mut Record<TaskbarState>,
+    ) {
+        match how {
+            Restarting::Fails(which) => {
+                *fault.lock().unwrap() = Some(which);
+                let mut json = record.to_json().unwrap();
+                wanted.restart(pc, &mut json).unwrap_err();
+                *record = json.typed().unwrap();
+            }
+            Restarting::EndsBeforeItsRecordIsSaved => {
+                restart(wanted, pc, &mut record.clone());
+            }
+            Restarting::IsNeverCalled => {}
+            Restarting::WaitsForThePolicy => {
+                assert!(restart(wanted, pc, record).unwrap().contains("policy"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_that_did_not_finish_stays_due_and_loses_no_pins() {
+        use Restarting::*;
+        for (how, sign_in, comes_back) in [
+            (Fails(Fault::ExitFails), false, true),
+            (Fails(Fault::ExitFails), true, false),
+            (Fails(Fault::StartFailsAfterPinning), false, false),
+            (EndsBeforeItsRecordIsSaved, false, false),
+            (EndsBeforeItsRecordIsSaved, true, false),
+            (IsNeverCalled, false, true),
+            (IsNeverCalled, true, false),
+            (WaitsForThePolicy, false, true),
+            (WaitsForThePolicy, true, true),
+        ] {
+            for switches_again in [true, false] {
+                let case = format!("{how:?}, sign-in {sign_in}, again {switches_again}");
+                let fake = FakePc::default();
+                let (pc, fault) = Pinning::with_faults(&fake);
+                on_taskbar_with(&["Firefox", "Notes"], &pc);
+                let wanted = taskbar(&["MSEdge"]);
+                let before = contents(&wanted, &pc);
+                let mut policy = Vec::new();
+                if how != WaitsForThePolicy {
+                    policy = set_policy(&pc);
+                }
+                let mut record = wanted.record(&pc, None).unwrap();
+                assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
+                try_restart(how, &wanted, &pc, &fault, &mut record);
+                if sign_in {
+                    pc.explorer.start().unwrap();
+                }
+                if switches_again {
+                    record = wanted.record(&pc, Some(&record)).unwrap();
+                    let again = wanted.apply(&pc, &mut record).unwrap();
+                    assert!(again.restart_explorer && !again.changed, "{case}");
+                    if policy.is_empty() {
+                        policy = set_policy(&pc);
+                    }
+                    assert_eq!(restart(&wanted, &pc, &mut record), None, "{case}");
+                    assert_eq!(pins_of(&pc), ["MSEdge"], "{case}");
+                    let done = wanted.apply(&pc, &mut record).unwrap();
+                    assert!(!done.restart_explorer, "{case}");
+                }
+                for (value, record) in policy.iter_mut().rev() {
+                    value.undo(&pc, record).unwrap();
+                }
+                let pins = pins_of(&pc);
+                let undone = wanted.undo(&pc, &mut record).unwrap();
+                assert_eq!(undone.changed_by_hand.is_none(), comes_back, "{case}");
+                match comes_back {
+                    true => assert_eq!(contents(&wanted, &pc), before, "{case}"),
+                    false => assert_eq!(pins_of(&pc), pins, "{case}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_that_fails_after_a_change_of_the_config_keeps_the_first_pins() {
+        let fake = FakePc::default();
+        let (pc, fault) = Pinning::with_faults(&fake);
+        on_taskbar_with(&["Firefox"], &pc);
+        let mut policy = set_policy(&pc);
+        let wanted = taskbar(&["MSEdge"]);
+        let before = contents(&wanted, &pc);
+        let mut record = wanted.record(&pc, None).unwrap();
+        wanted.apply(&pc, &mut record).unwrap();
+        assert_eq!(restart(&wanted, &pc, &mut record), None);
+        let other = taskbar(&["Other"]);
+        let mut record = other.record(&pc, Some(&record)).unwrap();
+        other.apply(&pc, &mut record).unwrap();
+        let fails = Restarting::Fails(Fault::ExitFails);
+        try_restart(fails, &other, &pc, &fault, &mut record);
+        let mut record = other.record(&pc, Some(&record)).unwrap();
+        assert!(other.apply(&pc, &mut record).unwrap().restart_explorer);
+        assert_eq!(restart(&other, &pc, &mut record), None);
+        assert_eq!(pins_of(&pc), ["Other"]);
+        for (value, record) in policy.iter_mut().rev() {
+            value.undo(&pc, record).unwrap();
+        }
+        assert!(other.undo(&pc, &mut record).unwrap().changed);
+        assert_eq!(contents(&other, &pc), before);
+    }
+
+    #[test]
+    fn pins_that_nobody_can_tell_apart_stay_so_when_the_config_changes() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        on_taskbar_with(&["Firefox"], &pc);
+        let policy = set_policy(&pc);
+        let mut record = None;
+        for pins in ["MSEdge", "Other", "Third"] {
+            let wanted = taskbar(&[pins]);
+            let mut now = wanted.record(&pc, record.as_ref()).unwrap();
+            assert!(wanted.apply(&pc, &mut now).unwrap().restart_explorer);
+            match pins {
+                "MSEdge" => pc.explorer.start().unwrap(),
+                _ => assert_eq!(restart(&wanted, &pc, &mut now), None),
+            }
+            record = Some(now);
+        }
+        for (value, mut record) in policy {
+            value.undo(&pc, &mut record).unwrap();
+        }
+        let undone = taskbar(&["Third"]).undo(&pc, &mut record.unwrap());
+        assert!(undone.unwrap().changed_by_hand.is_some());
+    }
+
+    #[test]
+    fn a_pin_that_went_with_a_restart_is_reported() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        on_taskbar_with(&["Firefox"], &pc);
+        let wanted = taskbar(&["Firefox"]);
+        let mut record = wanted.record(&pc, None).unwrap();
+        wanted.apply(&pc, &mut record).unwrap();
+        pc.explorer.start().unwrap();
+        set_pins(&pc, &["Firefox".into(), "Mine".into()]);
+        let policy = set_policy(&pc);
+        assert_eq!(restart(&wanted, &pc, &mut record), None);
+        assert_eq!(pins_of(&pc), ["Firefox"]);
+        for (value, mut record) in policy {
+            value.undo(&pc, &mut record).unwrap();
+        }
+        let undone = wanted.undo(&pc, &mut record).unwrap();
+        assert!(undone.changed_by_hand.is_some());
+    }
+
+    #[test]
+    fn an_apply_that_ended_without_a_record_still_asks_for_the_restart() {
+        for sign_in in [false, true] {
+            let fake = FakePc::default();
+            let pc = Pinning::on(&fake);
+            on_taskbar_with(&["Firefox"], &pc);
+            let policy = set_policy(&pc);
+            let wanted = taskbar(&["MSEdge"]);
+            let saved = wanted.record(&pc, None).unwrap();
+            wanted.apply(&pc, &mut saved.clone()).unwrap();
+            if sign_in {
+                pc.explorer.start().unwrap();
+            }
+            let mut record = wanted.record(&pc, Some(&saved)).unwrap();
+            assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
+            assert_eq!(restart(&wanted, &pc, &mut record), None);
+            for (value, mut record) in policy {
+                value.undo(&pc, &mut record).unwrap();
+            }
+            let undone = wanted.undo(&pc, &mut record).unwrap();
+            assert!(undone.changed_by_hand.is_some());
+            assert_eq!(pins_of(&pc), ["MSEdge"]);
+        }
+    }
+
     #[test]
     fn an_undo_of_the_taskbar_that_was_interrupted_finishes_when_it_runs_again() {
         for (for_good, saved) in [(false, true), (true, true), (true, false)] {
@@ -1219,15 +1479,18 @@ mod tests {
             let random = &mut Random::new(seed);
             let edits = seed % 4 != 0;
             let fake = FakePc::default();
-            let pc = Pinning::on(&fake);
+            let (pc, fault) = Pinning::with_faults(&fake);
             on_taskbar_with(&["Firefox", "Notes"], &pc);
             let mut wanted = taskbar(&[]);
             let mut before = contents(&wanted, &pc);
             let mut last: Option<Record<TaskbarState>> = None;
             let (mut policy, mut shown, mut edited) = (Vec::new(), false, false);
+            // A restart that hasn't finished, and an Explorer whose pins no record tells.
+            let (mut due, mut unseen) = (false, false);
+            let mut recorded = Vec::new();
             let mut steps = Vec::new();
             for _ in 0..2 + random.below(8) {
-                match random.below(4) {
+                match random.below(5) {
                     0 if edits => {
                         let mut pins = pins_of(&pc);
                         match random.below(3) {
@@ -1255,7 +1518,15 @@ mod tests {
                         let undone = wanted.undo(&pc, &mut record).unwrap();
                         steps.push(format!("undo: {:?}, {undone:?}", pins_of(&pc)));
                         let after = contents(&wanted, &pc);
-                        if !edited {
+                        let reported = undone.changed_by_hand.is_some();
+                        let ours = |pin: &String| {
+                            !pin.starts_with("Mine")
+                                && !before.0.contains(pin)
+                                && !recorded.contains(pin)
+                        };
+                        let ours_stay = after.0.iter().any(ours);
+                        assert!(reported || !ours_stay, "seed {seed}: {steps:#?}");
+                        if !edited && !(unseen && reported) {
                             assert_eq!(after, before, "seed {seed}: {steps:#?}");
                         } else if pins_of(&pc) != pins {
                             assert_eq!(after, before, "seed {seed}: {steps:#?}");
@@ -1265,31 +1536,58 @@ mod tests {
                             assert!(!lost, "seed {seed}: {steps:#?}");
                         }
                         (before, shown, edited) = (after, false, false);
+                        (due, unseen) = (false, false);
                         // What stays is the layout that Explorer has read already.
                         if undone.changed_by_hand.is_some() {
                             break;
                         }
                     }
+                    2 => {
+                        let band = read_taskband(&pc).unwrap();
+                        pc.explorer.start().unwrap();
+                        unseen |= due;
+                        shown |= band != read_taskband(&pc).unwrap();
+                        steps.push(format!("sign-in: {:?}", pins_of(&pc)));
+                    }
                     _ => {
-                        if last.is_none() {
+                        if policy.is_empty() && random.below(4) > 0 {
                             policy = set_policy(&pc);
                         }
                         let mut pins = vec!["MSEdge", "Notes", "C:\\tool.exe"];
                         pins.retain(|_| random.chance());
                         wanted = taskbar(&pins);
+                        if last.is_none() {
+                            recorded = pins_of(&pc);
+                        }
                         let mut record = wanted.record(&pc, last.as_ref()).unwrap();
                         let done = wanted.apply(&pc, &mut record).unwrap();
+                        assert!(done.restart_explorer || !due, "seed {seed}: {steps:#?}");
+                        due |= done.restart_explorer;
                         let windows = random.below(3) / 2;
                         fake.world().shell.folder_windows = windows as u32;
-                        if done.restart_explorer {
+                        let how = random.below(10);
+                        if due && how > 0 {
                             let (first, band) = (!shown, read_taskband(&pc).unwrap());
-                            restart(&wanted, &pc, &mut record);
+                            *fault.lock().unwrap() = match how {
+                                1 => Some(Fault::ExitFails),
+                                2 => Some(Fault::StartFailsAfterPinning),
+                                _ => None,
+                            };
+                            let process = fake.world().shell.taskbar_process;
+                            let mut json = record.to_json().unwrap();
+                            let restarted = wanted.restart(&pc, &mut json);
+                            *fault.lock().unwrap() = None;
+                            if how != 3 {
+                                record = json.typed().unwrap();
+                            }
+                            due = how == 3 || !matches!(restarted, Ok(None));
+                            unseen |= due && fake.world().shell.taskbar_process != process;
                             shown |= band != read_taskband(&pc).unwrap();
                             // Those edits came before the first pins of nix-win.
                             edited &= !(first && shown);
                         }
                         fake.world().shell.folder_windows = 0;
-                        steps.push(format!("pin {pins:?}: {:?}", pins_of(&pc)));
+                        steps.push(format!("pin {pins:?}, restart {how}: {:?}", pins_of(&pc)));
                         last = Some(record);
                     }
                 }
