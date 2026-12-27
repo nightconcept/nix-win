@@ -60,7 +60,7 @@ fn shown(output: &Output) -> String {
 
 #[test]
 fn no_output_shows_a_login() {
-    const URL: &str = "see https://me:s3cret@forge.example/a?token=s3cret";
+    const URL: &str = "see https://me:p@s/s3cret@forge.example/a?token=s3cret";
     let plan = |notes: Value, errors: Value| {
         json!({
             "version": 1, "user": { "name": "u", "home": "C:/Users/u" },
@@ -82,7 +82,11 @@ fn no_output_shows_a_login() {
             false,
         ),
         (
-            win_rebuild(&["build", "--flake", "https://me:s3cret@forge.example/a#pc"]),
+            win_rebuild(&[
+                "build",
+                "--flake",
+                "https://me:p@s/s3cret@forge.example/a#pc",
+            ]),
             false,
         ),
     ] {

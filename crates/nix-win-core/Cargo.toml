@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+nix-win-packages.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 flate2.workspace = true

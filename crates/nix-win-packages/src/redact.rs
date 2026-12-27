@@ -1,7 +1,4 @@
-//! Takes credentials out of text before it is shown.
-//!
-//! A copy of nix-win-core's, which would bring its downloads and archives along, with one fix of its own:
-//! a password that holds an @ and a slash.
+//! Takes credentials out of text before it is shown. nix-win-core uses it too.
 
 use anyhow::{Result, anyhow};
 

@@ -6,5 +6,8 @@ pub mod lock;
 pub mod nar;
 pub mod nova;
 pub mod plan;
-pub mod redact;
 pub mod render;
+
+pub mod redact {
+    pub use nix_win_packages::redact;
+}

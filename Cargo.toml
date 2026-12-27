@@ -10,6 +10,7 @@ license = "MIT"
 
 [workspace.dependencies]
 nix-win-core = { path = "crates/nix-win-core" }
+nix-win-packages = { path = "crates/nix-win-packages" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
