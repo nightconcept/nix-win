@@ -1,12 +1,8 @@
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
 
 use super::Operation;
-use crate::environment::{MACHINE, MachineVariable};
 use crate::registry::{Hive, Key, RegistryValue, is_policy};
-use crate::setting::{Setting, state};
-use crate::startup::Startup;
-use crate::task::{ScheduledTask, is_ours};
+use crate::setting::Setting;
 
 /// Keys that start code, often in an administrator's or a system process, or that decide what runs
 /// at boot and sign-in. They and the keys below them are never touched. A key is compared in lower
@@ -119,53 +115,6 @@ fn check_registry(value: &RegistryValue) -> Result<()> {
     Ok(())
 }
 
-/// The keys to delete again can only be those of the value itself.
-fn check_missing_keys(missing: &[Key], key: &Key) -> Result<()> {
-    let chain = key.chain();
-    match missing.iter().find(|missing| !chain.contains(missing)) {
-        Some(other) => bail!("{other} has nothing to do with {key}"),
-        None => Ok(()),
-    }
-}
-
-fn check_original(setting: &Setting, original: &Value) -> Result<()> {
-    match setting {
-        Setting::Registry(value) => {
-            let original = state::<RegistryValue>(original)?;
-            check_missing_keys(&original.missing_keys, &value.key)
-        }
-        Setting::MachineVariable(_) => {
-            let original = state::<MachineVariable>(original)?;
-            check_missing_keys(&original.missing_keys, &Key::parse(MACHINE)?)
-        }
-        Setting::Startup(startup) => {
-            let original = state::<Startup>(original)?;
-            check_missing_keys(&original.approved.missing_keys, &startup.approved_key()?)
-        }
-        Setting::ScheduledTask(task) => {
-            let original = state::<ScheduledTask>(original)?;
-            let above = |folder: &String| task.path.starts_with(&format!("{folder}\\"));
-            let own = original.task.and_then(|task| task.own_xml);
-            if !original.missing_folders.iter().all(above) || own.is_some_and(|xml| !is_ours(&xml))
-            {
-                bail!("the recorded state isn't that of the task");
-            }
-            Ok(())
-        }
-        // Their states hold nothing that names something else.
-        Setting::Service(_)
-        | Setting::OptionalFeature(_)
-        | Setting::RemoveApp(_)
-        | Setting::DeprovisionApp(_)
-        | Setting::Hibernate(_)
-        | Setting::MachinePathEntry(_)
-        | Setting::FileManager(_)
-        | Setting::Shortcut(_)
-        | Setting::Taskbar(_)
-        | Setting::ActivationScript(_) => Ok(()),
-    }
-}
-
 /// Whether the administrator process does an operation. It checks each one itself; a caller can ask
 /// earlier, to refuse a config before anything is changed.
 pub fn check(operation: &Operation) -> Result<()> {
@@ -180,7 +129,7 @@ pub fn check(operation: &Operation) -> Result<()> {
         }
         match operation {
             Operation::Apply { .. } => Ok(()),
-            Operation::Undo { original, .. } => check_original(setting, original),
+            Operation::Undo { original, .. } => setting.check_state(original),
         }
     })()
     .with_context(|| format!("{} can't be done as administrator", setting.target()))

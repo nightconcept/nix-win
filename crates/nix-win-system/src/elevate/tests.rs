@@ -279,26 +279,94 @@ fn a_plan_with_anything_unknown_is_refused_as_a_whole() {
         json!({ "do": "apply", "setting": hibernate, "then": "calc" }),
         json!({ "do": "undo", "setting": hibernate }),
         json!({ "do": "undo", "setting": hibernate, "original": "on" }),
+        json!({ "do": "undo", "setting": hibernate, "original": null }),
         json!({ "do": "apply", "setting": { "kind": "startup", "value": { "name": "x" } } }),
     ] {
         let plan = json!({ "version": 1, "operations": [good, unknown] });
-        let results = serve_raw(&bench, &plan);
-        if unknown["original"] == "on" {
-            let failed = &results.unwrap()[1];
-            assert!(
-                matches!(failed, OperationResult::Failed { .. }),
-                "{failed:?}"
-            );
-            bench.process.fake.world().services = before.services.clone();
-        } else {
-            let refused = results.unwrap_err().to_string();
-            assert!(refused.contains("refused the plan"), "{unknown}: {refused}");
-        }
+        let refused = serve_raw(&bench, &plan).unwrap_err().to_string();
+        assert!(refused.contains("refused the plan"), "{unknown}: {refused}");
         assert_eq!(*bench.process.fake.world(), before, "{unknown}");
     }
     let newer = json!({ "version": 2, "operations": [good] });
     assert!(serve_raw(&bench, &newer).is_err());
     assert!(serve_raw(&bench, &json!({ "version": 1, "operations": [good] })).is_ok());
+}
+
+/// Every way to leave out or blank one part of a record.
+fn damaged(record: &Value) -> Vec<Value> {
+    let mut all = vec![json!({}), json!(7), json!("lost")];
+    if !record.is_null() {
+        all.push(json!(null));
+    }
+    if let Value::Object(fields) = record {
+        for (name, field) in fields {
+            let mut without = fields.clone();
+            without.shift_remove(name);
+            all.push(Value::Object(without));
+            for worse in damaged(field) {
+                let mut with = fields.clone();
+                with[name] = worse;
+                all.push(Value::Object(with));
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn a_damaged_record_of_any_kind_refuses_the_whole_plan() {
+    let bench = bench();
+    let pc = bench.process.fake.pc();
+    let task = json!({ "path": "\\x\\T", "create": { "program": "a", "triggers": [{ "type": "logon" }] } });
+    for name in ["App.A_1_x64__h", "App.B_1_x64__h"] {
+        bench.process.fake.world().provisioned.insert(name.into());
+    }
+    let ours: Setting =
+        serde_json::from_value(json!({ "kind": "scheduledTask", "value": task })).unwrap();
+    ours.apply(&pc).unwrap();
+    for (kind, value) in [
+        (
+            "registry",
+            json!({ "key": "HKLM\\SOFTWARE\\X", "name": "V", "value": 1 }),
+        ),
+        ("service", json!({ "name": "b", "startupType": "manual" })),
+        (
+            "service",
+            json!({ "name": "none", "startupType": "manual" }),
+        ),
+        ("optionalFeature", json!({ "name": "wsl", "enable": true })),
+        ("scheduledTask", task),
+        ("scheduledTask", json!({ "path": "\\y\\None" })),
+        ("deprovisionApp", json!({ "name": "App.A" })),
+        ("hibernate", json!({ "enable": true })),
+        ("machineVariable", json!({ "name": "X", "value": "1" })),
+        ("machinePathEntry", json!({ "entry": "C:\\new" })),
+        (
+            "startup",
+            json!({ "name": "x", "enable": false, "from": "hklm" }),
+        ),
+        (
+            "startup",
+            json!({ "name": "x.lnk", "enable": false, "from": "commonFolder" }),
+        ),
+        (
+            "activationScript",
+            json!({ "name": "x", "text": "x", "admin": true }),
+        ),
+    ] {
+        let setting = json!({ "kind": kind, "value": value });
+        let parsed: Setting = serde_json::from_value(setting.clone()).unwrap();
+        let record = parsed.read(&pc).unwrap();
+        parsed.check_state(&record).unwrap();
+        let before = bench.process.fake.world().clone();
+        for original in damaged(&record) {
+            let undo = json!({ "do": "undo", "setting": setting, "original": original });
+            let plan = json!({ "version": 1, "operations": [service("a"), undo] });
+            let refused = serve_raw(&bench, &plan).unwrap_err().to_string();
+            assert!(refused.contains("refused the plan"), "{undo}: {refused}");
+            assert_eq!(*bench.process.fake.world(), before, "{undo}");
+        }
+    }
 }
 
 #[test]
@@ -486,26 +554,26 @@ fn a_recorded_state_can_not_reach_anywhere_else() {
         check(&serde_json::from_value(undo).unwrap())
     };
     let value = json!({ "key": "HKLM\\SOFTWARE\\A\\B", "name": "", "value": 1 });
-    let keys = |keys: &[&str]| json!({ "value": null, "missingKeys": keys });
+    let keys = |keys: &[&str]| json!({ "value": "absent", "missingKeys": keys });
     undo("registry", value.clone(), keys(&["HKLM\\SOFTWARE\\A"])).unwrap();
     assert!(undo("registry", value.clone(), keys(&["HKLM\\SOFTWARE\\Other"])).is_err());
     assert!(undo("registry", value, keys(&["HKCU\\SOFTWARE\\A"])).is_err());
 
     let off = json!({ "name": "x", "enable": false, "from": "hklm" });
-    let state = |key: &str| json!({ "exists": true, "approved": keys(&[key]) });
+    let state = |key: &str| json!({ "entry": { "run": keys(&[]) }, "approved": keys(&[key]) });
     let approved = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved";
     undo("startup", off.clone(), state(approved)).unwrap();
     assert!(undo("startup", off, state("HKLM\\SYSTEM")).is_err());
 
     let variable = json!({ "name": "X", "value": "1" });
-    let binary = json!({ "value": { "type": "REG_BINARY", "hex": "00" } });
+    let binary = json!({ "value": { "type": "REG_BINARY", "hex": "00" }, "missingKeys": [] });
     undo("machineVariable", variable.clone(), binary).unwrap();
     assert!(undo("machineVariable", variable, keys(&["HKLM\\SOFTWARE\\A"])).is_err());
 
     let task = json!({ "path": "\\A\\B", "enable": true });
-    let theirs = json!({ "task": { "enabled": true, "ownXml": "<Task/>" } });
+    let theirs = json!({ "task": { "enabled": true, "ownXml": "<Task/>" }, "missingFolders": [] });
     assert!(undo("scheduledTask", task.clone(), theirs).is_err());
-    let folder = json!({ "task": null, "missingFolders": ["\\C"] });
+    let folder = json!({ "task": "absent", "missingFolders": ["\\C"] });
     assert!(undo("scheduledTask", task, folder).is_err());
 }
 

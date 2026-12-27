@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
@@ -57,11 +57,19 @@ impl FileManager {
         values.push(text(key, "DelegateExecute", String::new())?);
         Ok(values)
     }
+
+    /// Every value that some file manager sets. Those for Arke include those for any other.
+    fn places() -> Result<Vec<RegistryValue>> {
+        let arke = Self {
+            program: "C:\\arke.exe".into(),
+        };
+        arke.values()
+    }
 }
 
 impl Kind for FileManager {
-    /// The states of [`FileManager::values`], in their order.
-    type State = Vec<ValueState>;
+    /// The states of `FileManager::places`, in their order.
+    type State = [ValueState; 7];
 
     fn target(&self) -> String {
         "the program that opens folders".into()
@@ -89,25 +97,40 @@ impl Kind for FileManager {
         false
     }
 
-    fn read(&self, pc: &Pc) -> Result<Vec<ValueState>> {
-        self.values()?.iter().map(|value| value.read(pc)).collect()
+    fn read(&self, pc: &Pc) -> Result<Self::State> {
+        let places = Self::places()?;
+        let found: Vec<ValueState> = places
+            .iter()
+            .map(|place| place.read(pc))
+            .collect::<Result<_>>()?;
+        found
+            .try_into()
+            .map_err(|_| anyhow!("not the values of a file manager"))
     }
 
-    fn compare(&self, live: &Vec<ValueState>) -> Comparison {
-        let same = self.values().is_ok_and(|values| {
-            values.len() == live.len()
-                && values
-                    .iter()
-                    .zip(live)
-                    .all(|(value, live)| value.compare(live) == Comparison::Same)
-        });
-        if same {
+    fn check_state(&self, recorded: &Self::State) -> Result<()> {
+        let places = Self::places()?;
+        let mut states = places.iter().zip(recorded);
+        states.try_for_each(|(place, state)| place.check_state(state))
+    }
+
+    fn compare(&self, live: &Self::State) -> Comparison {
+        let same = || -> Result<bool> {
+            let places = Self::places()?;
+            Ok(self.values()?.iter().all(|value| {
+                let mut found = places.iter().zip(live);
+                found.any(|(place, live)| {
+                    place.target() == value.target() && value.compare(live) == Comparison::Same
+                })
+            }))
+        };
+        if same().unwrap_or(false) {
             return Comparison::Same;
         }
         Comparison::Differs(format!("open folders with {}", self.program()))
     }
 
-    fn write(&self, pc: &Pc, _: &Vec<ValueState>) -> Result<Outcome> {
+    fn write(&self, pc: &Pc, _: &Self::State) -> Result<Outcome> {
         let program = self.program();
         if !pc.files.is_file(Path::new(&program))? {
             bail!("{program} isn't there, so folders keep opening as they do now");
@@ -118,18 +141,9 @@ impl Kind for FileManager {
         Ok(Outcome::changed())
     }
 
-    fn put_back(
-        &self,
-        pc: &Pc,
-        _: &Vec<ValueState>,
-        original: &Vec<ValueState>,
-    ) -> Result<Outcome> {
-        let values = self.values()?;
-        if values.len() != original.len() {
-            bail!("the recorded state is of another file manager");
-        }
-        for (value, original) in values.iter().zip(original).rev() {
-            value.undo(pc, original)?;
+    fn put_back(&self, pc: &Pc, _: &Self::State, original: &Self::State) -> Result<Outcome> {
+        for (place, original) in Self::places()?.iter().zip(original).rev() {
+            original.put_back(&*pc.registry, &place.key, &place.name)?;
         }
         Ok(Outcome::changed())
     }

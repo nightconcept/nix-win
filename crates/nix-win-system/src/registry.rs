@@ -132,11 +132,10 @@ pub trait Registry: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValueState {
-    /// `None` when the value wasn't there.
+    #[serde(with = "crate::found")]
     pub value: Option<RawValue>,
     /// The keys that weren't there either, the topmost first. Undoing removes them again once
     /// they are empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_keys: Vec<Key>,
 }
 
@@ -168,6 +167,15 @@ impl ValueState {
             value,
             missing_keys,
         })
+    }
+
+    /// The keys to delete again can only be those of the value itself.
+    pub(crate) fn check(&self, key: &Key) -> Result<()> {
+        let chain = key.chain();
+        match self.missing_keys.iter().find(|key| !chain.contains(key)) {
+            Some(other) => bail!("{other} has nothing to do with {key}"),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn put_back(&self, registry: &dyn Registry, key: &Key, name: &str) -> Result<()> {
@@ -264,6 +272,10 @@ impl Kind for RegistryValue {
 
     fn read(&self, pc: &Pc) -> Result<ValueState> {
         ValueState::read(&*pc.registry, &self.key, &self.name)
+    }
+
+    fn check_state(&self, recorded: &ValueState) -> Result<()> {
+        recorded.check(&self.key)
     }
 
     fn compare(&self, live: &ValueState) -> Comparison {

@@ -87,7 +87,14 @@ pub trait Kind: Serialize + DeserializeOwned {
         true
     }
 
+    /// What the PC has. Which parts it records depends on the target alone: the first original also
+    /// has to do for the same target with other fields in a later generation.
     fn read(&self, pc: &Pc) -> Result<Self::State>;
+
+    /// Refuse a recorded state that names something other than the target.
+    fn check_state(&self, _recorded: &Self::State) -> Result<()> {
+        Ok(())
+    }
 
     fn compare(&self, live: &Self::State) -> Comparison;
 
@@ -114,6 +121,7 @@ pub trait Kind: Serialize + DeserializeOwned {
 
     fn undo(&self, pc: &Pc, original: &Self::State) -> Result<Outcome> {
         self.validate()?;
+        self.check_state(original)?;
         let live = self.read(pc)?;
         if live == *original {
             return Ok(Outcome::default());
@@ -122,7 +130,7 @@ pub trait Kind: Serialize + DeserializeOwned {
     }
 }
 
-pub(crate) fn state<K: Kind>(value: &Value) -> Result<K::State> {
+fn state<K: Kind>(value: &Value) -> Result<K::State> {
     serde_json::from_value(value.clone()).context("the recorded state isn't one of this kind")
 }
 
@@ -156,6 +164,11 @@ macro_rules! settings {
             /// What the PC has now, to record before the first `apply`.
             pub fn read(&self, pc: &Pc) -> Result<Value> {
                 match self { $(Self::$variant(k) => Ok(serde_json::to_value(k.read(pc)?)?),)+ }
+            }
+
+            /// Whether `undo` can use a recorded state: it is complete, and of this target.
+            pub fn check_state(&self, recorded: &Value) -> Result<()> {
+                match self { $(Self::$variant(k) => k.check_state(&state::<$kind>(recorded)?),)+ }
             }
 
             pub fn compare(&self, live: &Value) -> Result<Comparison> {

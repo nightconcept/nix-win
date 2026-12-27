@@ -167,6 +167,69 @@ fn applying_and_undoing_any_settings_leaves_the_pc_as_it_was() {
 }
 
 #[test]
+fn the_first_original_does_for_any_later_form_of_a_setting() {
+    let run = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    let startup = |command: Option<&str>| {
+        let mut value = json!({ "name": "App", "enable": command.is_some() });
+        if let Some(command) = command {
+            value["command"] = json!(command);
+        }
+        setting("startup", value)
+    };
+    let service = |running: Option<bool>| {
+        let mut value = json!({ "name": "a", "startupType": "manual" });
+        if let Some(running) = running {
+            value["running"] = json!(running);
+        }
+        setting("service", value)
+    };
+    let manager = |program: &str| setting("fileManager", json!({ "program": program }));
+    let task = |create: bool| {
+        let mut value = json!({ "path": "\\x\\T", "enable": true });
+        if create {
+            value["create"] = json!({ "program": "a", "triggers": [{ "type": "logon" }] });
+        }
+        setting("scheduledTask", value)
+    };
+    for (first, later) in [
+        (startup(None), startup(Some("app.exe"))),
+        (startup(Some("app.exe")), startup(None)),
+        (service(Some(false)), service(None)),
+        (service(None), service(Some(false))),
+        (manager("C:\\other.exe"), manager("C:\\arke.exe")),
+        (manager("C:\\arke.exe"), manager("C:\\other.exe")),
+        (task(true), task(false)),
+        (task(false), task(true)),
+    ] {
+        for theirs in [false, true] {
+            let fake = FakePc::default();
+            let pc = fake.pc();
+            for program in ["C:\\arke.exe", "C:\\other.exe"] {
+                pc.files.write(program.as_ref(), b"").unwrap();
+            }
+            let running = FakeService {
+                startup_type: StartType::Automatic,
+                running: true,
+                driver: false,
+            };
+            fake.world().services.insert("a".into(), running);
+            if theirs {
+                let entry = json!({ "key": run, "name": "App", "value": "theirs.exe" });
+                setting("registry", entry).apply(&pc).unwrap();
+            }
+            let before = fake.world().clone();
+            assert_eq!(first.target(), later.target());
+            let original = first.read(&pc).unwrap();
+            assert_eq!(later.read(&pc).unwrap(), original, "{later:?}");
+            first.apply(&pc).unwrap();
+            later.apply(&pc).unwrap();
+            later.undo(&pc, &original).unwrap();
+            assert_eq!(*fake.world(), before, "{first:?}, then {later:?}");
+        }
+    }
+}
+
+#[test]
 fn a_plan_entry_becomes_a_setting_and_back() {
     let json = json!({
         "kind": "service",

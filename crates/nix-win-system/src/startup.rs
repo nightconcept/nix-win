@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ use crate::setting::{Comparison, Kind, Outcome};
 /// which is left at zero so that the value is the same each time. An even first byte is on.
 const TURNED_OFF: [u8; 12] = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const TURNED_ON: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+const USER_RUN: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 /// Where Windows finds a startup entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +35,7 @@ pub enum StartupSource {
 impl StartupSource {
     fn run_key(self) -> Option<&'static str> {
         match self {
-            Self::Hkcu => Some("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Self::Hkcu => Some(USER_RUN),
             Self::Hklm => Some("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
             Self::Hklm32 => {
                 Some("HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run")
@@ -85,16 +87,29 @@ fn enabled_by_default() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartupState {
-    /// Whether the entry itself is there.
-    pub exists: bool,
-    /// The `Run` value, for an entry with a `command`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<ValueState>,
+    pub entry: StartupEntry,
     /// Task Manager's value for it.
     pub approved: ValueState,
 }
 
+/// The startup entry itself, in the form its source has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartupEntry {
+    /// The value in a `Run` key.
+    Run(ValueState),
+    /// Whether the file is in the Startup folder.
+    File(bool),
+}
+
 impl StartupState {
+    fn exists(&self) -> bool {
+        match &self.entry {
+            StartupEntry::Run(run) => run.value.is_some(),
+            StartupEntry::File(exists) => *exists,
+        }
+    }
+
     fn is_on(&self) -> bool {
         let first = self.approved.value.as_ref().and_then(|v| v.bytes.first());
         first.is_none_or(|byte| byte % 2 == 0)
@@ -102,10 +117,6 @@ impl StartupState {
 }
 
 impl Startup {
-    pub(crate) fn approved_key(&self) -> Result<Key> {
-        self.from.approved_key()
-    }
-
     /// The `Run` value of an entry with a `command`.
     pub fn run_value(&self) -> Result<Option<RegistryValue>> {
         let (Some(key), Some(command)) = (self.from.run_key(), &self.command) else {
@@ -114,11 +125,18 @@ impl Startup {
         RegistryValue::new(key, &self.name, Data::text(command)).map(Some)
     }
 
-    fn folder(&self, pc: &Pc) -> Option<PathBuf> {
-        match self.from {
-            StartupSource::Folder => Some(pc.folders.startup.clone()),
-            StartupSource::CommonFolder => Some(pc.folders.common_startup.clone()),
-            _ => None,
+    fn read_entry(&self, pc: &Pc) -> Result<StartupEntry> {
+        let folder = match self.from {
+            StartupSource::CommonFolder => &pc.folders.common_startup,
+            _ => &pc.folders.startup,
+        };
+        match self.from.run_key() {
+            Some(key) => ValueState::read(&*pc.registry, &Key::parse(key)?, &self.name)
+                .map(StartupEntry::Run),
+            None => pc
+                .files
+                .is_file(&folder.join(&self.name))
+                .map(StartupEntry::File),
         }
     }
 }
@@ -155,26 +173,26 @@ impl Kind for Startup {
     }
 
     fn read(&self, pc: &Pc) -> Result<StartupState> {
-        let registry = &*pc.registry;
-        let exists = match (self.from.run_key(), self.folder(pc)) {
-            (Some(key), _) => registry.get(&Key::parse(key)?, &self.name)?.is_some(),
-            (None, Some(folder)) => pc.files.is_file(&folder.join(&self.name))?,
-            (None, None) => false,
-        };
-        let run = match self.run_value()? {
-            Some(wanted) => Some(ValueState::read(registry, &wanted.key, &wanted.name)?),
-            None => None,
-        };
-        let approved = ValueState::read(registry, &self.from.approved_key()?, &self.name)?;
         Ok(StartupState {
-            exists,
-            run,
-            approved,
+            entry: self.read_entry(pc)?,
+            approved: ValueState::read(&*pc.registry, &self.from.approved_key()?, &self.name)?,
         })
     }
 
+    fn check_state(&self, recorded: &StartupState) -> Result<()> {
+        recorded.approved.check(&self.from.approved_key()?)?;
+        match (&recorded.entry, self.from.run_key()) {
+            (StartupEntry::Run(run), Some(key)) => run.check(&Key::parse(key)?),
+            (StartupEntry::File(_), None) => Ok(()),
+            _ => bail!(
+                "the recorded state isn't of an entry from {}",
+                self.from.describe()
+            ),
+        }
+    }
+
     fn compare(&self, live: &StartupState) -> Comparison {
-        if let (Some(command), Some(run)) = (&self.command, &live.run) {
+        if let (Some(command), StartupEntry::Run(run)) = (&self.command, &live.entry) {
             let wanted = Data::text(command).to_raw();
             if !run
                 .value
@@ -203,7 +221,7 @@ impl Kind for Startup {
 
     fn remark(&self, live: &StartupState) -> Option<String> {
         let ours = self.command.is_some();
-        (!live.exists && !ours).then(|| {
+        (!live.exists() && !ours).then(|| {
             format!(
                 "{} has no entry {}, so nothing starts it now",
                 self.from.describe(),
@@ -232,8 +250,9 @@ impl Kind for Startup {
         original
             .approved
             .put_back(registry, &self.from.approved_key()?, &self.name)?;
-        if let (Some(wanted), Some(run)) = (self.run_value()?, &original.run) {
-            run.put_back(registry, &wanted.key, &wanted.name)?;
+        // Only this source takes a command, so nix-win never wrote the entries of another.
+        if let (StartupSource::Hkcu, StartupEntry::Run(run)) = (self.from, &original.entry) {
+            run.put_back(registry, &Key::parse(USER_RUN)?, &self.name)?;
         }
         Ok(Outcome::changed())
     }
@@ -334,7 +353,7 @@ mod tests {
         pc.files.write(&file, b"").unwrap();
         let entry = off("App.lnk", StartupSource::Folder);
         let live = entry.read(&pc).unwrap();
-        assert!(live.exists && entry.remark(&live).is_none());
+        assert!(live.exists() && entry.remark(&live).is_none());
         assert!(
             off("..\\App.lnk", StartupSource::Folder)
                 .validate()

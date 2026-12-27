@@ -2,7 +2,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_NOT_ACTIVE,
+};
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
     ENUM_SERVICE_TYPE, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
@@ -14,6 +17,7 @@ use windows::Win32::System::Services::{
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::Pc;
+use crate::found::Found;
 use crate::registry::{Key, LiveRegistry, RawValue, Registry};
 use crate::setting::{Comparison, Kind, Outcome};
 
@@ -57,7 +61,8 @@ pub trait Services: Send + Sync {
     fn start_type(&self, name: &str) -> Result<Option<StartType>>;
     /// Whether it is a program and not a driver. A missing service is no driver.
     fn is_program(&self, name: &str) -> Result<bool>;
-    fn is_running(&self, name: &str) -> Result<bool>;
+    /// `None` when Windows doesn't tell this process.
+    fn is_running(&self, name: &str) -> Result<Option<bool>>;
     fn set_start_type(&self, name: &str, start: StartType) -> Result<()>;
     /// Start or stop it, and wait until it has.
     fn set_running(&self, name: &str, running: bool) -> Result<()>;
@@ -78,27 +83,43 @@ pub struct Service {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceState {
     pub startup_type: StartType,
-    /// Only recorded for a setting that names it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running: Option<bool>,
+    pub running: Running,
 }
 
-impl ServiceState {
-    fn describe(&self) -> String {
-        let running = match self.running {
-            Some(true) => ", running",
-            Some(false) => ", stopped",
-            None => "",
-        };
-        format!("{}{running}", self.startup_type.name())
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Running {
+    Running,
+    Stopped,
+    /// Windows doesn't tell a normal process about every service.
+    Unknown,
+}
+
+impl From<Option<bool>> for Running {
+    fn from(running: Option<bool>) -> Self {
+        match running {
+            Some(true) => Self::Running,
+            Some(false) => Self::Stopped,
+            None => Self::Unknown,
+        }
     }
 }
 
+fn describe(startup_type: StartType, running: Running) -> String {
+    let running = match running {
+        Running::Running => ", running",
+        Running::Stopped => ", stopped",
+        Running::Unknown => "",
+    };
+    format!("{}{running}", startup_type.name())
+}
+
 impl Service {
-    fn wanted(&self) -> ServiceState {
+    /// The state to have, with the running state as it is when the setting doesn't name one.
+    fn wanted(&self, live: &ServiceState) -> ServiceState {
         ServiceState {
             startup_type: self.startup_type,
-            running: self.running,
+            running: self.running.map_or(live.running, |on| Some(on).into()),
         }
     }
 
@@ -107,8 +128,7 @@ impl Service {
         if !services.is_program(name)? {
             bail!("{name} is a driver; only the start type of services is changed");
         }
-        let start = target.running == Some(true) && live.running == Some(false);
-        if start {
+        if target.running == Running::Running && live.running != Running::Running {
             // Windows doesn't start a disabled service.
             if live.startup_type == StartType::Disabled {
                 services.set_start_type(name, StartType::Manual)?;
@@ -116,7 +136,7 @@ impl Service {
             services.set_running(name, true)?;
         }
         services.set_start_type(name, target.startup_type)?;
-        if target.running == Some(false) && live.running == Some(true) {
+        if target.running == Running::Stopped && live.running != Running::Stopped {
             services.set_running(name, false)?;
         }
         Ok(Outcome::changed())
@@ -124,7 +144,8 @@ impl Service {
 }
 
 impl Kind for Service {
-    type State = Option<ServiceState>;
+    /// Absent when this PC doesn't have the service.
+    type State = Found<ServiceState>;
 
     fn target(&self) -> String {
         format!("service {}", self.name)
@@ -153,41 +174,39 @@ impl Kind for Service {
 
     fn read(&self, pc: &Pc) -> Result<Self::State> {
         let Some(startup_type) = pc.services.start_type(&self.name)? else {
-            return Ok(None);
+            return Ok(Found(None));
         };
-        let running = match self.running {
-            Some(_) => Some(pc.services.is_running(&self.name)?),
-            None => None,
-        };
-        Ok(Some(ServiceState {
+        Ok(Found(Some(ServiceState {
             startup_type,
-            running,
-        }))
+            running: pc.services.is_running(&self.name)?.into(),
+        })))
     }
 
     fn compare(&self, live: &Self::State) -> Comparison {
-        let wanted = self.wanted();
-        match live {
-            None => Comparison::NotHere(format!("this PC has no service {}", self.name)),
-            Some(live) if *live == wanted => Comparison::Same,
-            Some(live) => Comparison::Differs(format!(
-                "service {}: {} -> {}",
-                self.name,
-                live.describe(),
-                wanted.describe()
-            )),
+        let Some(live) = &live.0 else {
+            return Comparison::NotHere(format!("this PC has no service {}", self.name));
+        };
+        if *live == self.wanted(live) {
+            return Comparison::Same;
         }
+        let shown = |running| self.running.map_or(Running::Unknown, |_| running);
+        Comparison::Differs(format!(
+            "service {}: {} -> {}",
+            self.name,
+            describe(live.startup_type, shown(live.running)),
+            describe(self.startup_type, self.running.into())
+        ))
     }
 
     fn write(&self, pc: &Pc, live: &Self::State) -> Result<Outcome> {
-        match live {
-            Some(live) => self.bring_to(pc, live, &self.wanted()),
+        match &live.0 {
+            Some(live) => self.bring_to(pc, live, &self.wanted(live)),
             None => Ok(Outcome::default()),
         }
     }
 
     fn put_back(&self, pc: &Pc, live: &Self::State, original: &Self::State) -> Result<Outcome> {
-        match (live, original) {
+        match (&live.0, &original.0) {
             (Some(live), Some(original)) => self.bring_to(pc, live, original),
             (None, _) => Ok(Outcome::note(format!(
                 "this PC no longer has the service {}",
@@ -259,8 +278,20 @@ impl Services for LiveServices {
             .is_none_or(|kind| kind & 0x30 != 0 && kind & 0x0F == 0))
     }
 
-    fn is_running(&self, name: &str) -> Result<bool> {
-        Ok(state(&open(name, SERVICE_QUERY_STATUS)?)? != SERVICE_STOPPED)
+    fn is_running(&self, name: &str) -> Result<Option<bool>> {
+        // The registry can name a service that was deleted since Windows started.
+        let untold = [ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST];
+        let service = match open(name, SERVICE_QUERY_STATUS) {
+            Ok(service) => service,
+            Err(e) => {
+                let code = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
+                return match untold.iter().any(|u| Some(u.to_hresult()) == code) {
+                    true => Ok(None),
+                    false => Err(e),
+                };
+            }
+        };
+        Ok(Some(state(&service)? != SERVICE_STOPPED))
     }
 
     fn set_start_type(&self, name: &str, start: StartType) -> Result<()> {

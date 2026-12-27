@@ -16,6 +16,7 @@ mod explorer;
 mod feature;
 mod file_manager;
 mod files;
+mod found;
 mod hibernate;
 mod registry;
 mod script;
@@ -38,6 +39,7 @@ pub use explorer::{Explorer, LiveExplorer, Restart, Shell, restart_explorer};
 pub use feature::{Features, LiveFeatures, OptionalFeature};
 pub use file_manager::FileManager;
 pub use files::{Files, LiveFiles};
+pub use found::Found;
 pub use hibernate::{Hibernate, LivePower, Power};
 pub use pc::{Folders, Pc};
 pub use registry::{
@@ -45,10 +47,10 @@ pub use registry::{
     explorer_reads_at_start, nova_nix_takes,
 };
 pub use script::{ActivationScript, LiveScripts, ScriptRun, Scripts};
-pub use service::{LiveServices, Service, ServiceState, Services, StartType};
+pub use service::{LiveServices, Running, Service, ServiceState, Services, StartType};
 pub use setting::{Comparison, Kind, Outcome, Setting};
 pub use shortcut::{Contents, Link, Shortcut, ShortcutState};
-pub use startup::{Startup, StartupSource, StartupState};
+pub use startup::{Startup, StartupEntry, StartupSource, StartupState};
 pub use task::{
     Day, FoundTask, LiveTasks, RunLevel, ScheduledTask, TaskDefinition, TaskFound, TaskState,
     Tasks, Trigger,

@@ -248,8 +248,8 @@ impl Services for FakePc {
         Ok(service.is_none_or(|service| !service.driver))
     }
 
-    fn is_running(&self, name: &str) -> Result<bool> {
-        self.service(name, |service| service.running)
+    fn is_running(&self, name: &str) -> Result<Option<bool>> {
+        self.service(name, |service| Some(service.running))
     }
 
     fn set_start_type(&self, name: &str, start: StartType) -> Result<()> {

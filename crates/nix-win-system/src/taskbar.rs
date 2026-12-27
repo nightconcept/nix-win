@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::explorer::{Restart, restart_around, restart_explorer};
-use crate::files::{Files, missing_folders};
+use crate::files::{Files, check_missing_folders, missing_folders};
 use crate::registry::{Data, Key, RawValue, RegistryValue};
 use crate::setting::{Comparison, Kind, Outcome};
 use crate::shortcut::{Contents, Link, same_path, saved_form};
@@ -347,6 +347,23 @@ impl Kind for Taskbar {
             taskband: read_taskband(pc)?,
             pinned: files_in(&*pc.files, &pc.folders.pinned, &PINNED)?,
         })
+    }
+
+    fn check_state(&self, recorded: &TaskbarState) -> Result<()> {
+        check_missing_folders(&recorded.missing_folders, &recorded.folder.join(LAYOUT))?;
+        let inside = |path: &PathBuf| path.components().all(|c| matches!(c, Component::Normal(_)));
+        let mut files = recorded.files.keys().chain(recorded.pinned.keys());
+        if let Some(other) = files.find(|path| !inside(path)) {
+            bail!("{} isn't a file of the taskbar", other.display());
+        }
+        match recorded
+            .taskband
+            .iter()
+            .find(|value| value.key.contains('\\'))
+        {
+            Some(other) => bail!("{} isn't a key of the taskbar", other.key),
+            None => Ok(()),
+        }
     }
 
     fn compare(&self, live: &TaskbarState) -> Comparison {

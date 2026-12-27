@@ -4,7 +4,7 @@ mod live;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use definition::is_ours;
+use definition::is_ours;
 pub use definition::{Day, RunLevel, TaskDefinition, Trigger};
 pub use live::LiveTasks;
 
@@ -50,10 +50,9 @@ pub struct ScheduledTask {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskState {
-    /// `None` when the task isn't there.
+    #[serde(with = "crate::found")]
     pub task: Option<TaskFound>,
     /// The folders that weren't there either, the topmost first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_folders: Vec<String>,
 }
 
@@ -62,7 +61,7 @@ pub struct TaskState {
 pub struct TaskFound {
     pub enabled: bool,
     /// The whole task, for one that nix-win made.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "crate::found")]
     pub own_xml: Option<String>,
 }
 
@@ -132,6 +131,23 @@ impl Kind for ScheduledTask {
             task: None,
             missing_folders,
         })
+    }
+
+    fn check_state(&self, recorded: &TaskState) -> Result<()> {
+        let folders: Vec<&str> = folders(&self.path).collect();
+        let own = recorded
+            .task
+            .as_ref()
+            .and_then(|task| task.own_xml.as_ref());
+        if !recorded
+            .missing_folders
+            .iter()
+            .all(|f| folders.contains(&f.as_str()))
+            || own.is_some_and(|xml| !is_ours(xml))
+        {
+            bail!("the recorded state isn't that of the task {}", self.path);
+        }
+        Ok(())
     }
 
     fn compare(&self, live: &TaskState) -> Comparison {

@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Pc;
+use crate::found::Found;
 use crate::setting::{Comparison, Kind, Outcome};
 use crate::tools::{Tools, succeeded};
 
@@ -47,8 +48,8 @@ impl OptionalFeature {
 }
 
 impl Kind for OptionalFeature {
-    /// `None` when this Windows doesn't have the feature.
-    type State = Option<bool>;
+    /// Absent when this Windows doesn't have the feature.
+    type State = Found<bool>;
 
     fn target(&self) -> String {
         format!("feature {}", self.name)
@@ -62,12 +63,12 @@ impl Kind for OptionalFeature {
         true
     }
 
-    fn read(&self, pc: &Pc) -> Result<Option<bool>> {
-        pc.features.is_on(&self.name)
+    fn read(&self, pc: &Pc) -> Result<Found<bool>> {
+        pc.features.is_on(&self.name).map(Found)
     }
 
-    fn compare(&self, live: &Option<bool>) -> Comparison {
-        match live {
+    fn compare(&self, live: &Found<bool>) -> Comparison {
+        match &live.0 {
             None => Comparison::NotHere(format!("this Windows has no feature {}", self.name)),
             Some(on) if *on == self.enable => Comparison::Same,
             Some(on) => Comparison::Differs(format!(
@@ -79,12 +80,12 @@ impl Kind for OptionalFeature {
         }
     }
 
-    fn write(&self, pc: &Pc, _: &Option<bool>) -> Result<Outcome> {
+    fn write(&self, pc: &Pc, _: &Found<bool>) -> Result<Outcome> {
         self.set(pc, self.enable)
     }
 
-    fn put_back(&self, pc: &Pc, live: &Option<bool>, original: &Option<bool>) -> Result<Outcome> {
-        match (live, original) {
+    fn put_back(&self, pc: &Pc, live: &Found<bool>, original: &Found<bool>) -> Result<Outcome> {
+        match (&live.0, &original.0) {
             (Some(_), Some(on)) => self.set(pc, *on),
             _ => Ok(Outcome::note(format!(
                 "the feature {} came or went since; left as it is",

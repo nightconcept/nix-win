@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::shortcut::{self, Link};
 
@@ -35,6 +35,16 @@ pub(crate) fn missing_folders(files: &dyn Files, path: &Path) -> Result<Vec<Path
         missing.insert(0, folder.to_path_buf());
     }
     Ok(missing)
+}
+
+/// The folders to delete again can only be those above the file.
+pub(crate) fn check_missing_folders(missing: &[PathBuf], file: &Path) -> Result<()> {
+    let id = |path: &Path| path.display().to_string().to_lowercase();
+    let above: Vec<String> = file.ancestors().skip(1).map(id).collect();
+    match missing.iter().find(|folder| !above.contains(&id(folder))) {
+        Some(other) => bail!("{} isn't above {}", other.display(), file.display()),
+        None => Ok(()),
+    }
 }
 
 /// The files of this PC.

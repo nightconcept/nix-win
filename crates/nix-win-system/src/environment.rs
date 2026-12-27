@@ -90,6 +90,10 @@ impl Kind for MachineVariable {
         ValueState::read(&*pc.registry, &Key::parse(MACHINE)?, &self.name)
     }
 
+    fn check_state(&self, recorded: &ValueState) -> Result<()> {
+        recorded.check(&Key::parse(MACHINE)?)
+    }
+
     fn compare(&self, live: &ValueState) -> Comparison {
         let wanted = self.wanted();
         if live
@@ -135,8 +139,8 @@ pub struct MachinePathEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PathState {
-    /// Whether the entry is on the Path.
-    pub present: bool,
+    /// The entries of the Path that name the folder, as they are written there.
+    pub entries: Vec<String>,
     /// Whether the PC has no machine Path at all.
     pub no_path: bool,
     /// Whether the Path ends in a `;`.
@@ -144,8 +148,8 @@ pub struct PathState {
 }
 
 /// How Windows sees an entry: case, the kind of slash and one at the end don't matter.
-fn folded(entry: &[u16]) -> String {
-    String::from_utf16_lossy(entry)
+fn folded(entry: &str) -> String {
+    entry
         .trim()
         .replace('/', "\\")
         .trim_end_matches('\\')
@@ -168,9 +172,10 @@ fn with_entry(path: &[u16], entry: &[u16]) -> Vec<u16> {
     entries.join(&SEPARATOR)
 }
 
-fn without_entry(path: &[u16], entry: &[u16], ends_open: bool) -> Vec<u16> {
+fn without_entry(path: &[u16], entry: &str, ends_open: bool) -> Vec<u16> {
     let mut entries = split(path);
-    let Some(at) = entries.iter().rposition(|found| found == entry) else {
+    let ours = |found: &Vec<u16>| folded(&String::from_utf16_lossy(found)) == folded(entry);
+    let Some(at) = entries.iter().rposition(ours) else {
         return path.to_vec();
     };
     if ends_open && at + 1 == entries.len() {
@@ -184,6 +189,10 @@ fn without_entry(path: &[u16], entry: &[u16], ends_open: bool) -> Vec<u16> {
 impl MachinePathEntry {
     fn units(&self) -> Vec<u16> {
         self.entry.encode_utf16().collect()
+    }
+
+    fn names(&self, entry: &str) -> bool {
+        folded(entry) == folded(&self.entry)
     }
 }
 
@@ -217,16 +226,26 @@ impl Kind for MachinePathEntry {
     fn read(&self, pc: &Pc) -> Result<PathState> {
         let path = read_path(&*pc.registry)?;
         let entries = split(&path.as_ref().map(RawValue::units).unwrap_or_default());
-        let wanted = folded(&self.units());
         Ok(PathState {
-            present: entries.iter().any(|entry| folded(entry) == wanted),
             no_path: path.is_none(),
             ends_open: entries.last().is_some_and(Vec::is_empty),
+            entries: entries
+                .iter()
+                .map(|entry| String::from_utf16_lossy(entry))
+                .filter(|entry| self.names(entry))
+                .collect(),
         })
     }
 
+    fn check_state(&self, recorded: &PathState) -> Result<()> {
+        match recorded.entries.iter().find(|entry| !self.names(entry)) {
+            Some(other) => bail!("{other} isn't {}", self.entry),
+            None => Ok(()),
+        }
+    }
+
     fn compare(&self, live: &PathState) -> Comparison {
-        if live.present {
+        if !live.entries.is_empty() {
             return Comparison::Same;
         }
         Comparison::Differs(format!("add {} to the machine Path", self.entry))
@@ -260,8 +279,8 @@ impl Kind for MachinePathEntry {
             return Ok(Outcome::default());
         };
         let old = path.units();
-        let new = without_entry(&old, &self.units(), original.ends_open);
-        if original.present || new == old {
+        let new = without_entry(&old, &self.entry, original.ends_open);
+        if !original.entries.is_empty() || new == old {
             return Ok(Outcome::default());
         }
         if original.no_path && new.is_empty() {

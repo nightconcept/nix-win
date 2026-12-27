@@ -290,6 +290,26 @@ fn wide(text: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn a_lost_value_is_not_an_absent_one() {
+    let absent: ValueState =
+        serde_json::from_value(json!({ "value": "absent", "missingKeys": [] })).unwrap();
+    assert_eq!(absent.value, None);
+    assert_eq!(serde_json::to_value(&absent).unwrap()["value"], "absent");
+    for lost in [
+        json!({}),
+        json!({ "missingKeys": [] }),
+        json!({ "value": null, "missingKeys": [] }),
+        json!({ "value": "absent" }),
+        json!({ "value": { "type": "REG_SZ" }, "missingKeys": [] }),
+    ] {
+        assert!(
+            serde_json::from_value::<ValueState>(lost.clone()).is_err(),
+            "{lost}"
+        );
+    }
+}
+
+#[test]
 fn data_is_read_from_a_plan() {
     let read = |value: Value| serde_json::from_value::<Data>(value);
     for (json, data) in [

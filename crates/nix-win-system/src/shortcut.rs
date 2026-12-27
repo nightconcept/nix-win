@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, SHStrDupW, SLGP_RAWPATH, ShellLink}
 use windows::core::{HSTRING, Interface};
 
 use crate::Pc;
-use crate::files::missing_folders;
+use crate::files::{check_missing_folders, missing_folders};
 use crate::setting::{Comparison, Kind, Outcome};
 use crate::win::Com;
 
@@ -79,9 +79,11 @@ impl<'de> Deserialize<'de> for Contents {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShortcutState {
-    /// The whole file, or `None` when there is none.
+    /// The whole file.
+    #[serde(with = "crate::found")]
     pub file: Option<Contents>,
     /// What it says, when it is a shortcut.
+    #[serde(with = "crate::found")]
     pub link: Option<Link>,
     /// The folders above it that aren't there, the topmost first. Undoing deletes them again once
     /// they are empty.
@@ -234,6 +236,10 @@ impl Kind for Shortcut {
             link,
             missing_folders: missing_folders(&*pc.files, &self.path)?,
         })
+    }
+
+    fn check_state(&self, recorded: &ShortcutState) -> Result<()> {
+        check_missing_folders(&recorded.missing_folders, &self.path)
     }
 
     fn compare(&self, live: &ShortcutState) -> Comparison {
