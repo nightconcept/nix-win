@@ -120,7 +120,8 @@ fn random_wanted(random: &mut Random) -> RegistryValue {
     ];
     let names = ["", "Name", "with\\slash", "caf\u{e9}"];
     let data = random_data(random);
-    value(random.pick(&keys), random.pick(&names), data)
+    let (key, name) = (random.pick(&keys), random.pick(&names));
+    value(key, name, data)
 }
 
 /// Property (a) and (b): on random values that were there, or keys that weren't.
