@@ -1,0 +1,220 @@
+//! An Explorer in memory, which reads the layout of the taskbar as Windows' own does.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, bail};
+
+use super::FakePc;
+use crate::Pc;
+use crate::explorer::{Explorer, Shell};
+use crate::registry::{Key, RawValue};
+use crate::taskbar::{LAYOUT, PINNED, READ_TIME, TASKBAND, Taskbar};
+
+/// What goes wrong at the next restart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fault {
+    ExitFails,
+    StartFailsAfterPinning,
+    /// Explorer reads the layout only after so many waits.
+    ReadsAfter(usize),
+    /// As a Windows that doesn't tell which layout it read.
+    TellsNoTime,
+    /// Its key changes at every wait.
+    NeverQuiet,
+}
+
+pub type NextFault = Arc<Mutex<Option<Fault>>>;
+
+/// An Explorer that pins what a changed layout names as it starts, and keeps the pins that the
+/// user made since the last one. Asking it to exit or to start counts as a write of nix-win; what
+/// it writes itself is never refused.
+#[derive(Clone)]
+pub struct Pinning {
+    fake: FakePc,
+    windows: FakePc,
+    fault: NextFault,
+    now: Arc<Mutex<Now>>,
+}
+
+#[derive(Default)]
+struct Now {
+    read: Option<Vec<String>>,
+    /// What the Explorer that runs now has, and for how many waits.
+    trouble: Option<(Fault, usize)>,
+    is_down: bool,
+}
+
+impl Pinning {
+    pub fn new(fake: &FakePc) -> Self {
+        Self {
+            fake: fake.clone(),
+            windows: fake.of_windows(),
+            fault: NextFault::default(),
+            now: Arc::default(),
+        }
+    }
+
+    /// A PC with a taskbar.
+    pub fn on(fake: &FakePc) -> Pc {
+        Self::with_faults(fake).0
+    }
+
+    pub fn with_faults(fake: &FakePc) -> (Pc, NextFault) {
+        fake.world().shell.taskbar_process = 1;
+        let explorer = Self::new(fake);
+        let fault = explorer.fault.clone();
+        (explorer.pc(), fault)
+    }
+
+    pub fn pc(&self) -> Pc {
+        Pc {
+            explorer: Box::new(self.clone()),
+            ..self.fake.pc()
+        }
+    }
+
+    /// Whether something ended Explorer and nothing started it again.
+    pub fn is_down(&self) -> bool {
+        self.now.lock().unwrap().is_down
+    }
+
+    /// The user signs in, or starts Explorer. Tells whether it read a layout.
+    pub fn sign_in(&self) -> bool {
+        self.begin(None).unwrap()
+    }
+
+    fn begin(&self, fault: Option<Fault>) -> Result<bool> {
+        self.windows.start()?;
+        self.windows.world().shell.taskbar_process += 1;
+        let mut now = self.now.lock().unwrap();
+        now.is_down = false;
+        now.trouble = fault.map(|fault| (fault, 0));
+        match fault {
+            Some(Fault::ReadsAfter(_)) => Ok(false),
+            _ => self.pin_the_layout(&mut now, fault != Some(Fault::TellsNoTime)),
+        }
+    }
+
+    fn pin_the_layout(&self, now: &mut Now, tells_time: bool) -> Result<bool> {
+        let pc = self.windows.pc();
+        let path = pc.folders.taskbar.join(LAYOUT);
+        let layout = pc.files.read(&path)?;
+        let (true, Some(layout)) = (Taskbar::policy_is_on(&pc)?, layout) else {
+            return Ok(false);
+        };
+        let time = pc.files.written_at(&path)?.unwrap();
+        if band_value(&pc, READ_TIME) == Some(time.to_le_bytes().into()) {
+            return Ok(false);
+        }
+        if tells_time {
+            band(&pc, "", READ_TIME, &time.to_le_bytes());
+        }
+        let layout = String::from_utf8(layout)?;
+        let named: Vec<String> = layout
+            .lines()
+            .filter(|line| line.contains("PinGeneration"))
+            .filter_map(|line| line.split('"').nth(1).map(str::to_string))
+            .collect();
+        if band_value(&pc, "EnterprisePinData").is_none() {
+            now.read = None;
+        }
+        if now.read.as_ref() == Some(&named) {
+            return Ok(true);
+        }
+        let users = match now.read.replace(named.clone()) {
+            Some(last) => pins_of(&pc)
+                .into_iter()
+                .filter(|p| !last.contains(p))
+                .collect(),
+            None => Vec::new(),
+        };
+        set_pins(&pc, &[named, users].concat());
+        band(&pc, "", "EnterprisePinData", &[1]);
+        Ok(true)
+    }
+}
+
+impl Explorer for Pinning {
+    fn shell(&self) -> Result<Shell> {
+        self.fake.shell()
+    }
+
+    fn exit(&self, process: u32) -> Result<()> {
+        if *self.fault.lock().unwrap() == Some(Fault::ExitFails) {
+            bail!("Explorer didn't exit");
+        }
+        self.fake.wrote()?;
+        self.fake.exit(process)?;
+        self.now.lock().unwrap().is_down = true;
+        Ok(())
+    }
+
+    fn start(&self) -> Result<()> {
+        let fault = self.fault.lock().unwrap().take();
+        if !self.is_down() {
+            return Ok(());
+        }
+        self.fake.wrote()?;
+        self.begin(fault)?;
+        match fault {
+            Some(Fault::StartFailsAfterPinning) => bail!("no taskbar came back"),
+            _ => Ok(()),
+        }
+    }
+
+    fn wait(&self) {
+        let mut now = self.now.lock().unwrap();
+        let Some((fault, waits)) = &mut now.trouble else {
+            return;
+        };
+        *waits += 1;
+        match *fault {
+            Fault::ReadsAfter(late) if *waits == late => {
+                self.pin_the_layout(&mut now, true).unwrap();
+            }
+            Fault::NeverQuiet => {
+                let count = waits.to_le_bytes();
+                band(&self.windows.pc(), "", "FavoritesChanges", &count);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Another Explorer than the one that runs, as at the next sign-in.
+pub fn restart_unseen(pc: &Pc) {
+    pc.explorer.exit(0).unwrap();
+    pc.explorer.start().unwrap();
+}
+
+/// Write one of the values in which Explorer keeps the pins.
+pub fn band(pc: &Pc, key: &str, name: &str, bytes: &[u8]) {
+    let key = Key::parse(&format!("{TASKBAND}{key}")).unwrap();
+    pc.registry
+        .set(&key, name, &RawValue::binary(bytes))
+        .unwrap();
+}
+
+fn band_value(pc: &Pc, name: &str) -> Option<Vec<u8>> {
+    let key = Key::parse(TASKBAND).unwrap();
+    let value = pc.registry.get(&key, name).unwrap();
+    value.map(|value| value.bytes)
+}
+
+pub fn pins_of(pc: &Pc) -> Vec<String> {
+    band_value(pc, "Favorites")
+        .and_then(|list| serde_json::from_slice(&list).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_pins(pc: &Pc, pins: &[String]) {
+    band(pc, "", "Favorites", &serde_json::to_vec(pins).unwrap());
+    let folder = pc.folders.pinned.join(PINNED[0]);
+    for link in pc.files.list(&folder).unwrap().into_keys() {
+        pc.files.remove(&folder.join(link)).unwrap();
+    }
+    for pin in pins {
+        let link = folder.join(format!("{}.lnk", pin.replace(['\\', ':'], "_")));
+        pc.files.write(&link, pin.as_bytes()).unwrap();
+    }
+}

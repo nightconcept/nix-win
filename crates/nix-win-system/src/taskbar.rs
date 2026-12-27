@@ -13,12 +13,13 @@ use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::shortcut::{Contents, Link, same_path, saved_form};
 
 const POLICY: &str = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer";
-const TASKBAND: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
+pub(crate) const TASKBAND: &str =
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
 /// Explorer saves here when the layout file that it read was last written, as a FILETIME.
-const READ_TIME: &str = "LayoutXMLLastModified";
-const LAYOUT: &str = "LayoutModification.xml";
+pub(crate) const READ_TIME: &str = "LayoutXMLLastModified";
+pub(crate) const LAYOUT: &str = "LayoutModification.xml";
 const LINKS: &str = "links";
-const PINNED: [&str; 2] = ["TaskBar", "ImplicitAppShortcuts"];
+pub(crate) const PINNED: [&str; 2] = ["TaskBar", "ImplicitAppShortcuts"];
 
 /// Something pinned to the taskbar: a full path to an `.exe` or a `.lnk`, a Store app such as
 /// `Package_hash!App`, or the AppUserModelID of a desktop app. `Get-StartApps` lists the IDs.
@@ -460,7 +461,7 @@ impl Taskbar {
         ])
     }
 
-    fn policy_is_on(pc: &Pc) -> Result<bool> {
+    pub(crate) fn policy_is_on(pc: &Pc) -> Result<bool> {
         for value in Self::policy(pc)? {
             if value.compare(&value.read(pc)?) != Comparison::Same {
                 return Ok(false);
@@ -849,7 +850,9 @@ mod tests {
     use super::*;
     use crate::ValueState;
     use crate::explorer::Shell;
-    use crate::testing::{FakePc, Random};
+    use crate::testing::{
+        FakePc, Fault, NextFault, Pinning, Random, band, pins_of, restart_unseen, set_pins,
+    };
 
     fn taskbar(pins: &[&str]) -> Taskbar {
         Taskbar {
@@ -908,13 +911,6 @@ mod tests {
         }
     }
 
-    fn band(pc: &Pc, key: &str, name: &str, bytes: &[u8]) {
-        let key = Key::parse(&format!("{TASKBAND}{key}")).unwrap();
-        pc.registry
-            .set(&key, name, &RawValue::binary(bytes))
-            .unwrap();
-    }
-
     fn set_policy(pc: &Pc) -> Vec<(RegistryValue, Record<ValueState>)> {
         let values = Taskbar::policy(pc).unwrap();
         let mut set = Vec::new();
@@ -934,161 +930,6 @@ mod tests {
     }
 
     const NEVER: usize = 1000;
-
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Fault {
-        ExitFails,
-        StartFailsAfterPinning,
-        /// Explorer reads the layout only after so many waits.
-        ReadsAfter(usize),
-        /// As a Windows that doesn't tell which layout it read.
-        TellsNoTime,
-        /// Its key changes at every wait.
-        NeverQuiet,
-    }
-
-    type NextFault = std::sync::Arc<std::sync::Mutex<Option<Fault>>>;
-
-    // An Explorer that pins what a changed layout names as it starts, and keeps the pins that the
-    // user made since the last one.
-    struct Pinning {
-        fake: FakePc,
-        read: std::sync::Mutex<Option<Vec<String>>>,
-        fault: NextFault,
-        /// What the Explorer that runs now has, and for how many waits.
-        trouble: std::sync::Mutex<Option<(Fault, usize)>>,
-    }
-
-    impl Pinning {
-        fn on(fake: &FakePc) -> Pc {
-            Self::with_faults(fake).0
-        }
-
-        fn with_faults(fake: &FakePc) -> (Pc, NextFault) {
-            fake.world().shell.taskbar_process = 1;
-            let fault = NextFault::default();
-            let explorer = Pinning {
-                fake: fake.clone(),
-                read: Default::default(),
-                fault: fault.clone(),
-                trouble: Default::default(),
-            };
-            let pc = Pc {
-                explorer: Box::new(explorer),
-                ..fake.pc()
-            };
-            (pc, fault)
-        }
-
-        fn pin_the_layout(&self, tells_time: bool) -> Result<()> {
-            let pc = self.fake.pc();
-            let path = pc.folders.taskbar.join(LAYOUT);
-            let layout = pc.files.read(&path)?;
-            let (true, Some(layout)) = (Taskbar::policy_is_on(&pc)?, layout) else {
-                return Ok(());
-            };
-            let time = pc.files.written_at(&path)?.unwrap();
-            if band_value(&pc, READ_TIME) == Some(time.to_le_bytes().into()) {
-                return Ok(());
-            }
-            if tells_time {
-                band(&pc, "", READ_TIME, &time.to_le_bytes());
-            }
-            let layout = String::from_utf8(layout)?;
-            let named: Vec<String> = layout
-                .lines()
-                .filter(|line| line.contains("PinGeneration"))
-                .filter_map(|line| line.split('"').nth(1).map(str::to_string))
-                .collect();
-            let mut read = self.read.lock().unwrap();
-            if band_value(&pc, "EnterprisePinData").is_none() {
-                *read = None;
-            }
-            if read.as_ref() == Some(&named) {
-                return Ok(());
-            }
-            let users = match read.replace(named.clone()) {
-                Some(last) => pins_of(&pc)
-                    .into_iter()
-                    .filter(|p| !last.contains(p))
-                    .collect(),
-                None => Vec::new(),
-            };
-            set_pins(&pc, &[named, users].concat());
-            band(&pc, "", "EnterprisePinData", &[1]);
-            Ok(())
-        }
-    }
-
-    fn band_value(pc: &Pc, name: &str) -> Option<Vec<u8>> {
-        let key = Key::parse(TASKBAND).unwrap();
-        let value = pc.registry.get(&key, name).unwrap();
-        value.map(|value| value.bytes)
-    }
-
-    fn pins_of(pc: &Pc) -> Vec<String> {
-        band_value(pc, "Favorites")
-            .map(|list| serde_json::from_slice(&list).unwrap())
-            .unwrap_or_default()
-    }
-
-    fn set_pins(pc: &Pc, pins: &[String]) {
-        band(pc, "", "Favorites", &serde_json::to_vec(pins).unwrap());
-        let folder = pc.folders.pinned.join(PINNED[0]);
-        for link in pc.files.list(&folder).unwrap().into_keys() {
-            pc.files.remove(&folder.join(link)).unwrap();
-        }
-        for pin in pins {
-            let link = folder.join(format!("{}.lnk", pin.replace(['\\', ':'], "_")));
-            pc.files.write(&link, pin.as_bytes()).unwrap();
-        }
-    }
-
-    impl crate::Explorer for Pinning {
-        fn shell(&self) -> Result<Shell> {
-            self.fake.shell()
-        }
-
-        fn exit(&self, process: u32) -> Result<()> {
-            if *self.fault.lock().unwrap() == Some(Fault::ExitFails) {
-                bail!("Explorer didn't exit");
-            }
-            self.fake.exit(process)
-        }
-
-        fn start(&self) -> Result<()> {
-            let fault = self.fault.lock().unwrap().take();
-            if fault == Some(Fault::ExitFails) {
-                return Ok(());
-            }
-            self.fake.start()?;
-            self.fake.world().shell.taskbar_process += 1;
-            *self.trouble.lock().unwrap() = fault.map(|fault| (fault, 0));
-            if !matches!(fault, Some(Fault::ReadsAfter(_))) {
-                self.pin_the_layout(fault != Some(Fault::TellsNoTime))?;
-            }
-            match fault {
-                Some(Fault::StartFailsAfterPinning) => bail!("no taskbar came back"),
-                _ => Ok(()),
-            }
-        }
-
-        fn wait(&self) {
-            let mut trouble = self.trouble.lock().unwrap();
-            let Some((fault, waits)) = &mut *trouble else {
-                return;
-            };
-            *waits += 1;
-            match fault {
-                Fault::ReadsAfter(late) if waits == late => self.pin_the_layout(true).unwrap(),
-                Fault::NeverQuiet => {
-                    let count = waits.to_le_bytes();
-                    band(&self.fake.pc(), "", "FavoritesChanges", &count);
-                }
-                _ => {}
-            }
-        }
-    }
 
     #[test]
     fn the_recorded_taskbar_comes_back() {
@@ -1344,7 +1185,7 @@ mod tests {
         wanted.apply(&pc, &mut record).unwrap();
         fake.world().shell.folder_windows = 1;
         assert!(restart(&wanted, &pc, &mut record).is_some());
-        pc.explorer.start().unwrap();
+        restart_unseen(&pc);
         fake.world().shell.folder_windows = 0;
         for (value, mut record) in policy {
             value.undo(&pc, &mut record).unwrap();
@@ -1415,7 +1256,7 @@ mod tests {
                 assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
                 try_restart(how, &wanted, &pc, &fault, &mut record);
                 if sign_in {
-                    pc.explorer.start().unwrap();
+                    restart_unseen(&pc);
                 }
                 if switches_again {
                     record = wanted.record(&pc, Some(&record)).unwrap();
@@ -1623,7 +1464,7 @@ mod tests {
             let mut now = wanted.record(&pc, record.as_ref()).unwrap();
             assert!(wanted.apply(&pc, &mut now).unwrap().restart_explorer);
             match pins {
-                "MSEdge" => pc.explorer.start().unwrap(),
+                "MSEdge" => restart_unseen(&pc),
                 _ => assert_eq!(restart(&wanted, &pc, &mut now), None),
             }
             record = Some(now);
@@ -1643,7 +1484,7 @@ mod tests {
         let wanted = taskbar(&["Firefox"]);
         let mut record = wanted.record(&pc, None).unwrap();
         wanted.apply(&pc, &mut record).unwrap();
-        pc.explorer.start().unwrap();
+        restart_unseen(&pc);
         set_pins(&pc, &["Firefox".into(), "Mine".into()]);
         let policy = set_policy(&pc);
         assert_eq!(restart(&wanted, &pc, &mut record), None);
@@ -1666,7 +1507,7 @@ mod tests {
             let saved = wanted.record(&pc, None).unwrap();
             wanted.apply(&pc, &mut saved.clone()).unwrap();
             if sign_in {
-                pc.explorer.start().unwrap();
+                restart_unseen(&pc);
             }
             let mut record = wanted.record(&pc, Some(&saved)).unwrap();
             assert!(wanted.apply(&pc, &mut record).unwrap().restart_explorer);
@@ -1786,7 +1627,7 @@ mod tests {
                     2 => {
                         let band = read_taskband(&pc).unwrap();
                         match random.chance() {
-                            true => pc.explorer.start().unwrap(),
+                            true => restart_unseen(&pc),
                             // An Explorer that was slow may read it now.
                             false => (0..NEVER).for_each(|_| pc.explorer.wait()),
                         }

@@ -21,6 +21,10 @@ use crate::service::{Services, StartType};
 use crate::shortcut::Link;
 use crate::task::{FoundTask, Tasks};
 
+mod explorer;
+
+pub use explorer::{Fault, NextFault, Pinning, band, pins_of, restart_unseen, set_pins};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FakeService {
     pub startup_type: StartType,
@@ -100,6 +104,12 @@ impl FakePc {
             Arc::new(Mutex::new(pause)),
             self.3.clone(),
         )
+    }
+
+    /// The same PC for Windows, whose own writes are never refused.
+    pub fn of_windows(&self) -> Self {
+        let never = Arc::default();
+        Self(self.0.clone(), self.1.clone(), never, self.3.clone())
     }
 
     pub fn world(&self) -> MutexGuard<'_, World> {
