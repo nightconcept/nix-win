@@ -900,7 +900,10 @@ impl Story<'_> {
         // What the user's part wrote is known even when the administrator's step told no end.
         let is_known = |name: &String| {
             let is_users = done.is_ok() && name.starts_with("hkcu");
-            let has_failed = |why: &String| self.named(why).contains(name);
+            let has_failed = |why: &String| {
+                let mut of = self.places.iter().filter(|s| why.contains(&s.target()));
+                of.any(|s| may_ask(s).iter().any(|(atom, _)| atom == name))
+            };
             let is_done = matches!(done, Ok(done) if !done.problems.iter().any(has_failed));
             written.contains(name) && (is_users || !lost_a_word) && is_done
         };
