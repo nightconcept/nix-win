@@ -68,6 +68,8 @@ struct WingetApp {
 }
 
 impl WingetApp {
+    /// The Microsoft Store installs only the newest version, so its source is how a config says that there
+    /// is none to lock.
     fn has_versions(&self) -> bool {
         !self.source.eq_ignore_ascii_case("msstore")
     }
@@ -260,8 +262,7 @@ impl Wanted {
                 None => apps.push(app),
             }
         }
-        let needs_version =
-            |app: &&WingetApp| app.version.is_none() && app.has_versions() && !app.self_updating;
+        let needs_version = |app: &&WingetApp| app.version.is_none() && app.has_versions();
         let missing = apps.iter().filter(needs_version).map(|app| app.id.as_str());
         errors.extend(no_version("winget", missing, &settings.versions_file));
         let packages = apps.into_iter().map(|app| winget::Package {

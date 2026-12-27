@@ -146,7 +146,6 @@ fn a_version_is_needed_where_there_is_one() {
         winget_app("A.Exact", "winget", Some("1.0"), false),
         winget_app("A.Exact", "winget", Some("1.0"), false),
         winget_app("A.Updates", "winget", Some("1.0"), true),
-        winget_app("A.New", "winget", None, true),
         winget_app("XPDDT99J9GKB5C", "msstore", None, false),
     ]);
     let winget = found.winget.unwrap();
@@ -160,7 +159,6 @@ fn a_version_is_needed_where_there_is_one() {
         [
             ("A.Exact", Some("1.0"), true),
             ("A.Updates", Some("1.0"), false),
-            ("A.New", None, false),
             ("XPDDT99J9GKB5C", None, true),
         ]
     );
@@ -619,6 +617,20 @@ fn an_npm_that_is_not_here_yet_is_unknown_and_not_empty() {
     let (told, problems) = lines(&["main/nodejs-lts"]);
     assert_eq!(told, [""; 0]);
     assert!(problems.concat().contains("npm isn't on this PC"));
+}
+
+#[test]
+fn an_app_that_updates_itself_needs_a_version_too() {
+    let text = errors(&[
+        winget_settings(&[]),
+        winget_app("A.New", "winget", None, true),
+        winget_app("XPDDT99J9GKB5C", "msstore", None, true),
+    ])
+    .join("\n");
+    assert!(
+        text.contains("winget.packages: A.New needs a locked version"),
+        "{text}"
+    );
 }
 
 fn evaluated(entries: &[Entry]) -> Value {

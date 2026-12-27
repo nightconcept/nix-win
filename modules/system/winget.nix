@@ -17,12 +17,12 @@ let
       source = mkOption {
         type = types.str;
         default = "winget";
-        description = "The winget source. Packages from `msstore` have no fixed version.";
+        description = "The winget source. A package from `msstore` has no version to lock, and is the only kind that needs none in `nix-win.versionsFile`.";
       };
       selfUpdating = mkOption {
         type = types.bool;
         default = false;
-        description = "Whether the app updates itself. A newer version than the locked one is then left alone.";
+        description = "Whether the app updates itself. A newer version than the locked one is then left alone. It needs a locked version all the same, to install when the app isn't there.";
       };
     };
   };
