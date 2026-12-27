@@ -6,6 +6,9 @@ The plan and every decision: `~/git/home/docs/plans/nix-win.md`. Read it before 
 ## Commands
 
 `just build`, `just test`, `just check` (fmt, clippy with warnings denied, tests). Run `just check` before each commit.
+`just e2e` runs the real nova-nix on `example/` with pinned inputs; run it when you change Nix modules, fetching or the plan.
+
+How it fits together, the plan format and how to add a kind: [docs/architecture.md](docs/architecture.md).
 
 ## Rules
 

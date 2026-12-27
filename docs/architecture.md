@@ -1,0 +1,76 @@
+# Architecture
+
+```text
+flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─► pc.json    nova-nix applies it
+                          (our modules)   (Applier::prepare) └─► the rest   win-rebuild applies it
+```
+
+`win-rebuild` holds no Nix parser. Everything it writes is in `%LOCALAPPDATA%\nix-win`:
+`trees` (inputs, by `narHash`), `nova-nix`, `plans`, `store` (only if someone's Nix code fetches) and `tmp`.
+`switch` isn't written yet, so nothing else on the PC changes.
+
+## Parts
+
+| Where | Does |
+|---|---|
+| `core/src/lock.rs`, `flake.rs` | Read `flake.lock`, refuse a stale one, evaluate a host |
+| `core/src/fetch/`, `nar.rs` | Fetch an input when the evaluation first needs it, and check its hash |
+| `core/src/nova.rs` | The pinned nova-nix: download, evaluate, `pc switch --dry-run` |
+| `core/src/plan.rs`, `render.rs` | The plan on disk, and TOML and JSON files |
+| `core/src/kinds/` | The `Applier` trait and the appliers |
+| `core/src/commands.rs`, `crates/win-rebuild` | The commands |
+| `lib/`, `modules/system`, `modules/home` | `windowsSystem`, the options, and their entries |
+
+(`core` is `crates/nix-win-core`.)
+
+- **Lazy inputs.** `call-flake.nix` ends the evaluation with `nix-win:fetch:<node>:` when it needs an
+  input that isn't here. `flake.rs` fetches it and starts again.
+- **Home Manager** is its own shared NixOS/nix-darwin module with a changed `lib`, in `lib/overlay.nix`:
+  `types.path` and submodules take `C:/...`.
+- **No builds.** A file has to give its `text`, its data (`pkgs.formats.toml` and `json`) or a path outside
+  the store. `modules/home/files.nix` decides, and names any other file as an error.
+- **Slow to evaluate:** the `outPath` of a package. Compare and name packages with `lib.getName`.
+
+## The plan
+
+`plans/<hash>/plan.json`, beside `pc.json` (the user's part in nova-nix's `pc-1` form) and `files/<sha256>`:
+
+```json
+{
+  "version": 1,
+  "user": { "name": "danny", "home": "C:/Users/danny" },
+  "entries": [
+    { "kind": "file", "level": "home", "option": "home-manager.users.danny.home.file.\".hello\"",
+      "needsAdmin": false, "value": { "path": ".hello", "text": "Hello\n" } }
+  ],
+  "notes": ["what the config sets that is left out"]
+}
+```
+
+Raise `PLAN_VERSION` in `plan.rs` and `version` in `modules/system/plan.nix` together, for any change that an
+older `win-rebuild` would read wrongly. Any other version is refused.
+
+| Kind | `value` in the plan | Applied by |
+|---|---|---|
+| `file` | `path` below the profile or in full, and `text` or `sha256` | nova-nix; win-rebuild outside the profile |
+| `variable` | `name`, `value`, `expand` | nova-nix |
+| `pathEntry` | `entry` | nova-nix |
+| `package` | `name`, from nixpkgs | nobody yet: listed as not implemented |
+
+Every other kind has its options and entries in `modules/`, and `kinds/not_yet.rs` stops the build when one is set.
+
+## Add a kind
+
+1. **Nix:** one file in `modules/system` or `modules/home` declares the options and adds to
+   `nix-win.plan.entries` with `lib.nixWin.entry { kind; option; value; needsAdmin; }`. Use
+   `nix-win.plan.errors` for what can't work and `nix-win.plan.notes` for what is left out. For a kind in
+   `not_yet.rs`, that file is there already.
+2. **Rust:** implement `Applier` (`kinds/mod.rs`). `prepare` checks a value and may split the entry; `target`
+   names what it sets, so that two options can't set the same thing; `read`, `compare`, `apply` and `undo` work on the
+   PC. If nova-nix can apply it, return the change from `pc_change` instead. A registry value below HKCU
+   can do that, and one below HKLM returns `None`.
+3. **Register** it: `Appliers::register` replaces the stand-in with the same kind. An applier in a crate that
+   depends on `nix-win-core` is registered in `win-rebuild`'s `main.rs`. One that wraps a crate without that
+   dependency can go in `kinds/`, registered in `Appliers::standard`; then take its kind out of `not_yet.rs`.
+
+A package manager gets one entry with `settings` (cleanup, buckets, names, data to keep) and one for each `app`.
