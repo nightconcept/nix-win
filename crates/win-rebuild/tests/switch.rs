@@ -487,8 +487,12 @@ fn a_switch_that_is_killed_can_be_taken_back_or_completed() {
         bench.kill_once_begun(&["switch"]);
         let status = bench.fails(&["status"]);
         assert!(status.contains("unfinished"), "{status}");
+        let scripts = bench.at("cache/scripts");
+        let left = |folder: &Path| std::fs::read_dir(folder).map_or(0, Iterator::count);
+        assert_eq!(left(&scripts), 1);
 
         bench.works(&[command]);
+        assert_eq!(left(&scripts), 0);
         assert_eq!(bench.at("f").exists(), command == "switch");
         bench.works(&["status"]);
         bench.works(&["restore"]);

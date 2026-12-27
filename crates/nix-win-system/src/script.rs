@@ -20,6 +20,8 @@ pub struct ScriptRun {
 
 pub trait Scripts: Send + Sync {
     fn run(&self, text: &str) -> Result<ScriptRun>;
+    /// Delete what a run that was killed in a script left behind. Only while no other can be in one.
+    fn clear(&self) {}
 }
 
 /// PowerShell code that runs at every switch. It fails when it throws or exits with a code other
@@ -121,6 +123,7 @@ pub(crate) fn program_files(registry: &dyn Registry) -> Result<PathBuf> {
 }
 
 impl LiveScripts {
+    /// `folder` is for nothing else.
     pub(crate) fn new(tools: Tools, folder: PathBuf, admin: bool) -> Self {
         Self {
             tools,
@@ -140,6 +143,8 @@ impl LiveScripts {
     }
 
     fn run_with(&self, powershell: &Path, text: &str) -> Result<ScriptRun> {
+        std::fs::create_dir_all(&self.folder)
+            .with_context(|| format!("make {}", self.folder.display()))?;
         let folder = tempfile::Builder::new()
             .prefix("nix-win-script-")
             .tempdir_in(&self.folder)
@@ -209,6 +214,11 @@ impl Scripts for LiveScripts {
             .find(|path| path.is_file())
             .context("this PC has no PowerShell")?;
         self.run_with(powershell, text)
+    }
+
+    // A program that a script started may still have its output open. A later run deletes that.
+    fn clear(&self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
 

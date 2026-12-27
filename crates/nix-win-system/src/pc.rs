@@ -84,6 +84,7 @@ impl Pc {
             bail!("a unit test gets its PC from `testing`");
         }
         let tools = Tools::default;
+        let own = known_folder(&FOLDERID_LocalAppData)?.join("nix-win");
         Ok(Self {
             registry: Box::new(LiveRegistry::new()),
             files: Box::new(LiveFiles),
@@ -93,7 +94,7 @@ impl Pc {
             apps: Box::new(LiveApps::new(tools())),
             power: Box::new(LivePower::new(tools())),
             explorer: Box::new(LiveExplorer::default()),
-            scripts: Box::new(LiveScripts::new(tools(), std::env::temp_dir(), false)),
+            scripts: Box::new(LiveScripts::new(tools(), own.join("scripts"), false)),
             announcer: Box::new(LiveAnnouncer),
             folders: Folders::live()?,
             user_sid: own_sid()?,
@@ -102,6 +103,16 @@ impl Pc {
 }
 
 impl Pc {
+    /// Keep the files that are nix-win's own in another folder.
+    pub fn keep_files_in(&mut self, folder: &Path) {
+        self.folders.taskbar = folder.join("taskbar");
+        self.scripts = Box::new(LiveScripts::new(
+            Tools::default(),
+            folder.join("scripts"),
+            false,
+        ));
+    }
+
     // The user can change this process's environment, the temporary folder and links below HKCU, so
     // nothing here relies on them. `user` may be another than the administrator who agreed.
     pub(crate) fn administrator(user: &str, folder: &Path) -> Result<Self> {

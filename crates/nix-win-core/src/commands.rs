@@ -85,7 +85,7 @@ impl Environment {
         let (cache, administrator): (PathBuf, Box<dyn Administrator>) = match var(CACHE_OVERRIDE) {
             Some(dir) => {
                 let cache = std::path::absolute(dir)?;
-                pc.folders.taskbar = cache.join("taskbar");
+                pc.keep_files_in(&cache);
                 pc.explorer = Box::new(NoExplorer);
                 (cache, Box::new(Nobody))
             }
@@ -285,9 +285,11 @@ impl<'a> Session<'a> {
     /// The state to change, once nobody else can change the PC.
     pub(crate) fn open(&self) -> Result<Open> {
         let environment = &self.environment;
-        environment
+        let open = environment
             .state
-            .open(self.say, &*environment.administrator)
+            .open(self.say, &*environment.administrator)?;
+        environment.pc.scripts.clear();
+        Ok(open)
     }
 
     pub(crate) fn plan_of_current(&self, state: &State) -> Result<Option<PathBuf>> {
