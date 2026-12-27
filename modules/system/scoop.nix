@@ -85,7 +85,8 @@ in
       };
       description = ''
         Scoop apps for the packages in `home.packages`, by the package's name; added to nix-win's own
-        map. Nothing is installed for a package with `null`.
+        map. A package such as `nodejs_22` goes by that name, since `nodejs` stands for any version.
+        Nothing is installed for a package with `null`.
       '';
     };
     keepData = mkOption {

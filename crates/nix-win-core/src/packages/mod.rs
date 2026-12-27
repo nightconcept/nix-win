@@ -39,8 +39,13 @@ pub const KINDS: [&str; 4] = ["npm", "package", "scoop", "winget"];
 
 const WINGET: &str = "winget.exe";
 
-/// Scoop apps that bring npm.
-const NODE: [&str; 2] = ["nodejs", "nodejs-lts"];
+/// Whether a Scoop app brings npm: `nodejs`, `nodejs-lts`, or one such as `nodejs22` from the `versions`
+/// bucket.
+fn is_node(app: &str) -> bool {
+    let app = app.to_ascii_lowercase();
+    app.strip_prefix("nodejs")
+        .is_some_and(|rest| rest == "-lts" || rest.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// Why the apps are compared.
 #[derive(Debug, Clone, Copy)]
@@ -103,9 +108,8 @@ impl Changes {
 
     /// Whether npm goes with the Node that Scoop uninstalls.
     fn loses_npm(&self) -> bool {
-        let is_node = |change: &&Change| NODE.contains(&change.name.to_ascii_lowercase().as_str());
         let changes = self.scoop.iter().flat_map(|plan| &plan.changes);
-        let mut node = changes.filter(is_node).filter(|change| change.is_change());
+        let mut node = changes.filter(|change| is_node(&change.name) && change.is_change());
         let first = node.next().map(|change| &change.action);
         first == Some(&Action::Uninstall) && node.all(|change| change.action == Action::Uninstall)
     }
@@ -184,10 +188,8 @@ impl<'a> Packages<'a> {
             changes.winget = kept(Manager::Winget, plan, &mut changes.unread);
         }
         if let Some(desired) = &wanted.npm {
-            let has_node = |desired: &scoop::Desired| {
-                let mut apps = desired.apps.iter();
-                apps.any(|app| NODE.contains(&app.name.to_ascii_lowercase().as_str()))
-            };
+            let has_node =
+                |desired: &scoop::Desired| desired.apps.iter().any(|app| is_node(&app.name));
             let plan = if self.find_npm().is_none() && wanted.scoop.as_ref().is_some_and(has_node) {
                 changes.npm_later = Some(desired.clone());
                 npm::compare(desired, &npm::Observed::default())
@@ -294,8 +296,14 @@ impl<'a> Packages<'a> {
         let path = (self.var)("PATH").unwrap_or_default();
         let on_path = std::env::split_paths(&path).collect::<Vec<_>>();
         let apps = self.setup().map(|setup| setup.root.join("apps"));
-        let in_scoop = NODE.map(|app| Some(apps.as_ref().ok()?.join(app).join("current")));
-        let folders = on_path.into_iter().chain(in_scoop.into_iter().flatten());
+        let apps = apps.and_then(|apps| Ok(std::fs::read_dir(apps)?));
+        let apps = apps.into_iter().flatten().flatten();
+        let mut in_scoop: Vec<_> = apps
+            .filter(|app| is_node(&app.file_name().to_string_lossy()))
+            .map(|app| app.path().join("current"))
+            .collect();
+        in_scoop.sort();
+        let folders = on_path.into_iter().chain(in_scoop);
         let mut programs = folders.map(|folder| folder.join("npm.cmd"));
         programs.find(|program| program.is_file())
     }

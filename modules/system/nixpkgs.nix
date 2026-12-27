@@ -53,6 +53,31 @@ let
       else
         prev.vscode-extensions;
   };
+
+  # The `pname` of `nodejs_22` is only `nodejs`, and by that it would get whatever version Scoop has now.
+  # So such a package has its attribute's name here. Not an overlay, since `nodejs` is `nodejs_24` too and
+  # asks for no version, and since nixpkgs applies overlays many times over.
+  withVersionedNames =
+    pkgs:
+    let
+      isDigit = lib.genAttrs (map toString (lib.range 0 9)) (_: true);
+      endsInDigit = name: isDigit ? ${builtins.substring (builtins.stringLength name - 1) 1 name};
+      # An override still has that version.
+      noted =
+        name: package:
+        package
+        // {
+          nixWinName = name;
+        }
+        // lib.optionalAttrs (package ? override) {
+          override = lib.mirrorFunctionArgs package.override (args: noted name (package.override args));
+        }
+        // lib.optionalAttrs (package ? overrideAttrs) {
+          overrideAttrs = change: noted name (package.overrideAttrs change);
+        };
+      note = name: if lib.isDerivation pkgs.${name} then noted name pkgs.${name} else pkgs.${name};
+    in
+    pkgs // lib.genAttrs (lib.filter endsInDigit (lib.attrNames pkgs)) note;
 in
 {
   options.nixpkgs = {
@@ -76,14 +101,16 @@ in
   };
 
   # Nothing is ever built from this: it gives names, versions and `isWindows`.
-  config._module.args.pkgs = import nix-win.nixpkgs {
-    localSystem = "x86_64-linux";
-    crossSystem = cfg.hostPlatform;
-    config = {
-      allowUnsupportedSystem = true;
-      allowBroken = true;
+  config._module.args.pkgs = withVersionedNames (
+    import nix-win.nixpkgs {
+      localSystem = "x86_64-linux";
+      crossSystem = cfg.hostPlatform;
+      config = {
+        allowUnsupportedSystem = true;
+        allowBroken = true;
+      }
+      // cfg.config;
+      overlays = [ keepData ] ++ cfg.overlays;
     }
-    // cfg.config;
-    overlays = [ keepData ] ++ cfg.overlays;
-  };
+  );
 }

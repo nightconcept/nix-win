@@ -118,16 +118,19 @@ fn apps_come_from_locked_buckets_that_are_never_fetched() {
         {
           scoop = {
             enable = true;
-            buckets = { inherit (inputs) main; mine = inputs.private; };
+            buckets = { inherit (inputs) main; mine = inputs.private; versions = inputs.main; };
             apps = [ "main/git" { name = "mine/tool"; hold = true; } { name = "main/jq"; hold = false; } ];
-            names = { wezterm = "mine/wezterm"; ghostty = "mine/ghostty"; less = null; };
+            names = { wezterm = "mine/wezterm"; ghostty = "mine/ghostty"; less = null; python312 = "mine/py"; };
             onActivation.cleanup = "zap";
             keepData = [ "tool" ];
             tokenFiles."forge.example" = "C:/Users/example/no-such-token";
           };
           home-manager.users.example = { pkgs, ... }: {
             home.stateVersion = "26.11";
-            home.packages = [ pkgs.ripgrep pkgs.gnupg pkgs.less ];
+            home.packages = [
+              pkgs.ripgrep pkgs.gnupg pkgs.less
+              pkgs.nodejs (pkgs.nodejs_24.override { }) pkgs.lua5_1 pkgs.python312
+            ];
             programs.git = { enable = true; lfs.enable = true; };
             programs.ssh = { enable = true; enableDefaultConfig = false; };
             programs.starship.enable = true;
@@ -158,6 +161,7 @@ fn apps_come_from_locked_buckets_that_are_never_fetched() {
         json!([
             { "name": "main", "url": "https://github.com/ScoopInstaller/Main.git", "rev": REV },
             { "name": "mine", "url": "https://forge.example/a/b.git", "rev": REV },
+            { "name": "versions", "url": "https://github.com/ScoopInstaller/Main.git", "rev": REV },
         ])
     );
     assert_eq!(settings["cleanup"], "zap");
@@ -179,11 +183,15 @@ fn apps_come_from_locked_buckets_that_are_never_fetched() {
             "main/git-lfs",
             "main/gpg",
             "main/mise",
+            "main/nodejs-lts",
             "main/ripgrep",
             "main/starship",
             "main/zoxide",
             "mine/ghostty",
+            "mine/py",
             "mine/wezterm",
+            "versions/lua51",
+            "versions/nodejs24",
         ]
     );
 }
@@ -209,7 +217,7 @@ fn what_cannot_be_installed_stops_the_build() {
           nix-win.versionsFile = ./versions.json;
           home-manager.users.example = { pkgs, ... }: {
             home.stateVersion = "26.11";
-            home.packages = [ pkgs.hello pkgs.git ];
+            home.packages = [ pkgs.hello pkgs.git pkgs.go_1_27 pkgs.python312 ];
           };
         }
         "#,
@@ -230,6 +238,8 @@ fn what_cannot_be_installed_stops_the_build() {
         "write it like main/three",
         "scoop.buckets has no main, for main/git",
         "home.packages has hello, and nix-win knows no Scoop app for it; set scoop.names.hello",
+        "home.packages has go_1_27, and nix-win knows no Scoop app of that version; set scoop.names.go_1_27 to one, such as \"main/go\"",
+        "home.packages has python312, and",
         "winget.packages: no version of A.App in ",
     ] {
         assert!(text.contains(part), "{part} in {text}");

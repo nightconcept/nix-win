@@ -277,7 +277,7 @@ impl Pc {
                 &manifest,
             );
         }
-        for name in ["one", "nodejs"] {
+        for name in ["one", "nodejs", "nodejs24"] {
             let manifest = json!({ "version": "2.0", "url": "https://h/x.zip" }).to_string();
             pc.write(&format!("bucket/bucket/{name}.json"), &manifest);
         }
@@ -483,9 +483,15 @@ fn npm_packages_go_before_the_node_that_brought_npm() {
 
 #[test]
 fn npm_can_come_with_the_same_switch() {
+    for node in ["nodejs", "nodejs24"] {
+        npm_comes_with(node);
+    }
+}
+
+fn npm_comes_with(node: &str) {
     let pc = Pc::new(&[]);
     let npm = [npm_settings(None), npm_app("t3", Some("2.0.0"))];
-    let with_node = [pc.scoop("none", &["main/nodejs"]), npm.to_vec()].concat();
+    let with_node = [pc.scoop("none", &[&format!("main/{node}")]), npm.to_vec()].concat();
     let changes = pc.compare(&with_node, Goal::Switch);
     assert_eq!(problems(&changes), [""; 0]);
     let lines = changes.lines();
@@ -496,12 +502,12 @@ fn npm_can_come_with_the_same_switch() {
     assert!(lines.last().unwrap().contains("Scoop has installed Node"));
 
     // What Scoop's install would leave.
-    pc.write("scoop/apps/nodejs/current/npm.cmd", "");
-    assert_eq!(changes.expected(), added(&[("scoop", "nodejs")]));
+    pc.write(&format!("scoop/apps/{node}/current/npm.cmd"), "");
+    assert_eq!(changes.expected(), added(&[("scoop", node)]));
     let (record, result) = pc.with(|packages| packages.apply(&changes, &|_| {}));
     assert!(result.is_err());
     // It turns out that t3 was there already.
-    assert_eq!(record, added(&[("scoop", "nodejs")]));
+    assert_eq!(record, added(&[("scoop", node)]));
     let ran = pc.ran.borrow();
     let installs = ran
         .iter()

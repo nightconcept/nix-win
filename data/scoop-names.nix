@@ -1,5 +1,6 @@
-# The Scoop app for each nixpkgs package, by the package's `pname`. The buckets are Scoop's own:
-# main, extras, versions, nerd-fonts and nonportable. Nothing is installed for a package with null.
+# The Scoop app for each nixpkgs package, by the package's `pname`, or by its attribute when that has a
+# version, such as `nodejs_22`. The buckets are Scoop's own: main, extras, versions, nerd-fonts and
+# nonportable. Nothing is installed for a package with null.
 {
   "7zz" = "main/7zip";
   age = "extras/age";
@@ -51,11 +52,19 @@
   love = "extras/love";
   lsd = "main/lsd";
   lua = "main/lua";
+  lua5_1 = "versions/lua51";
+  lua5_2 = "versions/lua52";
+  lua5_3 = "versions/lua53";
+  lua5_4 = "versions/lua54";
   luarocks = "main/luarocks";
   mise = "main/mise";
   neovim = "main/neovim";
   nmap = "main/nmap";
   nodejs = "main/nodejs-lts";
+  nodejs_22 = "versions/nodejs22";
+  nodejs_24 = "versions/nodejs24";
+  nodejs_26 = "versions/nodejs26";
+  nodejs_27 = "versions/nodejs27";
   obs-studio = "extras/obs-studio";
   obsidian = "extras/obsidian";
   oh-my-posh = "main/oh-my-posh";
