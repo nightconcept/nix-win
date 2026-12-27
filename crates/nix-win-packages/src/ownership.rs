@@ -141,7 +141,7 @@ impl Pc {
                 app.keys.push(key);
             }
             _ => {
-                if app.by != By::NixWin {
+                if app.by == By::Hand {
                     self.taken.insert(name.into());
                 }
                 self.apps.remove(name);
