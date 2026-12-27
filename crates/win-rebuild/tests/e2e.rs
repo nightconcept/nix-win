@@ -137,6 +137,7 @@ fn every_source_of_a_file_is_read() {
           launchd.agents.disabled = { enable = false; config.ProgramArguments = [ "/bin/x" ]; };
           home.sessionVariablesExtra = lib.mkIf false "x";
           xresources.properties.a = 1;
+          programs.kitty = { enable = true; settings.a = 1; };
         }
         "#,
     );
@@ -151,6 +152,7 @@ fn every_source_of_a_file_is_read() {
     let notes = String::from_utf8_lossy(&output.stderr);
     for part in [
         "home.file.\".run\".executable does nothing",
+        "xdg.configFile.\"kitty/kitty.conf\".onChange is Bash, so it doesn't run",
         "the folder folder/empty is empty",
         "scoop.apps does nothing, since scoop.enable is false",
         "home.file.\"C:/Users/example/.Xresources\".onChange is Bash, so it doesn't run",
@@ -159,6 +161,7 @@ fn every_source_of_a_file_is_read() {
     }
     let plan = plan_at(&succeeded(&output));
     let text = |path| value_of(&plan, "path", path)["text"].as_str().unwrap();
+    assert!(text(".config/kitty/kitty.conf").contains("\na 1\n"));
     assert!(text(".shell").ends_with("\necho hi\n"));
     assert_eq!(text(".checked"), "a = 1\n");
     assert_eq!(
@@ -240,6 +243,31 @@ fn what_windows_cannot_have_stops_the_build() {
         assert!(text.contains(part), "{part} in {text}");
     }
     assert!(!text.contains("services.off"), "{text}");
+}
+
+#[test]
+#[ignore = "needs the network and nixpkgs"]
+fn an_error_in_a_program_names_it() {
+    for (program, name) in [
+        (
+            "programs.helix = { enable = true; settings.theme = \"x\"; };",
+            "helix/config.toml",
+        ),
+        (
+            "programs.lesspipe.enable = true;",
+            "home.sessionVariables.LESSOPEN",
+        ),
+        (
+            "programs.neovim = { enable = true; plugins = [ pkgs.vimPlugins.vim-nix ]; };",
+            "nvim/site/pack",
+        ),
+    ] {
+        let (_dir, flake) = flake_with(&format!(
+            "{{ pkgs, ... }}: {{ home.stateVersion = \"26.11\"; {program} }}"
+        ));
+        let text = refused(&flake);
+        assert!(text.contains(name), "{name} in {text}");
+    }
 }
 
 /// A flake without nixpkgs, whose plan has `note` as its one note. `lock` has the nodes.

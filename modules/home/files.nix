@@ -104,12 +104,21 @@ let
     ]
   );
 
-  setsHook =
-    definition:
-    lib.any (
-      # A function or a file can't be looked into, and only its author can say what it sets.
-      part: !(lib.isAttrs part) || (part ? onChange && lib.nixWin.setsSomething part.onChange)
-    ) (lib.nixWin.activeParts definition);
+  # A function or a file can't be looked into, and only its author can say what it sets.
+  mayHaveHook = part: !(lib.isAttrs part) || part ? onChange;
+  setsHook = part: !(lib.isAttrs part) || lib.nixWin.setsSomething part.onChange;
+
+  hooks =
+    path: definitions: isHook:
+    let
+      result = lib.getAttrFromPath path config;
+      isSetBy =
+        name: def: def.value ? ${name} && lib.any isHook (lib.nixWin.activeParts def.value.${name});
+    in
+    lib.filter (name: lib.any (isSetBy name) definitions) (
+      lib.attrNames (lib.filterAttrs (_: file: file.enable) result)
+    );
+  hookName = path: name: lib.showOption (path ++ [ name "onChange" ]);
 
   ownHooks = lib.concatMap (
     path:
@@ -117,13 +126,25 @@ let
       definitions = lib.nixWin.definitionsOutside [ nix-win.home-manager ] (
         lib.getAttrFromPath path options
       );
-      result = lib.getAttrFromPath path config;
-      isOwn = name: lib.any (def: def.value ? ${name} && setsHook def.value.${name}) definitions;
-      names = lib.attrNames (lib.filterAttrs (_: file: file.enable && file.onChange != "") result);
+      isSet = name: (lib.getAttrFromPath path config).${name}.onChange != "";
     in
-    map (
-      name: lib.showOption (path ++ [ name "onChange" ])
-    ) (lib.filter isOwn names)
+    map (hookName path) (
+      lib.filter isSet (hooks path definitions (part: mayHaveHook part && setsHook part))
+    )
+  ) fileOptions;
+
+  # By their definitions, since the text of a hook often names a program, and nova-nix takes
+  # seconds for that or fails.
+  skippedHooks = lib.concatMap (
+    path:
+    let
+      definitions = lib.filter (
+        def:
+        lib.hasPrefix "${nix-win.home-manager}/" (toString def.file)
+        && !(lib.hasPrefix "${nix-win.home-manager}/modules/misc/xdg" (toString def.file))
+      ) (lib.getAttrFromPath path options).definitionsWithLocations;
+    in
+    map (hookName path) (hooks path definitions mayHaveHook)
   ) fileOptions;
 in
 {
@@ -149,9 +170,7 @@ in
     ) ownHooks;
 
     notes =
-      lib.mapAttrsToList (
-        name: _: "home.file.\"${name}\".onChange is Bash, so it doesn't run on Windows"
-      ) (lib.filterAttrs (_: file: file.onChange != "") files)
+      map (option: "${option} is Bash, so it doesn't run on Windows") skippedHooks
       ++ lib.mapAttrsToList (
         name: _: "home.file.\"${name}\".executable does nothing: a file on Windows runs by its extension"
       ) (lib.filterAttrs (_: file: file.executable == true) files);

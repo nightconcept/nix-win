@@ -32,6 +32,8 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
   other file as an error. Of nixpkgs' other formats, `ini`, `keyValue`, `gitIni`, `php`, `plist` and `systemd` are
   text; `lua`, `xml`, `hocon`, `hcl1`, `javaProperties`, `pythonVars`, `configobj`, `libconfig`, `nixConf`, `cdn` and
   `elixirConf` need a build. YAML is written with every text quoted, which reads the same in YAML 1.1 and 1.2.
+- **Bash is never evaluated.** An `onChange` of Home Manager is found by its definition, not its text: the text often
+  names a program, and nova-nix takes up to a minute for that or fails.
 - **Stale locks.** `flake.rs` compares flake.lock with flake.nix before the evaluation. A `follows` that an
   input's own flake may declare is checked after it, when that input is here.
 - **Output.** Everything is printed by `print_out` and `print_err` in `win-rebuild`'s `main.rs`, which take logins
