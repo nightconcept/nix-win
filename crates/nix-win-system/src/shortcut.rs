@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -15,6 +15,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, SHStrDupW, SLGP_RAWPATH, ShellLink}
 use windows::core::{HSTRING, Interface};
 
 use crate::Pc;
+use crate::files::missing_folders;
 use crate::setting::{Comparison, Kind, Outcome};
 use crate::win::Com;
 
@@ -82,8 +83,9 @@ pub struct ShortcutState {
     pub file: Option<Contents>,
     /// What it says, when it is a shortcut.
     pub link: Option<Link>,
-    /// Whether its folder isn't there either.
-    pub no_folder: bool,
+    /// The folders above it that aren't there, the topmost first. Undoing deletes them again once
+    /// they are empty.
+    pub missing_folders: Vec<PathBuf>,
 }
 
 /// Call a getter that fills a buffer with text.
@@ -94,11 +96,7 @@ fn text(get: impl FnOnce(&mut [u16]) -> windows::core::Result<()>) -> Result<Str
     Ok(String::from_utf16_lossy(&buffer[..end]))
 }
 
-/// Write a shortcut file, in place of one that is there.
 pub(crate) fn save(path: &Path, link: &Link) -> Result<()> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
     let _com = Com::start()?;
     // SAFETY: COM is ready, which `_com` holds, and every string outlives its call. The text in
     // `id` is allocated the way `PROPVARIANT` frees it.
@@ -125,7 +123,7 @@ pub(crate) fn save(path: &Path, link: &Link) -> Result<()> {
     Ok(())
 }
 
-fn load(path: &Path) -> Result<Link> {
+pub(crate) fn load(path: &Path) -> Result<Link> {
     let _com = Com::start()?;
     // SAFETY: COM is ready, which `_com` holds, and every buffer outlives its call. The ID is a
     // copy that is freed once it is read.
@@ -204,17 +202,16 @@ impl Kind for Shortcut {
         false
     }
 
-    fn read(&self, _: &Pc) -> Result<ShortcutState> {
-        let file = match std::fs::read(&self.path) {
-            Ok(bytes) => Some(Contents(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("read {}", self.path.display())),
+    fn read(&self, pc: &Pc) -> Result<ShortcutState> {
+        let file = pc.files.read(&self.path)?.map(Contents);
+        let link = match file {
+            Some(_) => pc.files.read_link(&self.path)?,
+            None => None,
         };
-        let link = file.as_ref().and_then(|_| load(&self.path).ok());
         Ok(ShortcutState {
             file,
             link,
-            no_folder: self.path.parent().is_some_and(|folder| !folder.exists()),
+            missing_folders: missing_folders(&*pc.files, &self.path)?,
         })
     }
 
@@ -239,46 +236,65 @@ impl Kind for Shortcut {
         Comparison::Differs(format!("{verb} the shortcut {}", self.path.display()))
     }
 
-    fn write(&self, _: &Pc, _: &ShortcutState) -> Result<Outcome> {
-        save(&self.path, &self.wanted())
-            .with_context(|| format!("write the shortcut {}", self.path.display()))?;
+    fn write(&self, pc: &Pc, _: &ShortcutState) -> Result<Outcome> {
+        pc.files.write_link(&self.path, &self.wanted())?;
         Ok(Outcome::changed())
     }
 
-    fn put_back(&self, _: &Pc, live: &ShortcutState, original: &ShortcutState) -> Result<Outcome> {
+    fn put_back(&self, pc: &Pc, _: &ShortcutState, original: &ShortcutState) -> Result<Outcome> {
         match &original.file {
-            Some(Contents(bytes)) => std::fs::write(&self.path, bytes)?,
-            None if live.file.is_some() => std::fs::remove_file(&self.path)?,
-            None => {}
+            Some(Contents(bytes)) => pc.files.write(&self.path, bytes)?,
+            None => pc.files.remove(&self.path)?,
         }
-        if original.no_folder
-            && let Some(folder) = self.path.parent()
-        {
-            remove_folder_if_empty(folder)?;
+        for folder in original.missing_folders.iter().rev() {
+            pc.files.remove_folder_if_empty(folder)?;
         }
         Ok(Outcome::changed())
-    }
-}
-
-pub(crate) fn remove_folder_if_empty(folder: &Path) -> Result<()> {
-    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
-    match std::fs::remove_dir(folder) {
-        Err(e) if !matches!(e.kind(), DirectoryNotEmpty | NotFound) => {
-            Err(e).with_context(|| format!("remove {}", folder.display()))
-        }
-        _ => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::LiveFiles;
     use crate::testing::FakePc;
+
+    fn pc_with_real_files() -> Pc {
+        Pc {
+            files: Box::new(LiveFiles),
+            ..FakePc::default().pc()
+        }
+    }
+
+    #[test]
+    fn a_shortcut_in_a_fake_pc_stays_there_and_leaves_no_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake = FakePc::default();
+        let real = pc_with_real_files();
+        let shortcut = Shortcut {
+            path: temp.path().join("a\\b\\c\\x.lnk"),
+            link: Link {
+                target: "C:\\x.exe".into(),
+                ..Link::default()
+            },
+        };
+        let before = fake.world().clone();
+        for pc in [fake.pc(), real] {
+            let original = shortcut.read(&pc).unwrap();
+            assert!(shortcut.apply(&pc).unwrap().changed);
+            assert!(!shortcut.apply(&pc).unwrap().changed);
+            assert_eq!(shortcut.path.exists(), fake.world().files.is_empty());
+            shortcut.undo(&pc, &original).unwrap();
+            assert_eq!(shortcut.read(&pc).unwrap(), original);
+            assert!(!temp.path().join("a").exists());
+        }
+        assert_eq!(*fake.world(), before);
+    }
 
     #[test]
     fn a_shortcut_carries_its_id_and_is_put_back_to_the_byte() {
         let temp = tempfile::tempdir().unwrap();
-        let pc = FakePc::default().pc();
+        let pc = pc_with_real_files();
         let program = temp.path().join("Caf\u{e9} & co.exe");
         std::fs::write(&program, "").unwrap();
         let mut shortcut = Shortcut {
@@ -291,7 +307,8 @@ mod tests {
             },
         };
         let absent = shortcut.read(&pc).unwrap();
-        assert!(absent.file.is_none() && absent.no_folder);
+        assert!(absent.file.is_none());
+        assert_eq!(absent.missing_folders, [temp.path().join("Menu")]);
         assert!(shortcut.apply(&pc).unwrap().changed);
         assert!(!shortcut.apply(&pc).unwrap().changed);
         let first = shortcut.read(&pc).unwrap();
@@ -318,7 +335,7 @@ mod tests {
     #[test]
     fn a_file_that_is_no_shortcut_is_replaced_and_put_back() {
         let temp = tempfile::tempdir().unwrap();
-        let pc = FakePc::default().pc();
+        let pc = pc_with_real_files();
         let path = temp.path().join("App.lnk");
         std::fs::write(&path, "not a link").unwrap();
         let shortcut = Shortcut {

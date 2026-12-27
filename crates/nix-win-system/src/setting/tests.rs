@@ -190,7 +190,7 @@ fn a_plan_entry_becomes_a_setting_and_back() {
 #[test]
 fn the_administrators_part_is_split_off() {
     let parts = |kind, value| -> Vec<(String, bool)> {
-        let parts = setting(kind, value).parts().unwrap();
+        let parts = setting(kind, value).parts(&FakePc::default().pc()).unwrap();
         parts
             .iter()
             .map(|p| (p.target(), p.needs_admin()))
@@ -198,7 +198,7 @@ fn the_administrators_part_is_split_off() {
     };
     let app = parts("removeApp", json!({ "name": "A.B" }));
     assert_eq!(app.iter().map(|p| p.1).collect::<Vec<_>>(), [false, true]);
-    let taskbar = parts("taskbar", json!({ "folder": "C:\\t", "pins": [] }));
+    let taskbar = parts("taskbar", json!({ "pins": [] }));
     assert_eq!(
         taskbar.iter().map(|p| p.1).collect::<Vec<_>>(),
         [false, true, true]

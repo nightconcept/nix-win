@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::explorer::{Restart, restart_around, restart_explorer};
+use crate::files::{Files, missing_folders};
 use crate::registry::{Data, Key, RawValue, RegistryValue};
 use crate::setting::{Comparison, Kind, Outcome};
-use crate::shortcut::{Contents, Link, remove_folder_if_empty, save};
+use crate::shortcut::{Contents, Link};
 
 const POLICY: &str = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer";
 const TASKBAND: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
@@ -67,16 +68,18 @@ impl From<Pin> for PinForm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Taskbar {
-    /// A folder for the layout file and the shortcuts, used for nothing else.
-    pub folder: PathBuf,
     pub pins: Vec<Pin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskbarState {
-    /// The layout file and the shortcuts, by their path below the folder.
+    /// Where nix-win keeps the layout file and the shortcuts.
+    pub folder: PathBuf,
+    /// Both, by their path below the folder.
     pub files: BTreeMap<PathBuf, Contents>,
+    /// The folders for them that aren't there, the topmost first.
+    pub missing_folders: Vec<PathBuf>,
     /// The values of the `Taskband` key, where Explorer keeps the pins, and of its subkeys.
     pub taskband: Vec<BandValue>,
     /// The pinned shortcuts, by their path below `User Pinned`.
@@ -123,57 +126,44 @@ fn expand(text: &str) -> Result<String> {
     Ok(out)
 }
 
-fn walk(root: &Path, below: &Path, files: &mut BTreeMap<PathBuf, Contents>) -> Result<()> {
-    let folder = root.join(below);
-    let entries = match std::fs::read_dir(&folder) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", folder.display())),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = below.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            walk(root, &path, files)?;
-        } else {
-            let bytes = std::fs::read(entry.path())
-                .with_context(|| format!("read {}", entry.path().display()))?;
-            files.insert(path, Contents(bytes));
+/// The files in some folders below `root`, by their path below it.
+fn files_in(
+    files: &dyn Files,
+    root: &Path,
+    folders: &[&str],
+) -> Result<BTreeMap<PathBuf, Contents>> {
+    let mut found = BTreeMap::new();
+    for folder in folders {
+        for (path, bytes) in files.list(&root.join(folder))? {
+            found.insert(Path::new(folder).join(path), Contents(bytes));
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 /// Make the files below `root` those of `wanted` instead of those of `live`.
 fn put_files(
+    files: &dyn Files,
     root: &Path,
     live: &BTreeMap<PathBuf, Contents>,
     wanted: &BTreeMap<PathBuf, Contents>,
 ) -> Result<()> {
     for path in live.keys().filter(|path| !wanted.contains_key(*path)) {
-        let file = root.join(path);
-        std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))?;
+        files.remove(&root.join(path))?;
         for folder in path
             .ancestors()
             .skip(1)
             .filter(|f| f.components().count() > 1)
         {
-            remove_folder_if_empty(&root.join(folder))?;
+            files.remove_folder_if_empty(&root.join(folder))?;
         }
     }
     for (path, contents) in wanted {
         if live.get(path) != Some(contents) {
-            write(&root.join(path), &contents.0)?;
+            files.write(&root.join(path), &contents.0)?;
         }
     }
     Ok(())
-}
-
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
 fn read_taskband(pc: &Pc) -> Result<Vec<BandValue>> {
@@ -216,22 +206,18 @@ fn put_taskband(pc: &Pc, live: &[BandValue], wanted: &[BandValue]) -> Result<()>
 }
 
 impl Taskbar {
-    fn layout(&self) -> PathBuf {
-        self.folder.join(LAYOUT)
-    }
-
     /// The registry values that make Windows read the layout file. On Windows 11 they lock neither
     /// Start nor the taskbar: pins can still be added, removed and moved by hand.
-    pub fn policy(&self) -> Result<[RegistryValue; 2]> {
-        let layout = self.layout().display().to_string();
+    pub fn policy(pc: &Pc) -> Result<[RegistryValue; 2]> {
+        let layout = pc.folders.taskbar.join(LAYOUT).display().to_string();
         Ok([
             RegistryValue::new(POLICY, "StartLayoutFile", Data::ExpandString(layout))?,
             RegistryValue::new(POLICY, "LockedStartLayout", Data::Dword(1))?,
         ])
     }
 
-    fn policy_is_on(&self, pc: &Pc) -> Result<bool> {
-        for value in self.policy()? {
+    fn policy_is_on(pc: &Pc) -> Result<bool> {
+        for value in Self::policy(pc)? {
             if value.compare(&value.read(pc)?) != Comparison::Same {
                 return Ok(false);
             }
@@ -240,8 +226,8 @@ impl Taskbar {
     }
 
     /// Restart Explorer so that it reads a changed layout. Gives why that still waits, if it does.
-    pub fn restart(&self, pc: &Pc) -> Result<Option<String>> {
-        if !self.policy_is_on(pc)? {
+    pub fn restart(pc: &Pc) -> Result<Option<String>> {
+        if !Self::policy_is_on(pc)? {
             return Ok(Some(
                 "the taskbar pins wait for the Start Layout policy, which isn't set".into(),
             ));
@@ -249,8 +235,9 @@ impl Taskbar {
         Ok(restart_explorer(pc)?.pending())
     }
 
-    /// The layout file. A shortcut path keeps its `%APPDATA%`, which Windows fills in.
-    pub fn render(&self) -> String {
+    /// The layout file, for shortcuts below `folder`. The path of a shortcut that isn't ours keeps
+    /// its `%APPDATA%`, which Windows fills in.
+    pub fn render(&self, folder: &Path) -> String {
         let mut pins = String::new();
         if self.pins.is_empty() {
             pins.push_str(
@@ -261,7 +248,7 @@ impl Taskbar {
             let (attribute, value) = match link_for(target) {
                 Some(link) => (
                     "DesktopApp DesktopApplicationLinkPath",
-                    self.folder.join(link).display().to_string(),
+                    folder.join(link).display().to_string(),
                 ),
                 None if is_path(target, ".lnk") => {
                     ("DesktopApp DesktopApplicationLinkPath", target.clone())
@@ -303,9 +290,6 @@ impl Kind for Taskbar {
     }
 
     fn validate(&self) -> Result<()> {
-        if !self.folder.is_absolute() {
-            bail!("the taskbar needs the full path of a folder for its files");
-        }
         let mut seen: Vec<String> = Vec::new();
         for Pin { target, .. } in &self.pins {
             let bad = |c: char| c.is_control() || matches!(c, '"' | '<' | '>');
@@ -342,28 +326,22 @@ impl Kind for Taskbar {
     }
 
     fn read(&self, pc: &Pc) -> Result<TaskbarState> {
-        let mut files = BTreeMap::new();
-        walk(&self.folder, Path::new(LINKS), &mut files)?;
-        match std::fs::read(self.layout()) {
-            Ok(bytes) => {
-                files.insert(PathBuf::from(LAYOUT), Contents(bytes));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).context("read the taskbar layout"),
-        }
-        let mut pinned = BTreeMap::new();
-        for folder in PINNED {
-            walk(&pc.folders.pinned, Path::new(folder), &mut pinned)?;
+        let folder = &pc.folders.taskbar;
+        let mut files = files_in(&*pc.files, folder, &[LINKS])?;
+        if let Some(layout) = pc.files.read(&folder.join(LAYOUT))? {
+            files.insert(LAYOUT.into(), Contents(layout));
         }
         Ok(TaskbarState {
+            folder: folder.clone(),
             files,
+            missing_folders: missing_folders(&*pc.files, &folder.join(LAYOUT))?,
             taskband: read_taskband(pc)?,
-            pinned,
+            pinned: files_in(&*pc.files, &pc.folders.pinned, &PINNED)?,
         })
     }
 
     fn compare(&self, live: &TaskbarState) -> Comparison {
-        let layout = Contents(self.render().into_bytes());
+        let layout = Contents(self.render(&live.folder).into_bytes());
         let mut links = self.pins.iter().filter_map(|pin| link_for(&pin.target));
         if live.files.get(Path::new(LAYOUT)) == Some(&layout)
             && links.all(|link| live.files.contains_key(&link))
@@ -379,7 +357,8 @@ impl Kind for Taskbar {
         Comparison::Differs(format!("pin {names} to the taskbar"))
     }
 
-    fn write(&self, _: &Pc, live: &TaskbarState) -> Result<Outcome> {
+    fn write(&self, pc: &Pc, live: &TaskbarState) -> Result<Outcome> {
+        let (files, root) = (&*pc.files, &pc.folders.taskbar);
         let mut wanted = Vec::new();
         for Pin { target, .. } in &self.pins {
             let Some(link) = link_for(target) else {
@@ -387,7 +366,7 @@ impl Kind for Taskbar {
             };
             let program = expand(target)?;
             let folder = Path::new(&program).parent();
-            if !Path::new(&program).is_file() {
+            if !files.is_file(Path::new(&program))? {
                 bail!("the taskbar pin {program} isn't there");
             }
             wanted.push((
@@ -400,13 +379,13 @@ impl Kind for Taskbar {
             ));
         }
         for (link, says) in &wanted {
-            save(&self.folder.join(link), says)?;
+            files.write_link(&root.join(link), says)?;
         }
         let old = live.files.keys().filter(|path| path.starts_with(LINKS));
         for link in old.filter(|path| !wanted.iter().any(|(link, _)| link == *path)) {
-            std::fs::remove_file(self.folder.join(link))?;
+            files.remove(&root.join(link))?;
         }
-        write(&self.layout(), self.render().as_bytes())?;
+        files.write(&root.join(LAYOUT), self.render(root).as_bytes())?;
         Ok(Outcome {
             restart_explorer: true,
             ..Outcome::changed()
@@ -414,7 +393,7 @@ impl Kind for Taskbar {
     }
 
     fn put_back(&self, pc: &Pc, live: &TaskbarState, original: &TaskbarState) -> Result<Outcome> {
-        if self.policy_is_on(pc)? && !original.files.contains_key(Path::new(LAYOUT)) {
+        if Self::policy_is_on(pc)? && !original.files.contains_key(Path::new(LAYOUT)) {
             return Ok(Outcome {
                 pending: Some("the Start Layout policy still names the taskbar's layout".into()),
                 ..Outcome::default()
@@ -424,7 +403,8 @@ impl Kind for Taskbar {
             // While it runs, Explorer would write its own pins over these.
             let restarted = restart_around(pc, || {
                 put_taskband(pc, &live.taskband, &original.taskband)?;
-                put_files(&pc.folders.pinned, &live.pinned, &original.pinned)
+                let root = &pc.folders.pinned;
+                put_files(&*pc.files, root, &live.pinned, &original.pinned)
             })?;
             if restarted != Restart::Done {
                 return Ok(Outcome {
@@ -433,9 +413,12 @@ impl Kind for Taskbar {
                 });
             }
         }
-        put_files(&self.folder, &live.files, &original.files)?;
-        remove_folder_if_empty(&self.folder.join(LINKS))?;
-        remove_folder_if_empty(&self.folder)?;
+        let folder = &pc.folders.taskbar;
+        put_files(&*pc.files, folder, &live.files, &original.files)?;
+        pc.files.remove_folder_if_empty(&folder.join(LINKS))?;
+        for folder in original.missing_folders.iter().rev() {
+            pc.files.remove_folder_if_empty(folder)?;
+        }
         Ok(Outcome::changed())
     }
 }
@@ -446,9 +429,8 @@ mod tests {
     use crate::explorer::Shell;
     use crate::testing::FakePc;
 
-    fn taskbar(folder: &Path, pins: &[&str]) -> Taskbar {
+    fn taskbar(pins: &[&str]) -> Taskbar {
         Taskbar {
-            folder: folder.into(),
             pins: pins
                 .iter()
                 .map(|target| Pin {
@@ -462,7 +444,7 @@ mod tests {
     #[test]
     fn the_layout_lists_the_pins_in_order() {
         let read: Taskbar = serde_json::from_str(
-            r#"{ "folder": "C:\\t", "pins": [
+            r#"{ "pins": [
                 "308046B0AF4A39CB",
                 { "target": "%APPDATA%\\A & B.lnk", "generation": 3 },
                 "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
@@ -470,7 +452,7 @@ mod tests {
         )
         .unwrap();
         read.validate().unwrap();
-        let layout = read.render();
+        let layout = read.render(Path::new("C:\\t"));
         let pins: Vec<&str> = layout
             .lines()
             .map(str::trim)
@@ -485,11 +467,8 @@ mod tests {
                 "<taskbar:DesktopApp DesktopApplicationLinkPath=\"C:\\t\\links\\tool.lnk\" PinGeneration=\"1\"/>",
             ]
         );
-        assert!(
-            taskbar(Path::new("C:\\t"), &[])
-                .render()
-                .contains("#leaveempty")
-        );
+        let none = taskbar(&[]).render(Path::new("C:\\t"));
+        assert!(none.contains("#leaveempty"));
     }
 
     #[test]
@@ -503,10 +482,7 @@ mod tests {
             &["MSEdge", "msedge"],
             &["C:\\a\\t.exe", "C:\\b\\T.exe"],
         ] {
-            assert!(
-                taskbar(Path::new("C:\\t"), pins).validate().is_err(),
-                "{pins:?}"
-            );
+            assert!(taskbar(pins).validate().is_err(), "{pins:?}");
         }
     }
 
@@ -517,8 +493,8 @@ mod tests {
             .unwrap();
     }
 
-    fn set_policy(pc: &Pc, taskbar: &Taskbar) -> Vec<(RegistryValue, crate::ValueState)> {
-        let values = taskbar.policy().unwrap();
+    fn set_policy(pc: &Pc) -> Vec<(RegistryValue, crate::ValueState)> {
+        let values = Taskbar::policy(pc).unwrap();
         let originals = values
             .iter()
             .map(|value| (value.clone(), value.read(pc).unwrap()))
@@ -531,16 +507,14 @@ mod tests {
 
     #[test]
     fn the_recorded_taskbar_comes_back() {
-        let temp = tempfile::tempdir().unwrap();
-        let folder = temp.path().join("nix-win").join("taskbar");
-        let pinned = temp.path().join("User Pinned");
-        let tool = temp.path().join("tool.exe");
-        write(&tool, b"").unwrap();
-        write(&pinned.join("TaskBar\\Firefox.lnk"), b"ff").unwrap();
-        write(&pinned.join("ImplicitAppShortcuts\\abc\\Arke.lnk"), b"arke").unwrap();
         let fake = FakePc::default();
-        let mut pc = fake.pc();
-        pc.folders.pinned = pinned.clone();
+        let pc = fake.pc();
+        let (folder, pinned) = (&pc.folders.taskbar, &pc.folders.pinned);
+        let tool = Path::new("C:\\tool.exe");
+        let write = |path: &Path, bytes: &[u8]| pc.files.write(path, bytes).unwrap();
+        write(tool, b"");
+        write(&pinned.join("TaskBar\\Firefox.lnk"), b"ff");
+        write(&pinned.join("ImplicitAppShortcuts\\abc\\Arke.lnk"), b"arke");
         band(&pc, "", "Favorites", &[1, 2]);
         band(&pc, "\\AuxilliaryPins", "MailPin", &[1]);
         fake.world().shell = Shell {
@@ -548,7 +522,7 @@ mod tests {
             folder_windows: 0,
         };
 
-        let wanted = taskbar(&folder, &["308046B0AF4A39CB", tool.to_str().unwrap()]);
+        let wanted = taskbar(&["308046B0AF4A39CB", "C:\\tool.exe"]);
         let original = wanted.read(&pc).unwrap();
         let recorded = serde_json::to_string(&original).unwrap();
         let original: TaskbarState = serde_json::from_str(&recorded).unwrap();
@@ -556,22 +530,24 @@ mod tests {
 
         assert!(wanted.apply(&pc).unwrap().restart_explorer);
         assert!(!wanted.apply(&pc).unwrap().changed);
-        assert!(folder.join("links\\tool.lnk").is_file());
-        assert!(wanted.restart(&pc).unwrap().unwrap().contains("policy"));
+        assert!(pc.files.is_file(&folder.join("links\\tool.lnk")).unwrap());
+        assert!(Taskbar::restart(&pc).unwrap().unwrap().contains("policy"));
         assert!(fake.calls().is_empty());
-        let policy = set_policy(&pc, &wanted);
-        assert_eq!(wanted.restart(&pc).unwrap(), None);
+        let policy = set_policy(&pc);
+        assert_eq!(Taskbar::restart(&pc).unwrap(), None);
         assert_eq!(fake.calls(), ["exit", "start"]);
 
         // What Explorer does with the layout.
         band(&pc, "", "Favorites", &[3, 4]);
         band(&pc, "", "EnterprisePinData", &[5]);
-        write(&pinned.join("TaskBar\\new\\tool.lnk"), b"t").unwrap();
-        std::fs::remove_file(pinned.join("TaskBar\\Firefox.lnk")).unwrap();
+        write(&pinned.join("TaskBar\\new\\tool.lnk"), b"t");
+        pc.files
+            .remove(&pinned.join("TaskBar\\Firefox.lnk"))
+            .unwrap();
 
-        let fewer = taskbar(&folder, &["308046B0AF4A39CB"]);
+        let fewer = taskbar(&["308046B0AF4A39CB"]);
         assert!(fewer.apply(&pc).unwrap().changed);
-        assert!(!folder.join("links\\tool.lnk").exists());
+        assert!(!pc.files.is_file(&folder.join("links\\tool.lnk")).unwrap());
 
         let waits = fewer.undo(&pc, &original).unwrap();
         assert!(waits.pending.unwrap().contains("policy") && !waits.changed);
@@ -581,35 +557,30 @@ mod tests {
         fake.world().shell.folder_windows = 2;
         let waits = fewer.undo(&pc, &original).unwrap();
         assert!(waits.pending.unwrap().contains("2 File Explorer windows"));
-        assert!(folder.join(LAYOUT).is_file());
+        assert!(pc.files.is_file(&folder.join(LAYOUT)).unwrap());
 
         fake.world().shell.folder_windows = 0;
         let done = fewer.undo(&pc, &original).unwrap();
         assert!(done.changed && done.pending.is_none());
         assert_eq!(fewer.read(&pc).unwrap(), original);
-        assert!(!folder.exists());
-        assert!(!pinned.join("TaskBar\\new").exists());
         assert_eq!(*fake.world(), world);
         assert_eq!(fake.calls(), ["exit", "start", "exit", "start"]);
     }
 
     #[test]
     fn a_layout_that_was_edited_is_written_again() {
-        let temp = tempfile::tempdir().unwrap();
         let pc = FakePc::default().pc();
-        let wanted = taskbar(temp.path(), &["MSEdge"]);
+        let wanted = taskbar(&["MSEdge"]);
         wanted.apply(&pc).unwrap();
-        write(&wanted.layout(), b"edited").unwrap();
+        let layout = pc.folders.taskbar.join(LAYOUT);
+        pc.files.write(&layout, b"edited").unwrap();
         assert!(wanted.apply(&pc).unwrap().changed);
     }
 
     #[test]
     fn a_pinned_program_that_is_missing_changes_nothing() {
-        let temp = tempfile::tempdir().unwrap();
-        let pc = FakePc::default().pc();
-        let gone = temp.path().join("gone.exe");
-        let wanted = taskbar(&temp.path().join("t"), &[gone.to_str().unwrap()]);
-        assert!(wanted.apply(&pc).is_err());
-        assert!(!temp.path().join("t").exists());
+        let fake = FakePc::default();
+        assert!(taskbar(&["C:\\gone.exe"]).apply(&fake.pc()).is_err());
+        assert_eq!(*fake.world(), Default::default());
     }
 }

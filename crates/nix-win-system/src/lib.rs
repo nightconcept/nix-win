@@ -15,6 +15,7 @@ mod environment;
 mod explorer;
 mod feature;
 mod file_manager;
+mod files;
 mod hibernate;
 mod registry;
 mod script;
@@ -36,6 +37,7 @@ pub use environment::{Announcer, LiveAnnouncer, MachinePathEntry, MachineVariabl
 pub use explorer::{Explorer, LiveExplorer, Restart, Shell, restart_explorer};
 pub use feature::{Features, LiveFeatures, OptionalFeature};
 pub use file_manager::FileManager;
+pub use files::{Files, LiveFiles};
 pub use hibernate::{Hibernate, LivePower, Power};
 pub use pc::{Folders, Pc};
 pub use registry::{

@@ -200,12 +200,12 @@ settings! {
 impl Setting {
     /// The setting with the parts that need an administrator split off, in the order to apply them.
     /// A removed Store app is also taken from new users, and the taskbar needs its policy.
-    pub fn parts(self) -> Result<Vec<Setting>> {
+    pub fn parts(self, pc: &Pc) -> Result<Vec<Setting>> {
         let split = match &self {
             Setting::RemoveApp(app) => vec![Setting::DeprovisionApp(DeprovisionApp {
                 name: app.name.clone(),
             })],
-            Setting::Taskbar(taskbar) => taskbar.policy()?.map(Setting::Registry).into(),
+            Setting::Taskbar(_) => Taskbar::policy(pc)?.map(Setting::Registry).into(),
             _ => Vec::new(),
         };
         Ok(std::iter::once(self).chain(split).collect())

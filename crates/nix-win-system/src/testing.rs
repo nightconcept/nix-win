@@ -1,6 +1,7 @@
 //! A PC in memory, for tests that must not touch the real one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -10,11 +11,13 @@ use crate::app::Apps;
 use crate::environment::Announcer;
 use crate::explorer::{Explorer, Shell};
 use crate::feature::Features;
+use crate::files::Files;
 use crate::hibernate::Power;
 use crate::pc::Folders;
 use crate::registry::{Key, Listing, RawValue, Registry};
 use crate::script::{ScriptRun, Scripts};
 use crate::service::{Services, StartType};
+use crate::shortcut::Link;
 use crate::task::{FoundTask, Tasks};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +32,11 @@ pub struct FakeService {
 pub struct World {
     /// Keys and value names in lower case. The names as written are kept beside the data.
     pub registry: BTreeMap<String, BTreeMap<String, (String, RawValue)>>,
+    /// Full paths in lower case. The paths as written are kept beside the bytes. A shortcut is its
+    /// [`Link`] as JSON.
+    pub files: BTreeMap<String, (PathBuf, Vec<u8>)>,
+    /// Drives are always there and not listed.
+    pub folders: BTreeSet<String>,
     /// The other names are in lower case too.
     pub services: BTreeMap<String, FakeService>,
     pub features: BTreeMap<String, bool>,
@@ -56,6 +64,7 @@ impl FakePc {
     pub fn pc(&self) -> Pc {
         Pc {
             registry: Box::new(self.clone()),
+            files: Box::new(self.clone()),
             services: Box::new(self.clone()),
             features: Box::new(self.clone()),
             tasks: Box::new(self.clone()),
@@ -64,7 +73,12 @@ impl FakePc {
             explorer: Box::new(self.clone()),
             scripts: Box::new(self.clone()),
             announcer: Box::new(self.clone()),
-            folders: Folders::default(),
+            folders: Folders {
+                startup: "C:\\Users\\Fake\\Startup".into(),
+                common_startup: "C:\\ProgramData\\Startup".into(),
+                pinned: "C:\\Users\\Fake\\User Pinned".into(),
+                taskbar: "C:\\Users\\Fake\\Local\\nix-win\\taskbar".into(),
+            },
             user_sid: "S-1-5-21-1-2-3-1001".into(),
         }
     }
@@ -135,6 +149,81 @@ impl Registry for FakePc {
                 .map(str::to_string)
                 .collect(),
         }))
+    }
+}
+
+fn path_id(path: &Path) -> String {
+    path.display().to_string().to_lowercase()
+}
+
+impl FakePc {
+    /// Make a folder and those above it.
+    pub fn add_folder(&self, path: impl AsRef<Path>) {
+        let mut world = self.world();
+        let above = path.as_ref().ancestors();
+        for folder in above.filter(|folder| folder.parent().is_some()) {
+            world.folders.insert(path_id(folder));
+        }
+    }
+}
+
+impl Files for FakePc {
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let world = self.world();
+        Ok(world
+            .files
+            .get(&path_id(path))
+            .map(|(_, bytes)| bytes.clone()))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.add_folder(path.parent().context("not a file")?);
+        let file = (path.to_path_buf(), bytes.to_vec());
+        self.world().files.insert(path_id(path), file);
+        Ok(())
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        self.world().files.remove(&path_id(path));
+        Ok(())
+    }
+
+    fn is_file(&self, path: &Path) -> Result<bool> {
+        Ok(self.world().files.contains_key(&path_id(path)))
+    }
+
+    fn is_folder(&self, path: &Path) -> Result<bool> {
+        Ok(path.parent().is_none() || self.world().folders.contains(&path_id(path)))
+    }
+
+    fn list(&self, folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let below = format!("{}\\", path_id(folder));
+        let depth = folder.components().count();
+        let world = self.world();
+        let inside = world.files.iter().filter(|(id, _)| id.starts_with(&below));
+        Ok(inside
+            .map(|(_, (path, bytes))| (path.components().skip(depth).collect(), bytes.clone()))
+            .collect())
+    }
+
+    fn remove_folder_if_empty(&self, folder: &Path) -> Result<()> {
+        let mut world = self.world();
+        let below = format!("{}\\", path_id(folder));
+        let used = world.files.keys().any(|file| file.starts_with(&below))
+            || world.folders.iter().any(|f| f.starts_with(&below));
+        if !used {
+            world.folders.remove(&path_id(folder));
+        }
+        Ok(())
+    }
+
+    fn read_link(&self, path: &Path) -> Result<Option<Link>> {
+        let bytes = Files::read(self, path)?.unwrap_or_default();
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+
+    fn write_link(&self, path: &Path, link: &Link) -> Result<()> {
+        self.write(path, &serde_json::to_vec(link)?)
     }
 }
 

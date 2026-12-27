@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonStartup, FOLDERID_RoamingAppData, FOLDERID_Startup, KF_FLAG_DEFAULT,
-    SHGetKnownFolderPath,
+    FOLDERID_CommonStartup, FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_Startup,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::core::GUID;
 
@@ -14,6 +14,7 @@ use crate::app::{Apps, LiveApps};
 use crate::environment::{Announcer, LiveAnnouncer};
 use crate::explorer::{Explorer, LiveExplorer};
 use crate::feature::{Features, LiveFeatures};
+use crate::files::{Files, LiveFiles};
 use crate::hibernate::{LivePower, Power};
 use crate::registry::{LiveRegistry, Registry};
 use crate::script::{LiveScripts, Scripts};
@@ -25,6 +26,7 @@ use crate::win::own_sid;
 /// Everything a setting may read or change.
 pub struct Pc {
     pub registry: Box<dyn Registry>,
+    pub files: Box<dyn Files>,
     pub services: Box<dyn Services>,
     pub features: Box<dyn Features>,
     pub tasks: Box<dyn Tasks>,
@@ -38,7 +40,7 @@ pub struct Pc {
     pub user_sid: String,
 }
 
-/// Where Windows keeps shortcuts for the user.
+/// The folders of the user that settings read or change.
 #[derive(Debug, Clone, Default)]
 pub struct Folders {
     pub startup: PathBuf,
@@ -46,6 +48,10 @@ pub struct Folders {
     pub common_startup: PathBuf,
     /// `User Pinned`, with the shortcuts of the taskbar's pins.
     pub pinned: PathBuf,
+    /// Where nix-win keeps the taskbar's layout file and shortcuts, and nothing else. It is no
+    /// part of the setting: one that a config could move would leave files where undoing doesn't
+    /// look.
+    pub taskbar: PathBuf,
 }
 
 fn known_folder(id: &GUID) -> Result<PathBuf> {
@@ -66,6 +72,7 @@ impl Folders {
             common_startup: known_folder(&FOLDERID_CommonStartup)?,
             pinned: known_folder(&FOLDERID_RoamingAppData)?
                 .join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned"),
+            taskbar: known_folder(&FOLDERID_LocalAppData)?.join("nix-win\\taskbar"),
         })
     }
 }
@@ -79,6 +86,7 @@ impl Pc {
         let tools = Tools::default;
         Ok(Self {
             registry: Box::new(LiveRegistry::new()),
+            files: Box::new(LiveFiles),
             services: Box::new(LiveServices::default()),
             features: Box::new(LiveFeatures::new(tools())),
             tasks: Box::new(LiveTasks),

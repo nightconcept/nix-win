@@ -186,7 +186,7 @@ const STARTUP_OFF: &[(&str, &str)] = &[
 
 const ARKE_LINK: &str = "Microsoft\\Windows\\Start Menu\\Programs\\Yuki Apps\\Arke.lnk";
 
-fn settings(profile: &str, roaming: &str) -> Vec<Setting> {
+fn settings(pc: &Pc, profile: &str, roaming: &str) -> Vec<Setting> {
     let apps = format!("{profile}\\.yuki\\apps\\arke\\current");
     let arke = format!("{apps}\\arke.exe");
     let mut wanted: Vec<(&str, Value)> = Vec::new();
@@ -237,7 +237,7 @@ fn settings(profile: &str, roaming: &str) -> Vec<Setting> {
         .map(|(kind, value)| {
             serde_json::from_value::<Setting>(json!({ "kind": kind, "value": value })).unwrap()
         })
-        .flat_map(|setting| setting.parts().unwrap())
+        .flat_map(|setting| setting.parts(pc).unwrap())
         .collect()
 }
 
@@ -253,11 +253,12 @@ fn pin_lines(layout: &str) -> Vec<&str> {
 fn this_pc_already_has_what_yuki_applied() {
     let profile = std::env::var("USERPROFILE").unwrap();
     let roaming = std::env::var("APPDATA").unwrap();
-    let pc = Pc::live().unwrap();
+    let mut pc = Pc::live().unwrap();
+    pc.folders.taskbar = Path::new(&profile).join(".yuki\\taskbar");
     let mut differences: BTreeMap<String, String> = BTreeMap::new();
     let mut unreadable = Vec::new();
     let mut total = 0;
-    for setting in settings(&profile, &roaming) {
+    for setting in settings(&pc, &profile, &roaming) {
         setting.validate().unwrap();
         total += 1;
         match setting.read(&pc).and_then(|live| setting.compare(&live)) {
@@ -273,9 +274,8 @@ fn this_pc_already_has_what_yuki_applied() {
     }
 
     // The path of the layout file and its first comment are Yuki's own, so only the pins compare.
-    let folder = Path::new(&profile).join(".yuki\\taskbar");
+    let folder = &pc.folders.taskbar;
     let taskbar = Taskbar {
-        folder: folder.clone(),
         pins: vec![
             Pin {
                 target: "308046B0AF4A39CB".into(),
@@ -289,10 +289,10 @@ fn this_pc_already_has_what_yuki_applied() {
     };
     let layout = std::fs::read_to_string(folder.join("LayoutModification.xml")).unwrap();
     total += 1;
-    if pin_lines(&layout) != pin_lines(&taskbar.render()) {
+    if pin_lines(&layout) != pin_lines(&taskbar.render(folder)) {
         differences.insert("the taskbar pins".into(), "the layout names others".into());
     }
-    for value in taskbar.policy().unwrap() {
+    for value in Taskbar::policy(&pc).unwrap() {
         let setting = Setting::Registry(value);
         total += 1;
         match setting.compare(&setting.read(&pc).unwrap()).unwrap() {

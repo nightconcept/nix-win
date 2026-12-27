@@ -158,7 +158,7 @@ impl Kind for Startup {
         let registry = &*pc.registry;
         let exists = match (self.from.run_key(), self.folder(pc)) {
             (Some(key), _) => registry.get(&Key::parse(key)?, &self.name)?.is_some(),
-            (None, Some(folder)) => folder.join(&self.name).exists(),
+            (None, Some(folder)) => pc.files.is_file(&folder.join(&self.name))?,
             (None, None) => false,
         };
         let run = match self.run_value()? {
@@ -329,10 +329,9 @@ mod tests {
 
     #[test]
     fn a_file_in_the_startup_folder_counts_as_an_entry() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("App.lnk"), "").unwrap();
-        let mut pc = FakePc::default().pc();
-        pc.folders.startup = temp.path().to_path_buf();
+        let pc = FakePc::default().pc();
+        let file = pc.folders.startup.join("App.lnk");
+        pc.files.write(&file, b"").unwrap();
         let entry = off("App.lnk", StartupSource::Folder);
         let live = entry.read(&pc).unwrap();
         assert!(live.exists && entry.remark(&live).is_none());

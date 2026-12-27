@@ -109,7 +109,7 @@ impl Kind for FileManager {
 
     fn write(&self, pc: &Pc, _: &Vec<ValueState>) -> Result<Outcome> {
         let program = self.program();
-        if !Path::new(&program).is_file() {
+        if !pc.files.is_file(Path::new(&program))? {
             bail!("{program} isn't there, so folders keep opening as they do now");
         }
         for value in self.values()? {
@@ -205,17 +205,15 @@ mod tests {
 
     #[test]
     fn folders_go_back_to_explorer() {
-        let temp = tempfile::tempdir().unwrap();
-        let program = temp.path().join("arke.exe");
         let fake = FakePc::default();
         let pc = fake.pc();
         let manager = FileManager {
-            program: program.display().to_string(),
+            program: "C:\\Arke\\arke.exe".into(),
         };
         let original = manager.read(&pc).unwrap();
         assert!(manager.apply(&pc).is_err(), "the program isn't there yet");
         assert!(fake.world().registry.is_empty());
-        std::fs::write(&program, "").unwrap();
+        pc.files.write(Path::new(&manager.program), b"").unwrap();
         assert!(manager.apply(&pc).unwrap().changed);
         assert!(!manager.apply(&pc).unwrap().changed);
         manager.undo(&pc, &original).unwrap();
