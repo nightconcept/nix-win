@@ -268,7 +268,10 @@ impl<'a> Packages<'a> {
     }
 
     fn winget(&self) -> Winget<'_> {
+        let scoop = self.setup().ok();
+        let folders = scoop.iter().flat_map(|setup| [&setup.root, &setup.global]);
         Winget {
+            scoop_apps: folders.map(|folder| folder.join("apps")).collect(),
             runner: self.runner,
             program: WINGET.into(),
             scratch: self.scratch.clone(),

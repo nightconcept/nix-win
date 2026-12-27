@@ -470,6 +470,7 @@ mod tests {
         fs::write(folder.join("token"), "fake-token\r\n").unwrap();
         let setup = Setup {
             root: folder.join("scoop"),
+            global: folder.join("global"),
             config: folder.join("config.json"),
             cache: folder.join("cache"),
             powershell: "pwsh.exe".into(),

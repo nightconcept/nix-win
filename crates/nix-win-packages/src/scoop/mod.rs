@@ -268,6 +268,8 @@ impl PrivateHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setup {
     pub root: PathBuf,
+    /// Where apps for all users are, which nix-win leaves alone. It may not exist.
+    pub global: PathBuf,
     /// Scoop's `config.json`; it may not exist.
     pub config: PathBuf,
     /// Where Scoop keeps its downloads.
@@ -311,9 +313,18 @@ impl Setup {
                 _ => root.join("cache"),
             },
         };
+        let global = match var("SCOOP_GLOBAL") {
+            Some(global) => global.into(),
+            None => match config::read(&config)?.get("global_path") {
+                Some(serde_json::Value::String(global)) => global.into(),
+                _ => PathBuf::from(var("ProgramData").unwrap_or(r"C:\ProgramData".into()))
+                    .join("scoop"),
+            },
+        };
         Ok(Self {
             config,
             cache,
+            global,
             root,
             powershell: "pwsh.exe".into(),
             git: "git.exe".into(),

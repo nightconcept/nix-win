@@ -459,6 +459,7 @@ impl Sandbox {
         let text = |name: &str| self.path(name).to_string_lossy().into_owned();
         Setup {
             root: self.root(),
+            global: self.path("global"),
             config: self.path("config/scoop/config.json"),
             cache: self.path("cache"),
             powershell: "pwsh.exe".into(),

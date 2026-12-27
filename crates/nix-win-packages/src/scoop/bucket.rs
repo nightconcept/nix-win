@@ -475,6 +475,7 @@ mod tests {
                 runner: &crate::SystemRunner,
                 setup: crate::scoop::Setup {
                     root: self.temp.path().join("scoop"),
+                    global: self.temp.path().join("global"),
                     config: PathBuf::new(),
                     cache: PathBuf::new(),
                     powershell: PathBuf::new(),

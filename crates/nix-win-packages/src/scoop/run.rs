@@ -439,6 +439,7 @@ mod tests {
         fn setup(&self) -> Setup {
             Setup {
                 root: self.path("scoop"),
+                global: self.path("global"),
                 config: self.path("config/scoop/config.json"),
                 cache: self.path("cache"),
                 powershell: "pwsh".into(),

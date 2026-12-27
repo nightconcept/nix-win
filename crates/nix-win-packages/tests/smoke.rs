@@ -66,7 +66,12 @@ fn read_this_pc() {
         println!("  problem: {problem}");
     }
 
+    let scoop_apps = vec![
+        scoop.setup.root.join("apps"),
+        scoop.setup.global.join("apps"),
+    ];
     let winget = winget::Winget {
+        scoop_apps,
         runner: &SystemRunner,
         program: "winget.exe".into(),
         scratch: temp.path().into(),
@@ -78,12 +83,17 @@ fn read_this_pc() {
             source: "winget".into(),
             allow_downgrade: false,
         }],
+        cleanup: winget::Cleanup::Uninstall,
         ..winget::Desired::default()
     };
     let observed = winget.read(&wanted).unwrap();
     println!("winget: {} packages", observed.packages.len());
-    for change in &winget::compare(&wanted, &observed).unwrap().changes {
+    let plan = winget::compare(&wanted, &observed).unwrap();
+    for change in &plan.changes {
         println!("  would: {change}");
+    }
+    for problem in &plan.problems {
+        println!("  problem: {problem}");
     }
     println!("  latest: {:?}", winget.latest(&wanted));
 
