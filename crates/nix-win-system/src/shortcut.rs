@@ -148,7 +148,12 @@ pub(crate) fn load(path: &Path) -> Result<Link> {
 
 impl Shortcut {
     fn wanted(&self) -> Link {
-        let mut link = self.link.clone();
+        let mut link = Link {
+            target: saved_form(&self.link.target),
+            working_directory: saved_form(&self.link.working_directory),
+            icon: saved_form(&self.link.icon),
+            ..self.link.clone()
+        };
         if link.working_directory.is_empty()
             && let Some(folder) = Path::new(&link.target).parent()
         {
@@ -156,6 +161,22 @@ impl Shortcut {
         }
         link
     }
+}
+
+/// The form in which Windows saves the target of a shortcut: with `\`, without `.` and `..`, and
+/// without a `\` at the end. A text that is no full path stays as it is.
+pub(crate) fn saved_form(path: &str) -> String {
+    let given = Path::new(path);
+    if !given.is_absolute() {
+        return path.to_string();
+    }
+    let full = std::path::absolute(given).unwrap_or_else(|_| given.to_path_buf());
+    // Components drop the `\` at the end, but not that of a drive.
+    full.components().as_path().display().to_string()
+}
+
+pub(crate) fn same_path(a: &str, b: &str) -> bool {
+    saved_form(a).to_lowercase() == saved_form(b).to_lowercase()
 }
 
 impl Kind for Shortcut {
@@ -217,7 +238,6 @@ impl Kind for Shortcut {
 
     fn compare(&self, live: &ShortcutState) -> Comparison {
         let wanted = self.wanted();
-        let same_path = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
         let same = live.link.as_ref().is_some_and(|live| {
             same_path(&live.target, &wanted.target)
                 && same_path(&live.working_directory, &wanted.working_directory)
@@ -330,6 +350,41 @@ mod tests {
         assert_eq!(shortcut.read(&pc).unwrap(), first);
         shortcut.undo(&pc, &absent).unwrap();
         assert_eq!(shortcut.read(&pc).unwrap(), absent);
+    }
+
+    #[test]
+    fn any_spelling_of_a_path_is_saved_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let pc = pc_with_real_files();
+        for (index, target) in [
+            "C:/Windows/notepad.exe",
+            "C:\\Windows\\..\\Windows\\.\\notepad.exe",
+            "C:\\Windows\\\\notepad.exe",
+            "c:\\windows\\NOTEPAD.EXE",
+            "C:\\nope/a/../b.exe",
+            "C:\\nope\\b.exe.",
+            "C:\\nope\\b.exe ",
+            "C:\\nope\\",
+            "C:\\PROGRA~1\\x.exe",
+            "\\\\server\\share\\x.exe",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut shortcut = Shortcut {
+                path: temp.path().join(format!("{index}.lnk")),
+                link: Link {
+                    target: target.into(),
+                    ..Link::default()
+                },
+            };
+            assert!(shortcut.apply(&pc).unwrap().changed, "{target}");
+            assert!(!shortcut.apply(&pc).unwrap().changed, "{target}");
+            shortcut.link.working_directory = target.into();
+            shortcut.link.icon = target.into();
+            shortcut.apply(&pc).unwrap();
+            assert!(!shortcut.apply(&pc).unwrap().changed, "{target}");
+        }
     }
 
     #[test]
