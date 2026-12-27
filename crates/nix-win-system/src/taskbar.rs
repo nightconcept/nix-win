@@ -9,7 +9,7 @@ use crate::explorer::{Restart, restart_around, restart_explorer};
 use crate::files::{Files, missing_folders};
 use crate::registry::{Data, Key, RawValue, RegistryValue};
 use crate::setting::{Comparison, Kind, Outcome};
-use crate::shortcut::{Contents, Link};
+use crate::shortcut::{Contents, Link, same_path, saved_form};
 
 const POLICY: &str = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer";
 const TASKBAND: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
@@ -78,6 +78,8 @@ pub struct TaskbarState {
     pub folder: PathBuf,
     /// Both, by their path below the folder.
     pub files: BTreeMap<PathBuf, Contents>,
+    /// The program each of those shortcuts starts.
+    pub programs: BTreeMap<PathBuf, String>,
     /// The folders for them that aren't there, the topmost first.
     pub missing_folders: Vec<PathBuf>,
     /// The values of the `Taskband` key, where Explorer keeps the pins, and of its subkeys.
@@ -331,9 +333,16 @@ impl Kind for Taskbar {
         if let Some(layout) = pc.files.read(&folder.join(LAYOUT))? {
             files.insert(LAYOUT.into(), Contents(layout));
         }
+        let mut programs = BTreeMap::new();
+        for path in files.keys().filter(|path| path.starts_with(LINKS)) {
+            if let Some(link) = pc.files.read_link(&folder.join(path))? {
+                programs.insert(path.clone(), link.target);
+            }
+        }
         Ok(TaskbarState {
             folder: folder.clone(),
             files,
+            programs,
             missing_folders: missing_folders(&*pc.files, &folder.join(LAYOUT))?,
             taskband: read_taskband(pc)?,
             pinned: files_in(&*pc.files, &pc.folders.pinned, &PINNED)?,
@@ -342,10 +351,14 @@ impl Kind for Taskbar {
 
     fn compare(&self, live: &TaskbarState) -> Comparison {
         let layout = Contents(self.render(&live.folder).into_bytes());
-        let mut links = self.pins.iter().filter_map(|pin| link_for(&pin.target));
-        if live.files.get(Path::new(LAYOUT)) == Some(&layout)
-            && links.all(|link| live.files.contains_key(&link))
-        {
+        // The layout names only the shortcut, so it stays the same for a program that moved.
+        let starts = |pin: &Pin| match link_for(&pin.target) {
+            Some(link) => live.programs.get(&link).is_some_and(|program| {
+                expand(&pin.target).is_ok_and(|wanted| same_path(program, &wanted))
+            }),
+            None => true,
+        };
+        if live.files.get(Path::new(LAYOUT)) == Some(&layout) && self.pins.iter().all(starts) {
             return Comparison::Same;
         }
         let names: Vec<&str> = self.pins.iter().map(|pin| pin.target.as_str()).collect();
@@ -364,7 +377,7 @@ impl Kind for Taskbar {
             let Some(link) = link_for(target) else {
                 continue;
             };
-            let program = expand(target)?;
+            let program = saved_form(&expand(target)?);
             let folder = Path::new(&program).parent();
             if !files.is_file(Path::new(&program))? {
                 bail!("the taskbar pin {program} isn't there");
@@ -565,6 +578,23 @@ mod tests {
         assert_eq!(fewer.read(&pc).unwrap(), original);
         assert_eq!(*fake.world(), world);
         assert_eq!(fake.calls(), ["exit", "start", "exit", "start"]);
+    }
+
+    #[test]
+    fn a_pinned_program_that_moved_is_pinned_at_its_new_place() {
+        let pc = FakePc::default().pc();
+        for program in ["C:\\a\\tool.exe", "C:\\b\\tool.exe"] {
+            pc.files.write(Path::new(program), b"").unwrap();
+        }
+        taskbar(&["C:\\a\\tool.exe"]).apply(&pc).unwrap();
+        let moved = taskbar(&["C:/b/tool.exe"]);
+        let done = moved.apply(&pc).unwrap();
+        assert!(done.changed && done.restart_explorer);
+        let link = pc.folders.taskbar.join("links\\tool.lnk");
+        let link = pc.files.read_link(&link).unwrap().unwrap();
+        assert_eq!(link.target, "C:\\b\\tool.exe");
+        assert_eq!(link.working_directory, "C:\\b");
+        assert!(!moved.apply(&pc).unwrap().changed);
     }
 
     #[test]
