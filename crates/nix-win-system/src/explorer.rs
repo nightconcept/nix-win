@@ -186,11 +186,11 @@ mod tests {
             let done = restart_explorer(&fake.pc()).unwrap();
             assert_eq!(done, expected);
             assert!(done.pending().unwrap().contains("pending"));
-            assert!(fake.explorer_calls().is_empty());
+            assert!(fake.calls().is_empty());
         }
         let fake = fake(7, 0);
         assert_eq!(restart_explorer(&fake.pc()).unwrap().pending(), None);
-        assert_eq!(fake.explorer_calls(), ["exit", "start"]);
+        assert_eq!(fake.calls(), ["exit", "start"]);
     }
 
     #[test]
@@ -198,6 +198,6 @@ mod tests {
         let fake = fake(7, 0);
         let failed = restart_around(&fake.pc(), || anyhow::bail!("disk full"));
         assert!(failed.unwrap_err().to_string().contains("disk full"));
-        assert_eq!(fake.explorer_calls(), ["exit", "start"]);
+        assert_eq!(fake.calls(), ["exit", "start"]);
     }
 }

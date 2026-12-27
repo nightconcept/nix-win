@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 
 use crate::Pc;
 use crate::app::Apps;
+use crate::environment::Announcer;
 use crate::explorer::{Explorer, Shell};
 use crate::feature::Features;
 use crate::hibernate::Power;
@@ -62,6 +63,7 @@ impl FakePc {
             power: Box::new(self.clone()),
             explorer: Box::new(self.clone()),
             scripts: Box::new(self.clone()),
+            announcer: Box::new(self.clone()),
             folders: Folders::default(),
             user_sid: "S-1-5-21-1-2-3-1001".into(),
         }
@@ -275,8 +277,8 @@ impl Power for FakePc {
 }
 
 impl FakePc {
-    /// `exit` and `start`, in the order they were asked for.
-    pub fn explorer_calls(&self) -> Vec<&'static str> {
+    /// `exit` and `start` of Explorer and `announce` of changed variables, in their order.
+    pub fn calls(&self) -> Vec<&'static str> {
         self.1.lock().unwrap().clone()
     }
 
@@ -297,6 +299,12 @@ impl Explorer for FakePc {
 
     fn start(&self) -> Result<()> {
         self.called("start")
+    }
+}
+
+impl Announcer for FakePc {
+    fn environment_changed(&self) {
+        self.1.lock().unwrap().push("announce");
     }
 }
 

@@ -129,23 +129,8 @@ mod tests {
     use super::super::{Day, RunLevel, TaskDefinition, Trigger};
     use super::*;
 
-    /// What the Task Scheduler makes of our XML, without registering anything.
-    fn through_windows(xml: &str) -> String {
-        let _com = Com::start().unwrap();
-        let mut text = BSTR::new();
-        // SAFETY: COM is ready, and `text` outlives the call. `NewTask` only makes an object in
-        // memory.
-        unsafe {
-            let task = service().unwrap().NewTask(0).unwrap();
-            task.SetXmlText(&BSTR::from(xml)).unwrap();
-            task.XmlText(&mut text).unwrap();
-        }
-        text.to_string()
-    }
-
-    #[test]
-    fn windows_reads_our_tasks_as_we_wrote_them() {
-        let full = TaskDefinition {
+    fn every_field() -> TaskDefinition {
+        TaskDefinition {
             program: "C:\\Program Files\\a & b\\x.exe".into(),
             arguments: Some("--say \"<hi>\" 'x' &amp;".into()),
             working_directory: Some("C:\\w".into()),
@@ -161,7 +146,35 @@ mod tests {
                 Trigger::Every { minutes: 90 },
                 Trigger::Every { minutes: 1440 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn a_task_is_read_back_from_its_own_xml() {
+        let task = every_field();
+        task.validate().unwrap();
+        let xml = task.to_xml("S-1-5-18");
+        assert!(super::super::is_ours(&xml));
+        assert_eq!(TaskDefinition::from_xml(&xml), Some(task));
+    }
+
+    /// What the Task Scheduler makes of our XML, without registering anything.
+    fn through_windows(xml: &str) -> String {
+        let _com = Com::start().unwrap();
+        let mut text = BSTR::new();
+        // SAFETY: COM is ready, and `text` outlives the call. `NewTask` only makes an object in
+        // memory.
+        unsafe {
+            let task = service().unwrap().NewTask(0).unwrap();
+            task.SetXmlText(&BSTR::from(xml)).unwrap();
+            task.XmlText(&mut text).unwrap();
+        }
+        text.to_string()
+    }
+
+    #[test]
+    #[ignore = "asks the Task Scheduler of this PC; run it with `just smoke`"]
+    fn windows_reads_our_tasks_as_we_wrote_them() {
         let small = TaskDefinition {
             program: "notepad.exe".into(),
             arguments: None,
@@ -170,8 +183,7 @@ mod tests {
             run_level: RunLevel::User,
             triggers: vec![Trigger::Logon],
         };
-        for task in [full, small] {
-            task.validate().unwrap();
+        for task in [every_field(), small] {
             let ours = task.to_xml("S-1-5-18");
             let theirs = through_windows(&ours);
             for xml in [&ours, &theirs] {
@@ -241,6 +253,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "asks the Task Scheduler of this PC; run it with `just smoke`"]
     fn a_task_that_is_not_there_is_none() {
         assert_eq!(LiveTasks.get("\\nix-win-test\\none").unwrap(), None);
         assert!(!LiveTasks.folder_exists("\\nix-win-test").unwrap());

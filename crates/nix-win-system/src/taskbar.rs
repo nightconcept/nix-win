@@ -558,10 +558,10 @@ mod tests {
         assert!(!wanted.apply(&pc).unwrap().changed);
         assert!(folder.join("links\\tool.lnk").is_file());
         assert!(wanted.restart(&pc).unwrap().unwrap().contains("policy"));
-        assert!(fake.explorer_calls().is_empty());
+        assert!(fake.calls().is_empty());
         let policy = set_policy(&pc, &wanted);
         assert_eq!(wanted.restart(&pc).unwrap(), None);
-        assert_eq!(fake.explorer_calls(), ["exit", "start"]);
+        assert_eq!(fake.calls(), ["exit", "start"]);
 
         // What Explorer does with the layout.
         band(&pc, "", "Favorites", &[3, 4]);
@@ -590,7 +590,7 @@ mod tests {
         assert!(!folder.exists());
         assert!(!pinned.join("TaskBar\\new").exists());
         assert_eq!(*fake.world(), world);
-        assert_eq!(fake.explorer_calls(), ["exit", "start", "exit", "start"]);
+        assert_eq!(fake.calls(), ["exit", "start", "exit", "start"]);
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub enum Comparison {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Outcome {
     pub changed: bool,
-    /// Machine variables changed. Call `announce_environment_change` once at the end.
+    /// Machine variables changed. The elevated step tells running programs once, at its end.
     pub environment_changed: bool,
     /// Windows has to restart before the change takes effect. Nothing here restarts it.
     pub restart_windows: bool,

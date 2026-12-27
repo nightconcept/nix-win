@@ -32,7 +32,7 @@ pub mod pc;
 pub mod testing;
 
 pub use app::{Apps, DeprovisionApp, LiveApps, RemoveApp};
-pub use environment::{MachinePathEntry, MachineVariable, PathState, announce_environment_change};
+pub use environment::{Announcer, LiveAnnouncer, MachinePathEntry, MachineVariable, PathState};
 pub use explorer::{Explorer, LiveExplorer, Restart, Shell, restart_explorer};
 pub use feature::{Features, LiveFeatures, OptionalFeature};
 pub use file_manager::FileManager;

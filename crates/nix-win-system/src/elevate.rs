@@ -33,11 +33,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::Pc;
 use crate::registry::Hive;
 use crate::setting::{Comparison, Outcome, Setting};
 use crate::tools::system32;
 use crate::win::{Com, Handle, is_elevated, own_sid};
-use crate::{Pc, announce_environment_change};
 use store::Store;
 
 pub use guard::check;
@@ -357,7 +357,7 @@ fn serve_with(
         report(Line::Operation { index, result })?;
     }
     if environment_changed {
-        announce_environment_change();
+        pc.announcer.environment_changed();
     }
     Ok(all_worked)
 }
@@ -417,6 +417,9 @@ fn command_line(args: impl Iterator<Item = String>) -> Result<String> {
 
 impl Launcher for SelfAsAdministrator {
     fn launch(&self, args: &[String]) -> Result<Option<u32>> {
+        if cfg!(test) {
+            bail!("a unit test never starts an administrator process");
+        }
         let _com = Com::start()?;
         let program = HSTRING::from(self.program.as_path());
         let line = command_line(self.arguments.iter().chain(args).cloned())?;

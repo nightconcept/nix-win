@@ -138,6 +138,7 @@ fn operations_are_applied_and_undone_with_one_start_each() {
         assert_eq!(*after, Some(setting.read(&pc).unwrap()));
     }
     assert_eq!(bench.process.launches.borrow().len(), 1);
+    assert_eq!(fake.calls(), ["announce"]);
 
     let again = bench.results(wanted);
     assert_eq!(again.len(), settings.len());
@@ -157,6 +158,7 @@ fn operations_are_applied_and_undone_with_one_start_each() {
     );
     assert_eq!(*fake.world(), before);
     assert_eq!(bench.process.launches.borrow().len(), 2);
+    assert_eq!(fake.calls(), ["announce", "announce"]);
 }
 
 #[test]
@@ -505,6 +507,16 @@ fn a_recorded_state_can_not_reach_anywhere_else() {
     assert!(undo("scheduledTask", task.clone(), theirs).is_err());
     let folder = json!({ "task": null, "missingFolders": ["\\C"] });
     assert!(undo("scheduledTask", task, folder).is_err());
+}
+
+#[test]
+fn a_unit_test_can_not_get_at_the_real_pc() {
+    assert!(Pc::live().is_err());
+    let launcher = SelfAsAdministrator {
+        program: "C:\\none.exe".into(),
+        arguments: Vec::new(),
+    };
+    assert!(launcher.launch(&[]).is_err());
 }
 
 #[test]

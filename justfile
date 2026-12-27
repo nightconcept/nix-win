@@ -19,4 +19,4 @@ e2e:
 # Reads this PC's packages and settings and prints what differs; changes nothing.
 smoke:
     cargo test -p nix-win-packages --test smoke -- --ignored --nocapture
-    cargo test --package nix-win-system --test smoke -- --ignored --nocapture
+    cargo test --package nix-win-system -- --ignored --nocapture

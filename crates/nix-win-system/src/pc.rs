@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonStartup, FOLDERID_RoamingAppData, FOLDERID_Startup, KF_FLAG_DEFAULT,
@@ -11,6 +11,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::GUID;
 
 use crate::app::{Apps, LiveApps};
+use crate::environment::{Announcer, LiveAnnouncer};
 use crate::explorer::{Explorer, LiveExplorer};
 use crate::feature::{Features, LiveFeatures};
 use crate::hibernate::{LivePower, Power};
@@ -31,6 +32,7 @@ pub struct Pc {
     pub power: Box<dyn Power>,
     pub explorer: Box<dyn Explorer>,
     pub scripts: Box<dyn Scripts>,
+    pub announcer: Box<dyn Announcer>,
     pub folders: Folders,
     /// The SID of the user the settings are for.
     pub user_sid: String,
@@ -71,6 +73,9 @@ impl Folders {
 impl Pc {
     /// This PC, as the user who runs the program.
     pub fn live() -> Result<Self> {
+        if cfg!(test) {
+            bail!("a unit test gets its PC from `testing`");
+        }
         let tools = Tools::default;
         Ok(Self {
             registry: Box::new(LiveRegistry::new()),
@@ -81,6 +86,7 @@ impl Pc {
             power: Box::new(LivePower::new(tools())),
             explorer: Box::new(LiveExplorer::default()),
             scripts: Box::new(LiveScripts::new(tools(), std::env::temp_dir(), false)),
+            announcer: Box::new(LiveAnnouncer),
             folders: Folders::live()?,
             user_sid: own_sid()?,
         })

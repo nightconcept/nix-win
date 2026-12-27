@@ -15,19 +15,28 @@ pub(crate) const MACHINE: &str =
 
 const SEPARATOR: u16 = b';' as u16;
 
-/// Tell running programs that variables changed, so that new terminals get them.
-pub fn announce_environment_change() {
-    // SAFETY: the string is static, and a window that hangs is skipped after a second.
-    unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(w!("Environment").0 as isize),
-            SMTO_ABORTIFHUNG,
-            1000,
-            None,
-        );
+pub trait Announcer: Send + Sync {
+    /// Tell running programs that variables changed, so that new terminals get them.
+    fn environment_changed(&self);
+}
+
+/// Tells every window of this session.
+pub struct LiveAnnouncer;
+
+impl Announcer for LiveAnnouncer {
+    fn environment_changed(&self) {
+        // SAFETY: the string is static, and a window that hangs is skipped after a second.
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(w!("Environment").0 as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                None,
+            );
+        }
     }
 }
 
