@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::redact::clean;
 use crate::run::{run, run_ok};
 use crate::{Action, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version};
 
@@ -104,11 +105,16 @@ impl Deref for Plan {
 fn valid_text(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphanumeric())
         && !text.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"')
+        && !text.contains("://")
 }
 
 impl Desired {
     /// Refuse ids and versions that are malformed or contradict each other.
     pub fn validate(&self) -> Result<()> {
+        clean(self.check())
+    }
+
+    fn check(&self) -> Result<()> {
         let mut ids = BTreeSet::new();
         for package in &self.packages {
             let id = &package.id;
@@ -372,6 +378,10 @@ impl Winget<'_> {
     /// Declared and absent packages missing from winget's export are asked for one by one, because the
     /// export leaves out some that winget only recognises when searched by id.
     pub fn read(&self, desired: &Desired) -> Result<Observed> {
+        clean(self.look(desired))
+    }
+
+    fn look(&self, desired: &Desired) -> Result<Observed> {
         desired.validate()?;
         let mut packages = self.export().context("winget")?;
         let declared = desired.packages.iter();
@@ -474,11 +484,10 @@ impl Winget<'_> {
                 Ok(version) => {
                     latest.versions.insert(id.clone(), version);
                 }
-                Err(error) => latest.problems.push(Problem {
-                    manager: WINGET,
-                    name: id.clone(),
-                    message: format!("{error:#}"),
-                }),
+                Err(error) => {
+                    let problem = Problem::new(WINGET, id, &format!("{error:#}"));
+                    latest.problems.push(problem);
+                }
             }
         }
         latest

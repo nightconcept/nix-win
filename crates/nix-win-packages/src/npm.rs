@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::redact::clean;
 use crate::run::{run, run_ok};
 use crate::{Action, Change, Cmd, Latest, Manager, Output, Problem, Report, Runner, version};
 
@@ -107,6 +108,10 @@ fn same_version(a: &str, b: &str) -> bool {
 impl Desired {
     /// Refuse malformed names and versions that are not exact.
     pub fn validate(&self) -> Result<()> {
+        clean(self.check())
+    }
+
+    fn check(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for Package { name, version } in &self.packages {
             if !valid_name(name) {
@@ -212,7 +217,7 @@ fn parse_list(output: &str) -> Result<Observed> {
     let list = list.as_object().context("npm ls gave no JSON object")?;
     if let Some(error) = list.get("error") {
         let summary = error["summary"].as_str().unwrap_or("no reason given");
-        bail!("npm ls failed: {}", crate::redact(summary));
+        bail!("npm ls failed: {summary}");
     }
     let mut observed = Observed::default();
     // npm leaves the list out when nothing is installed.
@@ -292,6 +297,10 @@ impl Npm<'_> {
 
     /// Look at the global packages. Changes nothing.
     pub fn read(&self) -> Result<Observed> {
+        clean(self.list())
+    }
+
+    fn list(&self) -> Result<Observed> {
         let cmd = self.command(["ls", "-g", "--depth=0", "--json"]);
         let output = run(self.runner, &cmd, "npm ls").context("npm")?;
         let mut observed = parse_list(&output.text()).context("npm")?;
@@ -357,11 +366,10 @@ impl Npm<'_> {
                 Ok(version) => {
                     latest.versions.insert(name.clone(), version);
                 }
-                Err(error) => latest.problems.push(Problem {
-                    manager: NPM,
-                    name: name.clone(),
-                    message: format!("{error:#}"),
-                }),
+                Err(error) => {
+                    let problem = Problem::new(NPM, name, &format!("{error:#}"));
+                    latest.problems.push(problem);
+                }
             }
         }
         latest

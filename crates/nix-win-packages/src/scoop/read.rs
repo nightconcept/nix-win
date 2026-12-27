@@ -12,6 +12,7 @@ use super::{
     is_under, valid_name,
 };
 use crate::Cmd;
+use crate::redact::clean;
 use crate::run::run_ok;
 
 #[derive(Deserialize)]
@@ -148,6 +149,10 @@ impl Scoop<'_> {
     /// A list that can't be read is an error, so that it is never taken for an empty one. One app or
     /// bucket that can't be read is marked so in the result, for [`compare`](super::compare) to leave.
     pub fn read(&self, desired: &Desired) -> Result<Observed> {
+        clean(self.look(desired))
+    }
+
+    fn look(&self, desired: &Desired) -> Result<Observed> {
         super::config::recover(&self.setup).context("scoop")?;
         desired.validate()?;
         if !self.setup.core().join("bin/scoop.ps1").exists() {

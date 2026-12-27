@@ -3,6 +3,8 @@ use std::fmt;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::redact;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Manager {
@@ -142,6 +144,16 @@ pub struct Problem {
     pub message: String,
 }
 
+impl Problem {
+    pub(crate) fn new(manager: Manager, name: &str, message: &str) -> Self {
+        Self {
+            manager,
+            name: redact(name),
+            message: redact(message),
+        }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}: {}", self.manager, self.name, self.message)
@@ -170,6 +182,10 @@ impl Plan {
         source: Option<&str>,
         action: Action,
     ) {
+        let action = match action {
+            Action::Leave { why } => Action::Leave { why: redact(&why) },
+            action => action,
+        };
         self.changes.push(Change {
             manager,
             name: name.into(),
@@ -178,12 +194,9 @@ impl Plan {
         });
     }
 
-    pub(crate) fn problem(&mut self, manager: Manager, name: &str, message: impl Into<String>) {
-        self.problems.push(Problem {
-            manager,
-            name: name.into(),
-            message: message.into(),
-        });
+    pub(crate) fn problem(&mut self, manager: Manager, name: &str, message: impl AsRef<str>) {
+        let problem = Problem::new(manager, name, message.as_ref());
+        self.problems.push(problem);
     }
 }
 
@@ -203,11 +216,8 @@ impl Report {
     }
 
     pub(crate) fn problem(&mut self, manager: Manager, name: &str, error: &anyhow::Error) {
-        self.problems.push(Problem {
-            manager,
-            name: name.into(),
-            message: format!("{error:#}"),
-        });
+        let problem = Problem::new(manager, name, &format!("{error:#}"));
+        self.problems.push(problem);
     }
 
     pub(crate) fn record(&mut self, change: &Change, result: Result<()>) -> bool {

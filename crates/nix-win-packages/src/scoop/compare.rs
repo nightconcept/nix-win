@@ -1105,6 +1105,32 @@ mod tests {
     }
 
     #[test]
+    fn a_need_given_as_an_address_is_reported_without_its_login() {
+        for need in [
+            "https://me:s3cret@h/lib.json",
+            "https://me:pw/s3cret@h",
+            "https://s3cret@h",
+            "https://h/lib.json?token=s3cret",
+            "https://me:s3cret@h/a b.json",
+        ] {
+            let mut observed = Observed {
+                apps: vec![installed("app", "1.0", "main")],
+                buckets: vec![bucket("main", REV, &[("app", manifest("2.0", &[need]))])],
+                ..Observed::default()
+            };
+            let wanted = desired(&["app"], Cleanup::Zap);
+            let lines = switch(&wanted, &observed);
+            assert!(lines[0].starts_with("app: it needs"), "{lines:?}");
+            assert!(!format!("{lines:?}").contains("s3cret"), "{lines:?}");
+
+            observed.apps[0].depends = Some(vec![need.into()]);
+            observed.apps[0].held = true;
+            let lines = switch(&wanted, &observed);
+            assert!(!format!("{lines:?}").contains("s3cret"), "{lines:?}");
+        }
+    }
+
+    #[test]
     fn an_app_to_unpack_with_is_a_need_until_there_is_one() {
         let zipped = Manifest {
             helpers: vec!["dark".into()],

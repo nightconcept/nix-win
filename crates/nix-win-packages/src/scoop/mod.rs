@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::redact::{clean, redact};
 use crate::{Cmd, Runner};
 
 pub use compare::compare;
@@ -87,6 +88,10 @@ pub enum Cleanup {
 impl Desired {
     /// Refuse names, addresses and commits that are malformed or contradict each other.
     pub fn validate(&self) -> Result<()> {
+        clean(self.check())
+    }
+
+    fn check(&self) -> Result<()> {
         let mut buckets = BTreeSet::new();
         for bucket in &self.buckets {
             let name = &bucket.name;
@@ -328,7 +333,11 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn parse_reference(reference: &str) -> Result<(Option<String>, String)> {
+    // Without its login and query first, so that no part of them can be taken for the app.
+    let reference = &redact(reference);
     let path = reference.split(['?', '#']).next().unwrap_or_default();
+    let address = path.split_once("://");
+    let path = address.map_or(path, |(_, rest)| rest.split_once('/').unwrap_or_default().1);
     let mut pieces = path.rsplit(['/', '\\']);
     let name = pieces.next().unwrap_or_default();
     let name = name.split('@').next().unwrap_or_default();
@@ -337,7 +346,7 @@ fn parse_reference(reference: &str) -> Result<(Option<String>, String)> {
         bail!("invalid Scoop app name {reference:?}");
     }
     let bucket = match (pieces.next(), pieces.next()) {
-        (Some(bucket), None) if valid_name(bucket) => Some(bucket.to_string()),
+        (Some(bucket), None) if address.is_none() && valid_name(bucket) => Some(bucket.to_string()),
         _ => None,
     };
     Ok((bucket, name.to_ascii_lowercase()))
@@ -489,7 +498,9 @@ mod tests {
         assert_eq!(parse("main/Git"), (Some("main".into()), "git".into()));
         assert_eq!(parse("git@2.0"), (None, "git".into()));
         assert_eq!(parse("https://h/x/Tool.json?a=1"), (None, "tool".into()));
-        assert!(parse_reference("a b").is_err());
+        for odd in ["a b", "https://tool", "https://me:pw/tool@h"] {
+            assert!(parse_reference(odd).is_err(), "{odd}");
+        }
     }
 
     #[test]
