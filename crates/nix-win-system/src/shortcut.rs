@@ -45,6 +45,16 @@ pub struct Link {
     pub app_id: String,
 }
 
+impl Link {
+    fn icon_file(&self) -> &str {
+        if self.icon.is_empty() {
+            &self.target
+        } else {
+            &self.icon
+        }
+    }
+}
+
 /// The bytes of a file, as base64 in JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contents(pub Vec<u8>);
@@ -214,7 +224,7 @@ impl Kind for Shortcut {
         let same = live.link.as_ref().is_some_and(|live| {
             same_path(&live.target, &wanted.target)
                 && same_path(&live.working_directory, &wanted.working_directory)
-                && same_path(&live.icon, &wanted.icon)
+                && same_path(live.icon_file(), wanted.icon_file())
                 && live.arguments == wanted.arguments
                 && live.app_id == wanted.app_id
         });
@@ -287,8 +297,10 @@ mod tests {
         let first = shortcut.read(&pc).unwrap();
         assert_eq!(first.link.as_ref().unwrap().app_id, "NixWin.Test.App");
 
-        shortcut.link.app_id = String::new();
         shortcut.link.icon = program.display().to_string();
+        let own_icon = shortcut.apply(&pc).unwrap();
+        assert!(!own_icon.changed, "the program is its own icon");
+        shortcut.link.app_id = String::new();
         assert!(shortcut.apply(&pc).unwrap().changed);
         let second = shortcut.read(&pc).unwrap().link.unwrap();
         assert_eq!(second.app_id, "");

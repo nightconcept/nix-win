@@ -16,6 +16,7 @@ lint:
 e2e:
     cargo test --package win-rebuild --test e2e -- --ignored
 
-# Reads this PC's packages and prints the counts; changes nothing.
+# Reads this PC's packages and settings and prints what differs; changes nothing.
 smoke:
     cargo test -p nix-win-packages --test smoke -- --ignored --nocapture
+    cargo test --package nix-win-system --test smoke -- --ignored --nocapture
