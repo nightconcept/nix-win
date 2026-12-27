@@ -75,8 +75,8 @@ fn contains(folder: &Path, text: &str) -> bool {
     })
 }
 
-/// Run `test` in a sandbox and a process that can't write outside it, then check that the real PC is
-/// as it was. `test` must be a closure of the calling test, whose name is read from its type.
+/// Run `test` in a sandbox and a low integrity process, then check that the real PC is as it was. `test`
+/// must be a closure of the calling test, whose name is read from its type.
 fn isolated<Test: FnOnce(&Sandbox)>(test: Test) {
     let Some(core) = sandbox::real_core() else {
         eprintln!("skipped: Scoop is not installed on this PC");
@@ -108,7 +108,7 @@ fn read_save(sandbox: &Sandbox, folder: &str) -> Option<String> {
 }
 
 #[test]
-fn nothing_outside_the_sandbox_can_be_written() {
+fn the_users_folders_and_environment_cant_be_written() {
     isolated(|sandbox| {
         assert!(sandbox::can_write(&sandbox.root()));
         let home = std::env::var("USERPROFILE").unwrap();
@@ -142,18 +142,30 @@ fn a_scoop_that_updates_itself_keeps_the_replaced_functions() {
 #[test]
 fn a_leak_is_reported_when_the_test_fails_too() {
     let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("menu");
+    fs::create_dir(&folder).unwrap();
     let look = || {
         let mut state = State::new();
-        sandbox::list(temp.path(), 1, &mut state);
-        state
+        sandbox::list(&folder, 1, &mut state)?;
+        Ok(state)
     };
     let leak = || {
-        fs::write(temp.path().join("tool.lnk"), "").unwrap();
+        fs::write(folder.join("tool.lnk"), "").unwrap();
         Err("the test failed".to_string())
     };
     let error = sandbox::watched(look, leak).unwrap_err();
     assert!(error.contains("tool.lnk") && error.contains("the test failed"));
     assert_eq!(sandbox::watched(look, || Ok(())), Ok(()));
+
+    let hide = || {
+        fs::remove_dir_all(&folder).unwrap();
+        fs::write(&folder, "").unwrap();
+        Err("the test failed".to_string())
+    };
+    let error = sandbox::watched(look, hide).unwrap_err();
+    assert!(error.contains("couldn't list") && error.contains("the test failed"));
+    let error = sandbox::watched(look, || panic!("it ran unwatched")).unwrap_err();
+    assert!(error.contains("couldn't list"));
 }
 
 #[test]

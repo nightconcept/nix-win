@@ -38,7 +38,8 @@ fn system32(program: &str) -> PathBuf {
 
 /// Run one test of this program again, contained: Windows gives a program whose file has the low
 /// integrity label a low token, which its children inherit and can't raise. Such a process can't write
-/// the user's registry, profile or Start menu, whatever Scoop or this crate does.
+/// anything with a higher label, as the user's Environment key, profile, Start menu and real Scoop have.
+/// It is not confined to the sandbox: other places with the low label stay writable.
 pub fn run_contained(test: &str) -> Result<(), String> {
     let fail = |what: &str, error: std::io::Error| format!("couldn't {what}: {error}");
     let temp = tempfile::Builder::new().prefix("nix-win-scoop-").tempdir();
@@ -76,7 +77,6 @@ pub fn run_contained(test: &str) -> Result<(), String> {
         .map_err(|error| fail("delete the sandbox", error))
 }
 
-/// The sandbox's folder, when this process is the contained one.
 pub fn contained_folder() -> Option<PathBuf> {
     let folder = std::env::var_os(FOLDER)?;
     let groups = Command::new(system32("whoami.exe"))
@@ -112,41 +112,52 @@ pub fn start_menu() -> PathBuf {
 }
 
 /// What a run must leave as it found it.
-pub fn real_pc() -> State {
+pub fn real_pc() -> Result<State, String> {
     let mut state = State::new();
     let query = Command::new("reg")
         .args(["query", r"HKCU\Environment"])
         .output()
         .unwrap();
+    if !query.status.success() {
+        return Err("couldn't read the user's variables".into());
+    }
     for line in String::from_utf8_lossy(&query.stdout).lines() {
         let line = line.trim();
         let name = line.split("    ").next().unwrap_or_default();
         state.insert(format!("variable {name}"), line.to_string());
     }
-    list(&start_menu(), 9, &mut state);
+    list(&start_menu(), 9, &mut state)?;
     for folder in ["shims", "apps", "buckets", "persist"] {
-        list(&real_scoop().join(folder), 1, &mut state);
+        list(&real_scoop().join(folder), 1, &mut state)?;
     }
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
     for file in [
         home.join(".config/scoop/config.json"),
         real_scoop().join("config.json"),
     ] {
-        let hash = fs::read(&file).map_or(String::new(), |bytes| sha256(&bytes));
+        let hash = match fs::read(&file) {
+            Ok(bytes) => sha256(&bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("couldn't read {}: {error}", file.display())),
+        };
         state.insert(file.display().to_string(), hash);
     }
-    state
+    Ok(state)
 }
 
 /// Call `run` and fail if what `look` sees changed, however `run` ended. Only the names of what changed
 /// are given; the values may be private.
 pub fn watched(
-    look: impl Fn() -> State,
+    look: impl Fn() -> Result<State, String>,
     run: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let before = look();
+    let before = look()?;
     let result = run();
-    let after = look();
+    let ended = || {
+        let error = result.as_ref().err().map(String::as_str);
+        error.unwrap_or("the test itself passed")
+    };
+    let after = look().map_err(|error| format!("{error}\n{}", ended()))?;
     let names = before.keys().chain(after.keys());
     let mut changed: Vec<_> = names
         .filter(|name| before.get(*name) != after.get(*name))
@@ -156,14 +167,20 @@ pub fn watched(
     if changed.is_empty() {
         return result;
     }
-    let ended = result.err().unwrap_or("the test itself passed".into());
-    Err(format!("the real PC changed: {changed:#?}\n{ended}"))
+    Err(format!("the real PC changed: {changed:#?}\n{}", ended()))
 }
 
-pub fn list(folder: &Path, depth: usize, state: &mut State) {
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+/// A folder that isn't there is an empty one; one that can't be listed is an error.
+pub fn list(folder: &Path, depth: usize, state: &mut State) -> Result<(), String> {
+    let fail = |error: std::io::Error| format!("couldn't list {}: {error}", folder.display());
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        entries => entries.map_err(fail)?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(fail)?;
         let path = entry.path();
-        let meta = entry.metadata().unwrap();
+        let meta = entry.metadata().map_err(fail)?;
         let value = if meta.is_file() {
             format!("{} {:?}", meta.len(), meta.modified().unwrap())
         } else {
@@ -171,9 +188,10 @@ pub fn list(folder: &Path, depth: usize, state: &mut State) {
         };
         state.insert(path.display().to_string(), value);
         if depth > 1 && meta.is_dir() {
-            list(&path, depth - 1, state);
+            list(&path, depth - 1, state)?;
         }
     }
+    Ok(())
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -193,7 +211,6 @@ fn sha256(bytes: &[u8]) -> String {
 
 type Files = Arc<Mutex<BTreeMap<String, bool>>>;
 
-/// Serves the same small program under every offered name; names starting with `secret` need the token.
 struct Server {
     address: SocketAddr,
     files: Files,
@@ -283,7 +300,6 @@ impl<'a> Manifest<'a> {
     }
 }
 
-/// A running program, stopped on drop.
 pub struct Running(Child);
 
 impl Drop for Running {
@@ -576,7 +592,6 @@ impl Sandbox {
         self.url("other")
     }
 
-    /// Add a second bucket by hand, holding one app that the main bucket has too.
     pub fn add_other_bucket(&self, app: &str) {
         self.write_manifest("other", &Manifest::new(app, "1.0"));
         self.commit_in("other", "one");
@@ -584,7 +599,6 @@ impl Sandbox {
         self.git(&buckets, &["clone", "-q", &self.other_url(), "other"]);
     }
 
-    /// Publish a new Scoop that differs from the installed one by the file `name`.
     pub fn publish_core(&self, name: &str) {
         fs::write(self.path("core").join(name), "").unwrap();
         self.commit_in("core", name);
