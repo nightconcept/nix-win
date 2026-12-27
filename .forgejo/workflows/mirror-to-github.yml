@@ -1,0 +1,25 @@
+name: Mirror to GitHub
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    name: Push main to GitHub
+    runs-on: linux
+    steps:
+      - name: Push main
+        env:
+          # A deploy key that can write to the GitHub copy of this repo and nothing else.
+          DEPLOY_KEY: ${{ secrets.MIRROR_DEPLOY_KEY }}
+        run: |
+          set -eu
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$work/key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$work/known_hosts"
+          git clone --bare --single-branch --branch main "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$work/repo"
+          export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$work/known_hosts"
+          git -C "$work/repo" push git@github.com:nightconcept/nix-win.git main
