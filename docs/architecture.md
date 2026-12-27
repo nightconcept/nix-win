@@ -8,7 +8,7 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
 `win-rebuild` holds no Nix parser. Everything it writes is in `%LOCALAPPDATA%\nix-win`:
 `trees` (inputs, by `narHash`), `nova-nix`, `plans`, `store` (only if someone's Nix code fetches), `packages` (the
 package managers' scratch), `lock` (held by a run that reads or changes apps), `tmp`, `taskbar` (the
-layout of the pins) and `state`. Only `state` can't be made again. With `NIX_WIN_CACHE` set to another folder, every
+layout of the pins), `scripts` (cleared at the next run) and `state`. Only `state` can't be made again. With `NIX_WIN_CACHE` set to another folder, every
 administrator step counts as declined and Explorer is left alone, so a test of the real program can reach neither.
 
 ## Parts
@@ -81,7 +81,7 @@ and files of each generation, `replaced/` with a copy of everything that `--forc
 |---|---|
 | `generations` | Number, time, plan, and how it ended: `unfinished`, `partial` with the reasons, or `finished` |
 | `current` | The generation this PC was last brought to, or was on the way to. None after a `restore` |
-| `settings` | What win-rebuild set and hasn't put back, each with its `Record`, in the order it was first set |
+| `settings` | What win-rebuild set and hasn't put back, each with its `Record`, in the order it was first set. A record says whether an apply or an undo of it was begun and not closed |
 | `runs` | Each time a generation was applied, with the record of its apps |
 | `novaNix`, `explorer` | nova-nix may hold settings of ours; Explorer has to restart |
 
@@ -93,25 +93,34 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 1. Take `lock` and keep it to the end, and put a new name in `turn`. Wait until no administrator's step of an earlier run is
    at work. Only then read the state.
 2. Compare everything with the PC. Stop, with nothing changed, when nova-nix refuses its part, a change isn't allowed or
-   not possible here, two options set one thing, or something is no longer as nix-win left it (unless `--force`,
+   not possible here, two settings write one place, or something is no longer as nix-win left it (unless `--force`,
    which first puts a copy of it in `replaced/`).
-3. Open the generation as unfinished, with a record for every wanted setting. A value that nova-nix may hold now gets its
-   record in step 7. **S**
+3. Open the generation as unfinished. **S**
 4. Apps: save what is expected (**S**), apply, save what was done (**S**). A problem with an app is kept for the end.
-5. Undo the user's settings that were dropped, the last one first, except the taskbar. **S** after each.
+5. Undo the user's settings that were dropped or whose place another setting takes, the last one first, except the
+   taskbar. **S** before each, with its record as begun, and after it.
 6. The user's part, by `nova-nix pc switch`, which is all or nothing. Before it, note that nova-nix may hold something (**S**).
    If it fails, the switch ends here as partial.
-7. Apply the user's other settings. **S** after each.
+7. Apply the user's other settings. **S** before each, with a record made just then and marked as begun, and after it.
 8. The administrator's step, with at most one prompt: undo what was dropped, the last one first, apply the rest, then run
-   `system.activationScripts`. **S** with every record it gives back.
-9. Undo a dropped taskbar, once its policies are gone. **S**
+   `system.activationScripts`. **S** before it, with all of these as begun, and with every record it gives back. If it
+   did nothing (declined or refused), the records are those from before.
+9. Undo a dropped taskbar, once its policies are gone. **S** before and after.
 10. Restart Explorer if a change needs it and no folder window is open. Else it stays due for the next switch. **S** before and after.
-11. Run `windows.activation`. **S** after each.
+11. Run `windows.activation`. **S** before and after each.
 12. The generation is finished, or partial with the reasons. **S**
 
 - **After a kill or a failure** the next `switch`, `--rollback` or `restore` starts from `settings`, whatever step the last
-  one reached: a setting that isn't wanted is undone, the others are applied. A record that may be behind the PC says so
-  itself: a part of the setting that then is as the setting wants it is the work of the run that was killed.
+  one reached: a setting that isn't wanted is undone, the others are applied. Only a record that was begun and not closed is in doubt. It is settled first,
+  part by part: a part that is as the setting wants it is the work of the run that was killed, any other isn't. A record
+  that is closed is in no doubt, so a value that equals the config after a failure that wrote nothing is the user's.
+- **The parts of a setting** (`Kind::parts`), such as the values of a startup entry or the start type of a service, are
+  judged and put back one by one. One that someone else changed stays and is named, and the rest goes back. Each part
+  has a place, such as a registry value, and that place is what counts when a value moves to another kind or to
+  nova-nix: whoever has it loses it by an undo, and only then does the next one record the original. If that undo fails,
+  the next one isn't applied. Where the administrator's step would have to do both, the switch is refused and
+  says to take the value out of the config first: its records are made before the prompt, so they can't have what an undo in
+  the step puts back.
 - **An administrator's step can outlive its win-rebuild:** Ctrl+C and Task Manager don't reach it. It holds a lock of its
   own, `nix-win-elevated\<SID>.lock` below Program Files, from its start to its end. Before each operation it checks that
   `lock` is held and that `turn` still has the name from its command line, and otherwise stops. So a prompt that is
@@ -127,22 +136,42 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   what nix-win last wrote, not the original, not what the last config asked for and not what is wanted now. A switch
   then refuses before it changes anything, and an undo leaves it and names it. What someone else writes after step 2,
   such as while the prompt is open, stays too, and the switch ends as partial. For a service only the start type
-  counts, since services start and stop by themselves. A Store app that is back after nix-win removed it counts. The
+  counts, since services start and stop by themselves; whether it runs is no reason to keep or to lose the start type.
+  A task that was only switched on or off is still nix-win's. A Store app that is back after nix-win removed it counts. The
   taskbar's layout is nix-win's own file: it is written again, and a copy of the edited one is kept.
 - **A file with something of its own.** A file or shortcut that is a symbolic link is refused before anything changes, also
-  with `--force`, and an undo leaves it. A file that is replaced keeps its access rights, attributes and streams, and so
+  with `--force`, and an undo leaves it, also one that leads nowhere for now. A file that is replaced keeps its access rights, attributes and streams, and so
   has them after a `restore`.
 - **Undo comes before nova-nix**, so that a value that moves from win-rebuild to nova-nix is first put back, and nova-nix
   records the first original. If the undo fails, the switch ends there as partial. In the other direction nova-nix puts
   it back in step 6, before step 7 applies it.
 - **The taskbar waits** for the administrator's step: Windows would read the layout again while its policies are set.
+- **Pins** come back only if Explorer never read nix-win's layout, or read it in a restart by nix-win, which saves the pins
+  before and after. So the record says from the save before the layout is written until that restart that Explorer may read it.
 - **App removals** happen in step 4 and not at the end: the package managers remove and install in an order of their own.
 - **The same plan again** continues the current generation and makes no new one.
 - **A rollback** makes no generation. It applies the plan of an older one in the same steps. After one that didn't
   finish, `--rollback` finishes it and goes no further.
+- **The command that goes on** with what the user last asked for is `State::command_to_go_on`: `restore`, `switch` or
+  `--switch-generation N`. Every message names that one, and a test runs each command that a message names.
 - **`restore`** first says that no generation is current (**S**), then does the administrator's undos, the user's undos and
   `nova-nix pc remove`, the last one first, and restarts Explorer as step 10 does. Apps stay.
 - **By hand or not:** win-rebuild can tell that a setting is no longer as it left it, but not who changed it. It says only that.
+
+### What it can't do
+
+- **After a kill in the middle of a write,** a value that someone else then set to just what the config asks counts as
+  nix-win's. For a service that is also so for `automatic` and `automatic-delayed`, which Windows writes in two steps.
+- **Explorer read the layout while no win-rebuild ran:** at a sign-in before the restart, or after a kill during it. The earlier
+  pins aren't known then. The pins stay as they are, and `restore` says why.
+- **Windows' services go on after a kill.** Ending `dism.exe` or PowerShell doesn't end what a service of Windows does for it,
+  such as with a feature or a Store app. Windows may finish that after the next run has read the PC. The next run then
+  shows it.
+- **A folder that is a link** (a junction) and is pointed elsewhere between two runs: nix-win knows a file by its path, so an undo
+  looks in the new folder. The file in the old one stays as nix-win wrote it, and if the new one has a file with the very same
+  contents, that gets the original.
+- **A service that someone disabled** isn't started again by an undo.
+- **A shell or file manager value** that another program set to just what nix-win has there is put back as nix-win's.
 
 ## The plan
 
