@@ -134,11 +134,14 @@ and `Packages` compares and applies them. `kinds/package.rs` only lets their ent
 - **Planned, seen or unknown.** What a run plans, and what can't be read, never counts as what is on the PC. npm is
   unknown until Scoop has installed Node, so a dry run lists no removals for it.
 - **Rollback.** `apply` gives an `AppRecord` of the apps that came and went, to keep with the generation. A rollback
-  gets the records since the older generation, and removes only what nix-win was seen to install in that time. It
-  leaves and names an app that a killed run may have changed, and one that winget installed beside another.
+  gets the records since the older generation, and removes only what nix-win was seen to install in that time: an
+  app that was missing right before its own install ran, by a read that would have shown it, and there right
+  after. `AppRecord::note_installed` has that rule. A rollback leaves and names an app of which that isn't known,
+  such as after a killed run or a failed read, and one that winget installed beside another.
 - **Scoop's downloads.** A cached file saves a download only if it has the hash of the locked manifest. An app
   without a download for this PC is a problem in the plan. A need named with its bucket moves the app there.
 - **The lock.** A `Session` has one `RunLock`. A command takes it with `hold_lock`, and can then call others.
 - **winget** gets `--accept-source-agreements` only from `apply`. Its cleanup leaves what Scoop installed, which
-  `winget/origin.rs` finds out. An app whose version or origin is unknown stays, and all stay while the version of
-  a declared one is unknown. Cleanup can't tell that an app is there because another one needs it: declare such an app.
+  `winget/origin.rs` finds out. An app whose version or origin is unknown stays. Cleanup removes none while the
+  version of a declared one is unknown; an app declared absent, or that a rollback removes, goes all the same.
+  Its export leaves some apps out, and `--exact` minds case, so records keep an id as winget has it. Cleanup can't tell that an app is there because another one needs it: declare such an app.
