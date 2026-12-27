@@ -11,15 +11,18 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
 
 ## Up Next
 
+- **home-programs**: Program configs that need only core: the PowerShell profile with starship, mise and zoxide hooks, Home Manager's YAML configs such as gh, VS Code settings, and config files placed where Windows programs read them.
+  - merge: allowed
+  - needs: core
 - **system**: Wire `nix-win-system` into the plan and commands: options, one admin step, generations, status, restore, rollback, and a working `switch`.
   - merge: allowed
   - needs: core, system-lib
 - **packages**: Wire `nix-win-packages` into the plan and commands: options, bucket pins from flake.lock, versions.json, `update-versions`.
   - merge: allowed
   - needs: core, packages-lib
-- **home-desktop**: Home results, Scoop name map, `programs.powershell`, VS Code extensions, startup entries, folder handler, taskbar pins, Explorer restart.
+- **home-desktop**: Scoop name map, VS Code extensions, startup entries (HKLM ones too), folder handler, taskbar pins, shortcuts, Explorer restart.
   - merge: allowed
-  - needs: system
+  - needs: system, home-programs
 - **celes-config**: dotfiles declares everything Yuki declares today for celes and vivi, on a local branch, and the dry run on celes is explained line by line.
   - kind: dotfiles
   - merge: allowed
