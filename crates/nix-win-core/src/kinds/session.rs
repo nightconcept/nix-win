@@ -55,7 +55,9 @@ fn without_shell(value: &str, home: &str) -> Result<String> {
 }
 
 fn check_not_in_store(value: &str) -> Result<()> {
-    if value.replace('\\', "/").contains("/nix/store/") {
+    let path = value.replace('\\', "/").to_ascii_lowercase();
+    let mut after = path.split("/nix/store").skip(1);
+    if after.any(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')) {
         bail!(
             "'{value}' is in /nix/store, which this PC doesn't have; use the program's name or its path on Windows"
         );
@@ -209,6 +211,8 @@ mod tests {
             "/nix/store/abc-less/bin/less",
             "|/nix/store/abc-x/bin/x %s",
             r"C:\nix\store\abc-x\x",
+            "/nix/store",
+            "C:/NIX/Store/abc-x",
         ] {
             let value = json!({ "name": "PAGER", "value": value });
             assert!(refusal(&VariableApplier, value).contains("is in /nix/store"));

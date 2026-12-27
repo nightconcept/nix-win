@@ -67,11 +67,28 @@ fn place(target: &str, home: &str) -> Result<String> {
     {
         bail!("'{target}' isn't a plain path");
     }
+    if let Some(name) = names.split('/').find(|name| !is_windows_name(name)) {
+        bail!("'{target}' can't be a file on Windows, because of the name '{name}'");
+    }
     let below_home = path
         .get(..home.len())
         .filter(|start| start.eq_ignore_ascii_case(home))
         .and_then(|_| path[home.len()..].strip_prefix('/'));
     Ok(below_home.unwrap_or(&path).to_string())
+}
+
+fn is_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let is_port = |device: &str| {
+        let number = stem.strip_prefix(device).unwrap_or("");
+        number.len() == 1 && number.bytes().all(|b| b.is_ascii_digit())
+    };
+    let is_device =
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || is_port("COM") || is_port("LPT");
+    !is_device
+        && !name.ends_with(['.', ' '])
+        && !name.contains(|c: char| c.is_control() || "<>\"|?*".contains(c))
 }
 
 fn needs_admin(path: &str) -> bool {
@@ -270,6 +287,27 @@ mod tests {
         assert_eq!(at("D:/x/y"), "D:/x/y");
         for bad in ["/etc/x", "../x", "a//b", "D:/a/../b", "a:b", "D:/", "D:x"] {
             assert!(place(bad, "C:/Users/u").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_windows_has_no_file_for_are_refused() {
+        for bad in [
+            "NUL.txt", "D:/a/nul", "a./b", "a /b", "com1", "a?", "a|b", "CON .x",
+        ] {
+            let err = place(bad, "C:/Users/u").unwrap_err().to_string();
+            assert!(err.contains("can't be a file on Windows"), "{bad}: {err}");
+        }
+        for good in [
+            "null.txt",
+            "com",
+            "com10",
+            "console/x",
+            ".a",
+            "a b.c",
+            "lpt/x",
+        ] {
+            assert!(place(good, "C:/Users/u").is_ok(), "{good}");
         }
     }
 
