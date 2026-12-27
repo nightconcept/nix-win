@@ -427,6 +427,8 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
     pc.winget = vec!["A.Adopted", "A.Since", "A.ByHand", "A.Unwanted"];
     let since = [
         added(&[("scoop", "one"), ("scoop", "since"), ("scoop", "need")]),
+        // Declared by the older generation too: the user had removed it, and nix-win put it back.
+        added(&[("winget", "a.kept")]),
         added(&[("winget", "a.since"), ("npm", "since"), ("npm", "gone")]),
     ];
     let goal = Goal::Rollback { since: &since };
@@ -452,6 +454,7 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
         lines
     };
     assert_eq!(removals(&changes), gone);
+    assert_eq!(problems(&changes), [""; 0]);
 
     // Older generations that enable no manager, or none of what is there.
     let mut all = gone.to_vec();
