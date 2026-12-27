@@ -1,0 +1,337 @@
+use anyhow::{Context, Result, bail};
+use windows::Wdk::System::Registry::{KeyNameInformation, NtQueryKey};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+    ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
+    KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_VALUE_TYPE, RegCloseKey,
+    RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+
+use super::{Hive, Key, Listing, RawValue, Registry};
+use crate::win::own_sid;
+
+/// The registry of this PC, in the 64-bit view.
+#[derive(Debug, Default)]
+pub struct LiveRegistry {
+    below: Option<String>,
+    refuse_links: bool,
+}
+
+struct Open(HKEY);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: the key was opened by this module and is closed only here.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn is_missing(error: WIN32_ERROR) -> bool {
+    error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+}
+
+fn check(error: WIN32_ERROR, what: impl FnOnce() -> String) -> Result<()> {
+    error.ok().with_context(what)
+}
+
+impl LiveRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Both hives below a key of HKCU, as `<path>\HKCU` and `<path>\HKLM`: a registry for tests.
+    pub fn below(path: &str) -> Self {
+        Self {
+            below: Some(path.to_string()),
+            refuse_links: false,
+        }
+    }
+
+    /// Refuse to change a key that a registry link leads elsewhere. The administrator process
+    /// needs this: the user can plant links below HKCU.
+    pub fn refusing_links(mut self) -> Self {
+        self.refuse_links = true;
+        self
+    }
+
+    fn locate(&self, key: &Key) -> (HKEY, String) {
+        match (&self.below, key.hive) {
+            (Some(below), _) => (HKEY_CURRENT_USER, format!("{below}\\{key}")),
+            (None, Hive::CurrentUser) => (HKEY_CURRENT_USER, key.path.clone()),
+            (None, Hive::LocalMachine) => (HKEY_LOCAL_MACHINE, key.path.clone()),
+        }
+    }
+
+    fn open(&self, key: &Key, access: REG_SAM_FLAGS) -> windows::core::Result<Option<Open>> {
+        let (root, path) = self.locate(key);
+        let mut opened = HKEY::default();
+        // SAFETY: the strings and `opened` outlive the call.
+        let error = unsafe {
+            RegOpenKeyExW(
+                root,
+                &HSTRING::from(path),
+                None,
+                access | KEY_WOW64_64KEY,
+                &mut opened,
+            )
+        };
+        match error {
+            e if e.is_ok() => Ok(Some(Open(opened))),
+            e if is_missing(e) => Ok(None),
+            e => Err(e.to_hresult().into()),
+        }
+    }
+
+    fn open_to_read(&self, key: &Key) -> Result<Option<Open>> {
+        self.open(key, KEY_READ)
+            .with_context(|| format!("open {key}"))
+    }
+
+    /// Check on the open handle, so that nothing can change between this check and the write.
+    fn check_link(&self, opened: &Open, key: &Key) -> Result<()> {
+        if !self.refuse_links {
+            return Ok(());
+        }
+        let (root, path) = self.locate(key);
+        let wanted = if root == HKEY_LOCAL_MACHINE {
+            format!("\\REGISTRY\\MACHINE\\{path}")
+        } else {
+            format!("\\REGISTRY\\USER\\{}\\{path}", own_sid()?)
+        };
+        let actual = full_name(opened).with_context(|| format!("look up {key}"))?;
+        if fold(&actual) != fold(&wanted) {
+            bail!("{key} is a link to {actual}; left alone");
+        }
+        Ok(())
+    }
+}
+
+/// Windows links `CurrentControlSet` to a numbered set, and shares some keys between the views.
+fn fold(name: &str) -> String {
+    name.to_lowercase()
+        .split('\\')
+        .filter(|part| *part != "wow6432node")
+        .map(|part| match part.strip_prefix("controlset") {
+            Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                "currentcontrolset"
+            }
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+fn full_name(opened: &Open) -> Result<String> {
+    // KEY_NAME_INFORMATION: the length in bytes, then the name.
+    let mut buffer = vec![0u32; 1 + 32 * 1024 / 2];
+    let mut size = 0;
+    // SAFETY: the length given is that of `buffer`, which is aligned for the leading u32.
+    let status = unsafe {
+        NtQueryKey(
+            HANDLE(opened.0.0),
+            KeyNameInformation,
+            Some(buffer.as_mut_ptr().cast()),
+            (buffer.len() * 4) as u32,
+            &mut size,
+        )
+    };
+    status.ok()?;
+    let units: Vec<u16> = buffer[1..]
+        .iter()
+        .flat_map(|two| [*two as u16, (*two >> 16) as u16])
+        .take(buffer[0] as usize / 2)
+        .collect();
+    Ok(String::from_utf16(&units)?)
+}
+
+impl Registry for LiveRegistry {
+    fn get(&self, key: &Key, name: &str) -> Result<Option<RawValue>> {
+        let Some(opened) = self.open_to_read(key)? else {
+            return Ok(None);
+        };
+        let wide = HSTRING::from(name);
+        let mut bytes = Vec::new();
+        loop {
+            let mut kind = REG_VALUE_TYPE::default();
+            let mut size = bytes.len() as u32;
+            // SAFETY: `size` is the length of `bytes`, and everything outlives the call.
+            let error = unsafe {
+                RegQueryValueExW(
+                    opened.0,
+                    &wide,
+                    None,
+                    Some(&mut kind),
+                    Some(bytes.as_mut_ptr()),
+                    Some(&mut size),
+                )
+            };
+            if is_missing(error) {
+                return Ok(None);
+            }
+            let fits = size as usize <= bytes.len();
+            if error == ERROR_MORE_DATA || (error.is_ok() && !fits) {
+                bytes.resize(size as usize, 0);
+                continue;
+            }
+            check(error, || format!("read {key}\\{name}"))?;
+            bytes.truncate(size as usize);
+            return Ok(Some(RawValue {
+                kind: kind.0,
+                bytes,
+            }));
+        }
+    }
+
+    fn set(&self, key: &Key, name: &str, value: &RawValue) -> Result<()> {
+        let (root, path) = self.locate(key);
+        let mut opened = HKEY::default();
+        // SAFETY: the strings and `opened` outlive the call.
+        let error = unsafe {
+            RegCreateKeyExW(
+                root,
+                &HSTRING::from(path),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                None,
+                &mut opened,
+                None,
+            )
+        };
+        check(error, || format!("open {key} to write"))?;
+        let opened = Open(opened);
+        self.check_link(&opened, key)?;
+        // SAFETY: the name and the bytes outlive the call.
+        let error = unsafe {
+            RegSetValueExW(
+                opened.0,
+                &HSTRING::from(name),
+                None,
+                REG_VALUE_TYPE(value.kind),
+                Some(&value.bytes),
+            )
+        };
+        check(error, || format!("write {key}\\{name}"))
+    }
+
+    fn delete_value(&self, key: &Key, name: &str) -> Result<()> {
+        let opened = self
+            .open(key, KEY_SET_VALUE | KEY_QUERY_VALUE)
+            .with_context(|| format!("open {key} to write"))?;
+        let Some(opened) = opened else {
+            return Ok(());
+        };
+        self.check_link(&opened, key)?;
+        // SAFETY: the name outlives the call.
+        match unsafe { RegDeleteValueW(opened.0, &HSTRING::from(name)) } {
+            error if is_missing(error) => Ok(()),
+            error => check(error, || format!("delete {key}\\{name}")),
+        }
+    }
+
+    fn key_exists(&self, key: &Key) -> Result<bool> {
+        match self.open(key, KEY_QUERY_VALUE) {
+            Ok(opened) => Ok(opened.is_some()),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(true),
+            Err(e) => Err(e).with_context(|| format!("open {key}")),
+        }
+    }
+
+    fn delete_key_if_empty(&self, key: &Key) -> Result<()> {
+        let Some(opened) = self.open_to_read(key)? else {
+            return Ok(());
+        };
+        self.check_link(&opened, key)?;
+        let (mut keys, mut values) = (0, 0);
+        // SAFETY: the two counts outlive the call; the rest isn't asked for.
+        let error = unsafe {
+            RegQueryInfoKeyW(
+                opened.0,
+                None,
+                None,
+                None,
+                Some(&mut keys),
+                None,
+                None,
+                Some(&mut values),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        check(error, || format!("inspect {key}"))?;
+        if keys + values > 0 {
+            return Ok(());
+        }
+        drop(opened);
+        let (root, path) = self.locate(key);
+        // SAFETY: the path outlives the call.
+        let error = unsafe { RegDeleteKeyExW(root, &HSTRING::from(path), KEY_WOW64_64KEY.0, None) };
+        check(error, || format!("delete {key}"))
+    }
+
+    fn list(&self, key: &Key) -> Result<Option<Listing>> {
+        let Some(opened) = self.open_to_read(key)? else {
+            return Ok(None);
+        };
+        // The longest name Windows allows, of a value and of a key, with its NUL.
+        let mut name = vec![0u16; 16384];
+        let mut listing = Listing::default();
+        for index in 0.. {
+            let mut length = name.len() as u32;
+            // SAFETY: `length` is that of `name`, and both outlive the call.
+            let error = unsafe {
+                RegEnumValueW(
+                    opened.0,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut length,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if error == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            check(error, || format!("list {key}"))?;
+            let found = String::from_utf16(&name[..length as usize])
+                .with_context(|| format!("a value name in {key}"))?;
+            if let Some(value) = self.get(key, &found)? {
+                listing.values.push((found, value));
+            }
+        }
+        for index in 0.. {
+            let mut length = name.len() as u32;
+            // SAFETY: `length` is that of `name`, and both outlive the call.
+            let error = unsafe {
+                RegEnumKeyExW(
+                    opened.0,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut length,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if error == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            check(error, || format!("list {key}"))?;
+            listing
+                .keys
+                .push(String::from_utf16_lossy(&name[..length as usize]));
+        }
+        Ok(Some(listing))
+    }
+}
