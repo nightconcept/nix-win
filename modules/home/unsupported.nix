@@ -35,7 +35,9 @@ let
         [ ]
       else if lib.all (def: lib.isAttrs def.value) definitions then
         map (name: leaf.path ++ [ name ]) (
-          activeNames lib.nixWin.setsSomething leaf.option.value definitions
+          lib.filter (name: leaf.option.value.${name}.enable or true) (
+            activeNames lib.nixWin.setsSomething leaf.option.value definitions
+          )
         )
       else
         [ leaf.path ]

@@ -133,6 +133,7 @@ fn every_source_of_a_file_is_read() {
           systemd.user.services.off = lib.mkIf false { Unit.Description = "x"; };
           systemd.user.timers = lib.mkMerge [ (lib.mkIf false { off.Unit.Description = "x"; }) ];
           launchd.agents.off = { enable = lib.mkIf false true; config = lib.mkIf false { }; };
+          launchd.agents.disabled = { enable = false; config.ProgramArguments = [ "/bin/x" ]; };
           home.sessionVariablesExtra = lib.mkIf false "x";
           xresources.properties.a = 1;
         }
