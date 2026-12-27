@@ -1,5 +1,9 @@
-//! Windows' own lists of installed apps.
+//! Windows' own lists of installed apps, and what they say about one install.
+//!
+//! winget knows no more than these lists. It only adds its ids, and it can miss which app has which id. So
+//! whether an app is new is read here, and winget is asked only which entry an id stands for.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -103,10 +107,102 @@ pub fn entry_id(text: &str) -> Option<String> {
     Some(format!("arp\\{scope}\\{arch}\\{key}"))
 }
 
+/// The words of a name, without versions and architectures.
+fn words(name: &str) -> Vec<String> {
+    let name = name.to_lowercase();
+    let words = name.split(|c: char| !c.is_alphanumeric());
+    let is_version = |word: &str| {
+        let digits = word.strip_prefix('v').unwrap_or(word);
+        digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let is_arch = |word: &str| ["x64", "x86", "amd64", "arm64", "bit"].contains(&word);
+    words
+        .filter(|word| !is_version(word) && !is_arch(word))
+        .map(Into::into)
+        .collect()
+}
+
+/// Whether both may be the same app: in one folder, or with a name that is the start of the other's.
+fn may_be_same(a: &Entry, b: &Entry) -> bool {
+    let folder = |entry: &Entry| {
+        let folder = entry.folder.replace('/', "\\").to_lowercase();
+        folder.trim_matches(['"', '\\', ' ']).to_string()
+    };
+    let (one, other) = (words(&a.name), words(&b.name));
+    let has_names = !one.is_empty() && !other.is_empty();
+    (has_names && (one.starts_with(&other) || other.starts_with(&one)))
+        || (!folder(a).is_empty() && folder(a) == folder(b))
+}
+
+pub fn ids(entries: &[Entry]) -> BTreeSet<&str> {
+    entries.iter().map(|entry| entry.id.as_str()).collect()
+}
+
+/// Whether one install brought a new app: the one that winget has under the entries `named`. `None` when
+/// the lists from right before and right after it don't settle that.
+///
+/// An entry that went can be the copy that was there, under another name. One that stayed and may be the
+/// same app can be that copy too, and the new entry then only stands for its files.
+pub fn is_new(before: &[Entry], after: &[Entry], named: &[String]) -> Option<bool> {
+    let (old, now) = (ids(before), ids(after));
+    if !old.is_subset(&now) {
+        return None;
+    }
+    if named.is_empty() {
+        return (old == now).then_some(false);
+    }
+    let came = |id: &String| {
+        let entry = after.iter().find(|entry| entry.id == *id);
+        entry.is_some_and(|entry| {
+            !words(&entry.name).is_empty()
+                && !old.contains(id.as_str())
+                && !before.iter().any(|other| may_be_same(entry, other))
+        })
+    };
+    named.iter().all(came).then_some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Fake, exit};
+    use crate::testing::{Fake, exit, listed as entry};
+
+    #[test]
+    fn an_app_is_new_only_when_nothing_else_can_be_it() {
+        let old = [
+            entry(r"ARP\User\X64\Tool", "Tool 1.0", r"C:\Tool"),
+            entry(r"ARP\Machine\X64\AddressBook", "", ""),
+        ];
+        let with = |entries: &[Entry]| [&old[..], entries].concat();
+        let app = entry(r"ARP\Machine\X64\{1}", "The App 2.0 (x64)", r"C:\App");
+        let named = [app.id.clone()];
+        let new = std::slice::from_ref(&app);
+        assert_eq!(is_new(&old, &with(new), &named), Some(true));
+        let need = entry(r"ARP\Machine\X64\need", "Need", "");
+        let both = with(&[app.clone(), need]);
+        assert_eq!(is_new(&old, &both, &named), Some(true));
+
+        assert_eq!(is_new(&old, &old, &[]), Some(false));
+        assert_eq!(is_new(&old, &with(new), &[]), None, "it came, but as what?");
+        assert_eq!(is_new(&with(new), &with(new), &named), None, "in place");
+        assert_eq!(is_new(&old, &old, &named), None, "in no list");
+        let replaced = [old[1].clone(), app.clone()];
+        assert_eq!(is_new(&old, &replaced, &named), None, "one went");
+        assert_eq!(is_new(&old, &old[1..], &[]), None, "one went");
+        for (id, name, folder) in [
+            (r"ARP\User\X64\app", "The App 1.0", ""),
+            (r"ARP\User\X86\app", "The App Preview", ""),
+            (r"MSIX\The.App_1.0.0.0_x64__abc", "The.App", ""),
+            (r"ARP\Machine\X86\app", "Old Name", "\"c:/app/\""),
+        ] {
+            let copy = entry(id, name, folder);
+            let before = with(&[copy]);
+            let after = [&before[..], new].concat();
+            assert_eq!(is_new(&before, &after, &named), None, "{name}");
+        }
+        let two = [named[0].clone(), old[0].id.clone()];
+        assert_eq!(is_new(&old, &with(new), &two), None, "two copies");
+    }
 
     #[test]
     fn the_lists_and_winget_name_an_entry_alike() {

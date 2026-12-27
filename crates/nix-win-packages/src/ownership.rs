@@ -1,15 +1,15 @@
-//! Whose an app is, over many runs in which reads fail or leave an app out, installs fail, dependencies come
-//! along, and other hands add and remove apps.
+//! Whose an app is, over many runs in which reads fail or leave an app out, installs fail or are killed,
+//! dependencies come along, and other hands add and remove apps. winget can miss an app everywhere until it
+//! installs that app itself, and its installers can replace the copy that was there.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-
 use std::rc::Rc;
 
 use serde_json::json;
 
-use crate::testing::{Fake, Random, Unchanging, exit, ok};
-use crate::{Action, AppRecord, Change, Cmd, Manager, Output, Report, npm, winget};
+use crate::testing::{Fake, Lists, Random, exit, listed, ok};
+use crate::{Action, AppRecord, Change, Cmd, Manager, Output, npm, winget};
 
 const NAMES: [&str; 5] = ["A.One", "A.Two", "A.Three", "A.Four", "A.Five"];
 const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
@@ -21,13 +21,24 @@ enum By {
     Hand,
 }
 
+/// An entry in Windows' lists.
+#[derive(Debug, Clone)]
+struct Key {
+    id: String,
+    name: String,
+    folder: String,
+}
+
 #[derive(Debug, Clone)]
 struct App {
     version: String,
     by: By,
+    /// winget knows the last one.
+    keys: Vec<Key>,
     /// Nobody can tell this one from the one that nix-win brought, which went while nix-win didn't look.
     is_swapped: bool,
-    /// Every read of the run that brought it beside another app was whole.
+    /// It came beside another app in a run whose every read was whole, or nix-win tried to install it over
+    /// another hand's copy.
     must_be_named: bool,
 }
 
@@ -38,6 +49,17 @@ struct Pc {
     hidden: Vec<String>,
     /// Only found in an export of winget, and not by id.
     only_exported: Vec<String>,
+    /// Not recognised by winget in any way, until its own install of the app.
+    unknown: BTreeSet<String>,
+    /// Apps of other hands that an installer took away.
+    taken: BTreeSet<String>,
+    /// Apps that a plan found on the PC, so a rollback knows that they were there before.
+    found: BTreeSet<String>,
+    missed: BTreeSet<String>,
+    keys: usize,
+    is_npm: bool,
+    /// The run ends during this install.
+    is_killed: bool,
     /// Reads tell the truth, and no other hand is at work.
     is_calm: bool,
     a_read_failed: bool,
@@ -59,6 +81,13 @@ impl Pc {
             only_exported,
             random,
             apps: BTreeMap::new(),
+            unknown: BTreeSet::new(),
+            taken: BTreeSet::new(),
+            found: BTreeSet::new(),
+            missed: BTreeSet::new(),
+            keys: 0,
+            is_npm: false,
+            is_killed: false,
             is_calm: false,
             a_read_failed: false,
             brought: BTreeSet::new(),
@@ -72,18 +101,81 @@ impl Pc {
         pc
     }
 
+    /// Some installers always use the same key. A Store app has one with its version.
+    fn new_key(&mut self, name: &str, version: &str) -> Key {
+        self.keys += self.random.below(2);
+        let id = match name {
+            "A.Five" => format!(r"MSIX\{name}_{version}_x64__abc"),
+            _ => format!(r"ARP\User\X64\{name}-{}", self.keys),
+        };
+        Key {
+            id,
+            name: format!("{name} {version}"),
+            folder: String::new(),
+        }
+    }
+
+    /// The installer runs over the copy that is there.
+    fn replace(&mut self, name: &str, version: &str) {
+        let mut key = self.new_key(name, version);
+        // npm changes a package where it is.
+        let way = match self.is_npm {
+            true => 0,
+            // Most take the old copy away first.
+            false if self.is_killed => 4,
+            false => self.random.below(6),
+        };
+        self.events.push(format!("over {name}, way {way}, {key:?}"));
+        let app = self.apps.get_mut(name).unwrap();
+        app.version = version.into();
+        app.must_be_named |= !self.is_npm
+            && app.by == By::Hand
+            && self.missed.contains(name)
+            && !self.taken.contains(name)
+            && !self.found.contains(name);
+        match way {
+            0 | 1 => {}
+            2 => app.keys = vec![key],
+            3 => {
+                key.folder = app.keys[0].folder.to_uppercase();
+                app.keys.push(key);
+            }
+            _ => {
+                if app.by != By::NixWin {
+                    self.taken.insert(name.into());
+                }
+                self.apps.remove(name);
+            }
+        }
+    }
+
     fn arrive(&mut self, name: &str, version: &str, by: By) {
         self.events.push(format!("{by:?} brings {name}"));
-        if let Some(app) = self.apps.get_mut(name) {
-            app.version = version.into();
+        if self.apps.contains_key(name) {
+            self.replace(name, version);
             return;
+        }
+        let by = match by {
+            By::NixWin if self.taken.contains(name) => By::Hand,
+            by => by,
+        };
+        if by != By::NixWin && self.random.chance(40) {
+            self.unknown.insert(name.into());
+        }
+        let is_seen = !self.unknown.contains(name) && !self.hidden.iter().any(|h| h == name);
+        let mut key = self.new_key(name, version);
+        if by == By::Hand && self.random.chance(50) {
+            // An older installer had another name for it.
+            key.name = format!("Former {name}");
+            key.folder = format!(r"C:\Apps\{name}\");
         }
         let is_new = self.was_ever_there.insert(name.into());
         let app = App {
             version: version.into(),
             by,
+            keys: vec![key],
             is_swapped: self.brought.contains(name) && !self.seen_gone.contains(name),
-            must_be_named: by == By::Beside && is_new && !self.hidden.iter().any(|h| h == name),
+            must_be_named: by == By::Beside && is_new && is_seen,
         };
         self.apps.insert(name.into(), app);
         if by == By::NixWin {
@@ -110,19 +202,23 @@ impl Pc {
         fails
     }
 
-    fn install(&mut self, name: &str, version: &str, can_bring_more: bool) -> Output {
+    fn install(&mut self, name: &str, version: &str) -> Output {
         let works = self.random.chance(65);
+        self.is_killed = self.random.chance(12);
         self.events.push(format!("install {name}: {works}"));
         if works || self.random.chance(30) {
+            self.unknown.remove(name);
             self.arrive(name, version, By::NixWin);
         }
         let other = NAMES[self.random.below(NAMES.len())];
-        if can_bring_more
-            && self.random.chance(30)
-            && !self.apps.contains_key(other)
-            && other != name
+        if !self.is_npm && self.random.chance(30) && !self.apps.contains_key(other) && other != name
         {
             self.arrive(other, "1.0.0", By::Beside);
+        }
+        if std::mem::take(&mut self.is_killed) {
+            self.events.push("killed".into());
+            // Unlike a panic, this prints nothing.
+            std::panic::resume_unwind(Box::new(Killed));
         }
         exit(i32::from(!works), "")
     }
@@ -133,6 +229,7 @@ impl Pc {
         }
         self.events.push(format!("uninstall {name}"));
         self.apps.remove(name);
+
         self.seen_gone.insert(name.into());
         ok("")
     }
@@ -150,7 +247,8 @@ impl Pc {
                 let mut listed = Vec::new();
                 for (name, app) in self.apps.clone() {
                     let is_exported = self.only_exported.contains(&name) || !self.fails(10);
-                    if !self.hidden.contains(&name) && is_exported {
+                    let is_known = !self.unknown.contains(&name) && !self.hidden.contains(&name);
+                    if is_known && is_exported {
                         listed.push(json!({ "PackageIdentifier": name, "Version": app.version }));
                     }
                 }
@@ -159,28 +257,42 @@ impl Pc {
                 std::fs::write(&cmd.args[2], export).unwrap();
                 ok("")
             }
+            "list" if self.fails(25) => exit(1, "error"),
             "list" if cmd.args[1] == "--details" => {
-                let names = self.apps.keys();
+                let mut names: Vec<_> = self.apps.keys().collect();
+                names.retain(|name| !self.unknown.contains(*name) && !self.hidden.contains(name));
                 ok(&names
-                    .map(|name| format!("(1/9) App [{name}]\nX: 1\n"))
+                    .into_iter()
+                    .map(|name| format!("(1/9) {}", self.details(name)))
                     .collect::<String>())
             }
-            "list" if self.fails(25) => exit(1, "error"),
-            "list" if self.only_exported.iter().any(|id| id == value("--id")) => {
-                exit(NOT_FOUND, "")
+            "list" => {
+                let id = value("--id");
+                let is_missed =
+                    self.unknown.contains(id) || self.only_exported.iter().any(|only| only == id);
+                match self.apps.get(id) {
+                    Some(_) if is_missed => exit(NOT_FOUND, ""),
+                    Some(_) if cmd.args.contains(&"--details".into()) => ok(&self.details(id)),
+                    Some(app) => ok(&format!("Name Id Version\n---\nApp {id} {}\n", app.version)),
+                    None => exit(NOT_FOUND, ""),
+                }
             }
-            "list" => match self.apps.get(value("--id")) {
-                Some(app) => ok(&format!(
-                    "Name Id Version\n---\nApp {} {}\n",
-                    value("--id"),
-                    app.version
-                )),
-                None => exit(NOT_FOUND, ""),
-            },
-            "install" => self.install(value("--id"), value("--version"), true),
+            "install" => self.install(value("--id"), value("--version")),
             "uninstall" => self.uninstall(value("--id")),
             other => panic!("winget {other}"),
         }
+    }
+
+    fn details(&self, name: &str) -> String {
+        let key = self.apps[name].keys.last().unwrap();
+        format!("App [{name}]\nVersion: 1\nLocal Identifier: {}\n", key.id)
+    }
+
+    fn lists(&mut self) -> anyhow::Result<Vec<winget::Entry>> {
+        anyhow::ensure!(!self.fails(15), "access denied");
+        let keys = self.apps.values().flat_map(|app| &app.keys);
+        let entries = keys.map(|key| listed(&key.id, &key.name, &key.folder));
+        Ok(entries.collect())
     }
 
     fn npm(&mut self, cmd: &Cmd) -> Output {
@@ -203,7 +315,7 @@ impl Pc {
             }
             "install" => {
                 let (name, version) = cmd.args[2].split_once('@').unwrap();
-                self.install(name, version, false)
+                self.install(name, version)
             }
             "uninstall" => self.uninstall(&cmd.args[2]),
             other => panic!("npm {other}"),
@@ -211,19 +323,41 @@ impl Pc {
     }
 }
 
+struct Killed;
+
+/// What a run leaves in the record, which is only the plan's when the run is killed.
+fn unless_killed(
+    pc: &RefCell<Pc>,
+    expected: AppRecord,
+    apply: impl FnOnce() -> AppRecord,
+) -> AppRecord {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply)) {
+        Ok(record) => record,
+        Err(why) if why.is::<Killed>() => {
+            pc.borrow_mut().a_read_failed = true;
+            expected
+        }
+        Err(why) => std::panic::resume_unwind(why),
+    }
+}
+
 /// What one manager does with the names that are wanted, not wanted, and left.
 trait Subject {
     const MANAGER: Manager;
-    fn switch(&self, wanted: &[String], absent: &[String], pc: &RefCell<Pc>) -> Option<Report>;
+    fn switch(&self, wanted: &[String], absent: &[String], pc: &RefCell<Pc>) -> Option<AppRecord>;
     fn go_back(&self, gone: Vec<String>, left: BTreeMap<String, String>) -> Vec<Change>;
 }
 
 fn before_apply(pc: &RefCell<Pc>, plan: &crate::Plan) {
     let mut pc = pc.borrow_mut();
+    pc.missed.clear();
     for change in &plan.changes {
         pc.events.push(format!("plan {change}"));
         if matches!(change.action, Action::Install { .. }) {
             pc.seen_gone.insert(change.name.clone());
+            pc.missed.insert(change.name.clone());
+        } else if change.is_change() {
+            pc.found.insert(change.name.clone());
         }
     }
     pc.other_hands();
@@ -232,7 +366,7 @@ fn before_apply(pc: &RefCell<Pc>, plan: &crate::Plan) {
 impl Subject for winget::Winget<'_> {
     const MANAGER: Manager = Manager::Winget;
 
-    fn switch(&self, wanted: &[String], absent: &[String], pc: &RefCell<Pc>) -> Option<Report> {
+    fn switch(&self, wanted: &[String], absent: &[String], pc: &RefCell<Pc>) -> Option<AppRecord> {
         let package = |id: &String| winget::Package {
             id: id.clone(),
             version: Some(["1.0.0", "2.0.0"][pc.borrow_mut().random.below(2)].into()),
@@ -246,7 +380,9 @@ impl Subject for winget::Winget<'_> {
         };
         let plan = winget::compare(&desired, &self.read(&desired).ok()?).unwrap();
         before_apply(pc, &plan);
-        Some(self.apply(&plan, &|_| pc.borrow_mut().other_hands()))
+        Some(unless_killed(pc, plan.expected(), || {
+            self.apply(&plan, &|_| pc.borrow_mut().other_hands()).apps
+        }))
     }
 
     fn go_back(&self, absent: Vec<String>, left: BTreeMap<String, String>) -> Vec<Change> {
@@ -264,7 +400,7 @@ impl Subject for winget::Winget<'_> {
 impl Subject for npm::Npm<'_> {
     const MANAGER: Manager = Manager::Npm;
 
-    fn switch(&self, wanted: &[String], absent: &[String], pc: &RefCell<Pc>) -> Option<Report> {
+    fn switch(&self, wanted: &[String], absent: &[String], pc: &RefCell<Pc>) -> Option<AppRecord> {
         let package = |name: &String| npm::Package {
             name: name.clone(),
             version: ["1.0.0", "2.0.0"][pc.borrow_mut().random.below(2)].into(),
@@ -276,7 +412,9 @@ impl Subject for npm::Npm<'_> {
         };
         let plan = npm::compare(&desired, &self.read().ok()?).unwrap();
         before_apply(pc, &plan);
-        Some(self.apply(&plan, &|_| pc.borrow_mut().other_hands()))
+        Some(unless_killed(pc, plan.expected(), || {
+            self.apply(&plan, &|_| pc.borrow_mut().other_hands()).apps
+        }))
     }
 
     fn go_back(&self, retired: Vec<String>, left: BTreeMap<String, String>) -> Vec<Change> {
@@ -306,9 +444,8 @@ fn live<S: Subject>(manager: &S, pc: &RefCell<Pc>) -> (usize, usize) {
             (wanted, absent)
         };
         let there_before: Vec<_> = pc.borrow().apps.keys().cloned().collect();
-        let report = manager.switch(&wanted, &absent, pc);
-        if let Some(report) = &report {
-            let apps = serde_json::to_string(&report.apps).unwrap();
+        if let Some(record) = manager.switch(&wanted, &absent, pc) {
+            let apps = serde_json::to_string(&record).unwrap();
             pc.borrow_mut().events.push(format!("record {apps}"));
             records.push(serde_json::from_str::<AppRecord>(&apps).unwrap());
         }
@@ -357,9 +494,11 @@ fn a_rollback_removes_only_winget_apps_that_nix_win_was_seen_to_bring() {
     for_many_pcs(|pc| {
         let world = pc.clone();
         let runner = Fake::new(move |cmd| world.borrow_mut().winget(cmd));
+        let world = pc.clone();
+        let windows = Lists::new(move || world.borrow_mut().lists());
         let winget = winget::Winget {
             runner: &runner,
-            windows: &Unchanging,
+            windows: &windows,
             program: "winget".into(),
             scratch: temp.path().into(),
             scoop_apps: vec![temp.path().join("scoop/apps")],
@@ -371,6 +510,7 @@ fn a_rollback_removes_only_winget_apps_that_nix_win_was_seen_to_bring() {
 #[test]
 fn a_rollback_removes_only_npm_packages_that_nix_win_was_seen_to_bring() {
     for_many_pcs(|pc| {
+        pc.borrow_mut().is_npm = true;
         let world = pc.clone();
         let runner = Fake::new(move |cmd| world.borrow_mut().npm(cmd));
         let npm = npm::Npm {

@@ -465,8 +465,14 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
     let since = [
         added(&[("scoop", "one"), ("scoop", "since"), ("scoop", "need")]),
         // Declared by the older generation too: the user had removed it, and nix-win put it back.
-        added(&[("winget", "a.kept")]),
-        added(&[("winget", "a.later"), ("npm", "since"), ("npm", "gone")]),
+        record(&[("winget", "a.kept", "new")]),
+        record(&[
+            ("winget", "a.later", "new"),
+            // Kept before Windows' own lists were read.
+            ("winget", "a.adopted", "added"),
+            ("npm", "since", "added"),
+            ("npm", "gone", "added"),
+        ]),
         record(&[("winget", "a.beside", "addedBeside")]),
     ];
     let goal = Goal::Rollback { since: &since };
@@ -501,8 +507,9 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
     assert_eq!(removals(&changes), all);
     let mut others = changes.lines();
     others.retain(|line| !all.contains(&line.as_str()));
-    assert_eq!(others.len(), 1, "{others:?}");
-    assert!(others[0].starts_with("winget: leave A.Beside: it was installed beside"));
+    assert_eq!(others.len(), 2, "{others:?}");
+    assert!(others[0].starts_with("winget: leave A.Adopted: a run that was to change it"));
+    assert!(others[1].starts_with("winget: leave A.Beside: it was installed beside"));
     assert_eq!(problems(&changes), [""; 0]);
     let changes = pc.compare(&[], Goal::Rollback { since: &[] });
     assert_eq!(changes.lines(), [""; 0]);

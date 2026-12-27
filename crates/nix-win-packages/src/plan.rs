@@ -228,8 +228,12 @@ enum Fate {
     MaybeAdded,
     /// It was there, and was to be changed or removed. What came of that wasn't seen.
     MaybeRemoved,
-    /// It was to be installed, and wasn't seen missing right before that.
+    /// It was to be installed, and it isn't settled if it was there before.
     Unread,
+    /// Windows' own lists showed that its install brought it. Only winget apps have this and the next.
+    New,
+    /// Its install changed nothing in Windows' own lists.
+    Unchanged,
 }
 
 /// Which apps one `apply` brought to the PC and which it took away, what they needed included.
@@ -281,10 +285,7 @@ impl AppRecord {
 
     /// An app that turned up without a change of its own. What its own change did counts for more.
     pub(crate) fn add_beside(&mut self, manager: Manager, name: &str) {
-        if matches!(
-            self.get(manager, name),
-            None | Some(Fate::Absent | Fate::Removed)
-        ) {
+        if matches!(self.get(manager, name), None | Some(Fate::Removed)) {
             self.set(manager, name, Fate::AddedBeside);
         }
     }
@@ -292,6 +293,8 @@ impl AppRecord {
     /// A change that is planned.
     pub(crate) fn expect(&mut self, change: &Change) {
         let fate = match change.action {
+            // winget can miss an app that is there.
+            Action::Install { .. } if change.manager == Manager::Winget => Fate::Unread,
             Action::Install { .. } => Fate::MaybeAdded,
             Action::Reinstall { .. } | Action::Uninstall => Fate::MaybeRemoved,
             // Its installers can take the old version away first.
@@ -328,10 +331,20 @@ impl AppRecord {
         let fate = match (was_there, is_there) {
             (Some(true), Some(false)) => Fate::Removed,
             (_, Some(false)) => Fate::Absent,
-            _ if self.get(manager, name) == Some(Fate::AddedBeside) => return,
+
             (Some(false), Some(true)) => Fate::Added,
             (Some(false), None) => Fate::MaybeAdded,
             (Some(true) | None, _) => Fate::Unread,
+        };
+        self.set(manager, name, fate);
+    }
+
+    /// Take over what Windows' own lists say about an install, or `None` when they don't settle it.
+    pub(crate) fn note_new(&mut self, manager: Manager, name: &str, is_new: Option<bool>) {
+        let fate = match is_new {
+            Some(true) => Fate::New,
+            Some(false) => Fate::Unchanged,
+            None => Fate::Unread,
         };
         self.set(manager, name, fate);
     }
@@ -348,12 +361,21 @@ impl AppRecord {
     ///
     /// An app whose first change is a removal was there before. One that was last seen missing was installed
     /// by hand if it is there now. Neither is in the result.
+    ///
+    /// A winget app is nix-win's only by [`Fate::New`]. What winget itself saw or missed, as in records from
+    /// before there was that, settles nothing.
     pub fn since(records: &[Self], manager: Manager) -> Since {
-        const UNSURE: &str = "a run that was to change it was stopped, or didn't see it come or stay, so \
-                              it is unknown if nix-win installed it";
+        const UNSURE: &str = "a run that was to change it was stopped, or didn't see it come new or stay, \
+                              so it is unknown if nix-win installed it";
         const BESIDE: &str = "it was installed beside another app, and others may need it by now";
         let mut first_and_last: BTreeMap<String, (&String, Fate, Fate)> = BTreeMap::new();
         for (name, fate) in records.iter().filter_map(|r| r.0.get(&manager)).flatten() {
+            let fate = match fate {
+                Fate::Added | Fate::MaybeAdded | Fate::Absent if manager == Manager::Winget => {
+                    &Fate::Unread
+                }
+                fate => fate,
+            };
             let seen = first_and_last.entry(key(manager, name));
             let seen = seen.or_insert((name, *fate, *fate));
             (seen.0, seen.2) = (name, *fate);
@@ -362,13 +384,14 @@ impl AppRecord {
         for (name, first, last) in first_and_last.into_values() {
             match (first, last) {
                 (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed | Fate::Absent) => {}
-                (Fate::Unread, _) | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread) => {
+                (Fate::Unread, _)
+                | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread | Fate::Unchanged) => {
                     since.left.insert(name.clone(), UNSURE.into());
                 }
                 (_, Fate::AddedBeside) => {
                     since.left.insert(name.clone(), BESIDE.into());
                 }
-                (_, Fate::Added) => since.ours.push(name.clone()),
+                (_, Fate::Added | Fate::New) => since.ours.push(name.clone()),
             }
         }
         since
@@ -439,7 +462,7 @@ mod tests {
 
     #[test]
     fn only_apps_that_were_not_there_and_came_from_nix_win_are_ours() {
-        use Fate::{Absent, Added, AddedBeside, MaybeAdded, MaybeRemoved, Removed, Unread};
+        use Fate::*;
         let record = |apps: &[(&str, Fate)]| {
             let apps = apps.iter().map(|(name, fate)| (name.to_string(), *fate));
             AppRecord(BTreeMap::from([(Manager::Npm, apps.collect())]))
@@ -480,6 +503,22 @@ mod tests {
                 .keys()
                 .eq(["beside", "changed", "killed", "unread"])
         );
+        let records = [
+            record(&[
+                ("old", Added),
+                ("then", Absent),
+                ("new", New),
+                ("tried", Unchanged),
+            ]),
+            record(&[("then", New), ("tried", New), ("last", Unchanged)]),
+        ];
+        let records = records.map(|AppRecord(apps)| {
+            let apps = apps.into_values().map(|apps| (Manager::Winget, apps));
+            AppRecord(apps.collect())
+        });
+        let since = AppRecord::since(&records, Manager::Winget);
+        assert_eq!(since.ours, ["new", "tried"]);
+        assert!(since.left.keys().eq(["last", "old", "then"]), "{since:?}");
         let none = Since::default();
         assert_eq!(AppRecord::since(&records, Manager::Scoop), none);
         assert_eq!(AppRecord::since(&[], Manager::Npm), none);

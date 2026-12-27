@@ -6,7 +6,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::clean;
@@ -470,49 +470,10 @@ fn confirm(change: &Change, found: Option<Found>, restart: &str) -> Result<()> {
 
 type Found = (String, Option<String>);
 
-/// Tells which packages winget installed beside those it was asked for.
-#[derive(Default)]
-struct Arrivals {
-    /// The ids in the last export that worked, in lower case.
-    listed: Option<BTreeSet<String>>,
-    /// The last export failed. The next one that works still shows what came.
-    failed: Option<anyhow::Error>,
-    /// No export worked before the first change, so what it brought can't be told.
-    missed: Option<anyhow::Error>,
-}
-
-impl Arrivals {
-    /// Compare with the export before. `own` is the package that was changed in between.
-    fn note(&mut self, now: &Result<Vec<Installed>>, own: Option<&str>, apps: &mut AppRecord) {
-        let now = match now {
-            Ok(now) => now,
-            Err(error) => {
-                self.failed = Some(anyhow!("{error:#}"));
-                return;
-            }
-        };
-        if let Some(listed) = &self.listed {
-            let is_own = |id: &str| own.is_some_and(|own| own.eq_ignore_ascii_case(id));
-            for Installed { id, .. } in now {
-                if !listed.contains(&id.to_lowercase()) && !is_own(id) {
-                    apps.add_beside(WINGET, id);
-                }
-            }
-            self.failed = None;
-        }
-        self.missed = self.missed.take().or(self.failed.take());
-        self.listed = Some(
-            now.iter()
-                .map(|package| package.id.to_lowercase())
-                .collect(),
-        );
-    }
-}
-
 /// Reads and changes winget packages.
 pub struct Winget<'a> {
     pub runner: &'a dyn Runner,
-    /// Tells which apps Scoop installed.
+    /// Tells which apps are new, and which ones Scoop installed.
     pub windows: &'a dyn WindowsApps,
     pub program: PathBuf,
     /// A folder for the file `winget export` writes.
@@ -728,7 +689,8 @@ impl Winget<'_> {
     /// others. winget is asked for the version after each change, and one that is missing, unknown or not
     /// the wanted one is a problem.
     ///
-    /// What winget itself installed beside them, such as a dependency, is in the record too.
+    /// An install makes an app nix-win's own when Windows' lists, read right before and right after it,
+    /// show that the app is new. What came beside an app, such as a dependency, is in the record too.
     ///
     /// Accepts the terms of winget's sources. When they kept the plan from being made, it is made now.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
@@ -764,51 +726,99 @@ impl Winget<'_> {
     }
 
     fn change_all(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
-        let mut report = Report::begin(plan, Change::is_install);
-        let mut arrivals = Arrivals::default();
+        // Until Windows' lists are read, nothing is known of an app that winget misses.
+        let mut report = Report::begin(plan, |_| false);
+        let mut arrivals = BTreeSet::new();
+        let mut unread = None;
         for change in plan.changes.iter().filter(|change| change.is_change()) {
             say(&change.to_string());
             let removes = change.action == Action::Uninstall;
-            let mut was_there = None;
-            // It can have come by hand after the plan was made, or beside an earlier one.
-            if change.is_install() || (arrivals.listed.is_none() && !removes) {
-                let before = self.export();
-                arrivals.note(&before, None, &mut report.apps);
-                if change.is_install() {
-                    let found = self.find(&before, &change.name);
-                    was_there = found.ok().map(|found| found.is_some());
-                }
-            }
+            let before = (!removes).then(|| self.windows.read());
             let ran = self.change(change);
-            let after = self.export();
-            if !removes || after.is_ok() {
-                arrivals.note(&after, Some(&change.name), &mut report.apps);
-            }
-            let found = self.find(&after, &change.name);
-            let is_there = match &found {
-                // Windows finishes it when it restarts, and that wasn't seen.
-                Ok(found) if found.is_some() == removes && matches!(ran, Ok(AFTER_RESTART)) => None,
-                Ok(found) => Some(found.is_some()),
-                Err(_) => None,
+            let after = (!removes).then(|| self.windows.read());
+            let found = self.find(&self.export(), &change.name);
+            let id = match &found {
+                Ok(Some((id, _))) => id.as_str(),
+                _ => change.name.as_str(),
             };
-            let id = found
-                .as_ref()
-                .ok()
-                .and_then(|found| Some(found.as_ref()?.0.clone()));
-            let id = id.unwrap_or_else(|| change.name.clone());
+            let lists = match before.zip(after) {
+                Some((Ok(before), Ok(after))) => Some((before, after)),
+                Some((Err(error), _) | (_, Err(error))) => {
+                    unread = unread.or(Some(error));
+                    None
+                }
+                None => None,
+            };
+            if let Some((before, after)) = &lists {
+                let (old, now) = (windows::ids(before), windows::ids(after));
+                arrivals.extend(now.difference(&old).map(|id| id.to_string()));
+            }
+            // What Windows does when it restarts isn't seen.
+            let is_done = !matches!(ran, Ok(AFTER_RESTART));
             if change.is_install() {
-                report.apps.note_installed(WINGET, &id, was_there, is_there);
+                let is_new = lists.filter(|_| is_done).and_then(|(before, after)| {
+                    windows::is_new(&before, &after, &self.entries_of(id).ok()?)
+                });
+                report.apps.note_new(WINGET, id, is_new);
             } else {
-                report.apps.note_changed(WINGET, &id, is_there);
+                let is_there = match &found {
+                    Ok(Some(_)) if removes && !is_done => None,
+                    // winget can miss an app that is there.
+                    Ok(None) if !removes => None,
+                    Ok(found) => Some(found.is_some()),
+                    Err(_) => None,
+                };
+                report.apps.note_changed(WINGET, id, is_there);
             }
             let result = ran.and_then(|restart| confirm(change, found?, restart));
             report.record(change, result);
         }
-        if let Some(error) = arrivals.missed.or(arrivals.failed) {
+        let named = self.note_beside(plan, &arrivals, &mut report.apps);
+        if let Some(error) = unread.or(named.err()) {
             let error = error.context("can't tell what winget installed beside them");
             report.problem(WINGET, "installed packages", &error);
         }
         report
+    }
+
+    /// Record the packages among the `arrivals` in Windows' lists that the plan didn't install.
+    fn note_beside(
+        &self,
+        plan: &Plan,
+        arrivals: &BTreeSet<String>,
+        apps: &mut AppRecord,
+    ) -> Result<()> {
+        if arrivals.is_empty() {
+            return Ok(());
+        }
+        let is_own = |id: &str| {
+            let mut changes = plan.changes.iter();
+            changes.any(|change| {
+                let brings = change.is_change() && change.action != Action::Uninstall;
+                brings && change.name.eq_ignore_ascii_case(id)
+            })
+        };
+        for package in self.details()? {
+            let has_come = package
+                .entry()
+                .is_some_and(|entry| arrivals.contains(&entry));
+            if has_come && !is_own(&package.id) {
+                apps.add_beside(WINGET, &package.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries in Windows' lists that winget has under this id.
+    fn entries_of(&self, id: &str) -> Result<Vec<String>> {
+        let mut packages = self.details_of(id)?;
+        if packages.is_empty() {
+            packages = self.details()?;
+            packages.retain(|package| package.id.eq_ignore_ascii_case(id));
+        }
+        let entries = packages.iter().map(origin::Listed::entry);
+        let entries = entries.collect::<Option<_>>();
+        entries.with_context(|| format!("winget doesn't say which installed app {id} is"))
     }
 
     /// Gives what to add to a message when Windows has to restart first.
@@ -863,10 +873,11 @@ impl Winget<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     use super::*;
-    use crate::testing::{Fake, Unchanging, exit, ok};
+    use crate::testing::{Fake, Lists, Unchanging, exit, listed, ok};
 
     fn package(id: &str, version: Option<&str>) -> Package {
         Package {
@@ -1064,6 +1075,23 @@ mod tests {
         }
     }
 
+    fn is_details(cmd: &Cmd) -> bool {
+        cmd.args.contains(&"--details".into())
+    }
+
+    /// `winget list --details` for apps whose keys in Windows' lists are their ids.
+    fn details(ids: &[&str]) -> Output {
+        let app = |id: &&str| {
+            format!("(1/9) App [{id}]\nVersion: 1\nLocal Identifier: ARP\\User\\X64\\{id}\n")
+        };
+        ok(&ids.iter().map(app).collect::<String>())
+    }
+
+    fn entries(ids: &[&str]) -> Vec<Entry> {
+        let entry = |id: &&str| listed(&format!(r"ARP\User\X64\{id}"), id, "");
+        ids.iter().map(entry).collect()
+    }
+
     fn exporting(cmd: &Cmd) -> Option<Output> {
         (cmd.args[0] == "export").then(|| {
             std::fs::write(&cmd.args[2], EXPORT).unwrap();
@@ -1255,7 +1283,7 @@ mod tests {
         );
         assert!(!runner.lines().concat().contains("agreements"));
         let expected = serde_json::to_string(&plan.expected()).unwrap();
-        assert_eq!(expected, r#"{"winget":{"A.New":"maybeAdded"}}"#);
+        assert_eq!(expected, r#"{"winget":{"A.New":"unread"}}"#);
         let report = winget.apply(&plan, &|_| {});
         assert_eq!(report.problems, []);
         assert_eq!(report.done.len(), 1);
@@ -1263,62 +1291,150 @@ mod tests {
 
     #[test]
     fn what_winget_installs_beside_an_app_is_recorded() {
+        const ALL: [&str; 3] = ["Valve.Steam", "Gyan.FFmpeg", "A.New"];
         for code in [0, 1] {
             let temp = tempfile::tempdir().unwrap();
-            let ran = std::cell::Cell::new(false);
+            let ran = Rc::new(Cell::new(false));
+            let has_run = ran.clone();
             let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
                 "install" => {
                     ran.set(true);
                     exit(code, "")
                 }
-                "export" => {
-                    let new = r#"{"PackageIdentifier":"Gyan.FFmpeg","Version":"9"},
-                                 {"PackageIdentifier":"A.New","Version":"1.0"},"#;
-                    let new = if ran.get() { new } else { "" };
-                    let start = r#""Packages":["#;
-                    let export = EXPORT.replacen(start, &format!("{start}{new}"), 1);
-                    std::fs::write(&cmd.args[2], export).unwrap();
-                    ok("")
-                }
-                _ => exit(NOT_FOUND, ""),
+                "list" if cmd.args[1] == "--details" => details(&ALL),
+                "list" if is_details(cmd) => details(&["A.New"]),
+                "list" => exit(NOT_FOUND, ""),
+                _ => exporting(cmd).unwrap(),
+            });
+            let windows = Lists::new(move || {
+                let last = if has_run.get() { 3 } else { 1 };
+                Ok(entries(&ALL[..last]))
             });
             let desired = Desired {
                 packages: vec![package("A.New", Some("1.0"))],
                 ..Desired::default()
             };
             let plan = compare(&desired, &Observed::default()).unwrap();
-            let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
-            let record = serde_json::to_string(&report.apps).unwrap();
-            assert!(record.contains("A.New"), "{record}");
-            assert!(record.contains("Gyan.FFmpeg"), "{record}");
-            assert!(!record.contains("Steam"), "{record}");
+            let winget = Winget {
+                windows: &windows,
+                ..winget(&runner, temp.path())
+            };
+            let record = winget.apply(&plan, &|_| {}).apps;
+            assert_eq!(
+                serde_json::to_value(&record).unwrap(),
+                serde_json::json!({ "winget": { "A.New": "new", "Gyan.FFmpeg": "addedBeside" } })
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_winget_knows_only_after_its_own_install_is_not_ours() {
+        const OLD: &str = r"ARP\User\X64\{477a5ff2}";
+        for (now, new) in [
+            (vec![OLD], OLD),
+            (vec![r"ARP\User\X64\{1}"], r"ARP\User\X64\{1}"),
+            (vec![OLD, r"ARP\User\X64\{1}"], r"ARP\User\X64\{1}"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let ran = Rc::new(Cell::new(false));
+            let has_run = ran.clone();
+            let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
+                "install" => {
+                    ran.set(true);
+                    ok("")
+                }
+                "list" if !ran.get() => exit(NOT_FOUND, ""),
+                "list" if is_details(cmd) => {
+                    ok(&format!("MSYS2 [MSYS2.MSYS2]\nLocal Identifier: {new}\n"))
+                }
+                "list" => ok("Name Id Version\n---\nMSYS2 MSYS2.MSYS2 2\n"),
+                _ => exporting_nothing(cmd),
+            });
+            let windows = Lists::new(move || {
+                let keys = if has_run.get() { &now[..] } else { &[OLD] };
+                let entry = |key: &&str| listed(key, "MSYS2", r"C:\msys64");
+                Ok(keys.iter().map(entry).collect())
+            });
+            let desired = Desired {
+                packages: vec![package("MSYS2.MSYS2", Some("2"))],
+                ..Desired::default()
+            };
+            let winget = Winget {
+                windows: &windows,
+                ..winget(&runner, temp.path())
+            };
+            let plan = compare(&desired, &winget.read(&desired).unwrap()).unwrap();
+            let report = winget.apply(&plan, &|_| {});
+            assert_eq!(report.problems, []);
+            let since = AppRecord::since(&[report.apps], WINGET);
+            assert_eq!(since.ours, [""; 0]);
+            assert!(since.left.contains_key("MSYS2.MSYS2"), "{since:?}");
+        }
+    }
+
+    #[test]
+    fn without_windows_lists_an_app_is_not_ours() {
+        for fails_at in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let runner = Fake::new(|cmd| match cmd.args[0].as_str() {
+                "list" if is_details(cmd) => details(&["A.New"]),
+                "list" => ok("Name Id Version\n---\nNew A.New 1.0\n"),
+                _ => exporting_nothing(cmd),
+            });
+            let reads = Cell::new(0);
+            let windows = Lists::new(move || {
+                reads.set(reads.get() + 1);
+                anyhow::ensure!(reads.get() != fails_at, "access denied");
+                Ok(entries(&["A.Old", "A.New"][..reads.get()]))
+            });
+            let desired = Desired {
+                packages: vec![package("A.New", Some("1.0"))],
+                ..Desired::default()
+            };
+            let plan = compare(&desired, &Observed::default()).unwrap();
+            let winget = Winget {
+                windows: &windows,
+                ..winget(&runner, temp.path())
+            };
+            let report = winget.apply(&plan, &|_| {});
+            assert_eq!(report.done.len(), 1);
+            assert_eq!(report.problems.len(), 1);
+            assert!(report.problems[0].message.contains("access denied"));
+            let since = AppRecord::since(&[report.apps], WINGET);
+            assert_eq!(since.ours, [""; 0]);
+            assert!(since.left.contains_key("A.New"), "{since:?}");
         }
     }
 
     #[test]
     fn a_rollback_finds_an_app_that_only_its_exact_id_finds() {
         let temp = tempfile::tempdir().unwrap();
-        let has_app = std::rc::Rc::new(std::cell::Cell::new(false));
+        let has_app = Rc::new(Cell::new(false));
         let has = has_app.clone();
+        let has_now = has_app.clone();
+        let windows = Lists::new(move || {
+            let last = if has_now.get() { 2 } else { 1 };
+            Ok(entries(&["A.Other", "Mozilla.Firefox"][..last]))
+        });
         let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
             "install" => {
                 has.set(true);
                 ok("")
             }
-            "list" if cmd.args[1] == "--details" => ok("(1/1) Other [A.Other]\nVersion: 1\n"),
+            "list" if cmd.args[1] == "--details" => details(&["A.Other"]),
             "list" if !has.get() || cmd.args[2] != "Mozilla.Firefox" => exit(NOT_FOUND, ""),
-            "list" if cmd.args.contains(&"--details".into()) => {
-                ok("Firefox [Mozilla.Firefox]\nVersion: 2.0\n")
-            }
+            "list" if is_details(cmd) => details(&["Mozilla.Firefox"]),
             "list" => ok("Name Id Version\n---\nFirefox Mozilla.Firefox 2.0\n"),
-
             _ => exporting_nothing(cmd),
         });
         let desired = Desired {
             packages: vec![package("Mozilla.Firefox", Some("2.0"))],
             ..Desired::default()
         };
-        let winget = winget(&runner, temp.path());
+        let winget = Winget {
+            windows: &windows,
+            ..winget(&runner, temp.path())
+        };
         let plan = compare(&desired, &winget.read(&desired).unwrap()).unwrap();
         let done = winget.apply(&plan, &|_| {}).apps;
         for (record, line) in [
@@ -1471,7 +1587,14 @@ mod tests {
     #[test]
     fn the_record_has_every_package_that_came_or_went() {
         let temp = tempfile::tempdir().unwrap();
-        let installed_now = RefCell::new(BTreeSet::new());
+        let installed_now = Rc::new(RefCell::new(BTreeSet::new()));
+        let has_now = installed_now.clone();
+        let windows = Lists::new(move || {
+            let has_now = has_now.borrow();
+            let came = ["A.Came", "A.Broken"].map(|id| has_now.contains(id).then_some(id));
+            let ids: Vec<_> = came.into_iter().flatten().chain(["A.Old"]).collect();
+            Ok(entries(&ids))
+        });
         let runner = Fake::new(move |cmd| {
             if cmd.args[0] == "install" {
                 installed_now.borrow_mut().insert(cmd.args[2].clone());
@@ -1479,7 +1602,11 @@ mod tests {
             let ran = |id: &str| installed_now.borrow().contains(id);
             match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
                 ("install", "A.Restart") => exit(NEEDS_RESTART, ""),
+                ("list", _) if cmd.args[1] == "--details" => details(&["A.Old"]),
                 ("install", "A.Failed" | "A.Broken" | "A.Lost") => exit(1, "error"),
+                ("list", id @ ("A.Came" | "A.Broken")) if ran(id) && is_details(cmd) => {
+                    details(&[id])
+                }
                 ("list", "A.Came") if ran("A.Came") => {
                     ok("Name Id Version\n---\nCame A.Came 1.0\n")
                 }
@@ -1512,14 +1639,18 @@ mod tests {
             },
         )
         .unwrap();
-        let report = winget(&runner, temp.path()).apply(&plan, &|_| {});
+        let winget = Winget {
+            windows: &windows,
+            ..winget(&runner, temp.path())
+        };
+        let report = winget.apply(&plan, &|_| {});
         assert!(report.outcome().is_err());
         assert_eq!(
             serde_json::to_value(&report.apps).unwrap(),
             serde_json::json!({ "winget": {
-                "A.Broken": "added", "A.Came": "added", "A.Restart": "maybeAdded",
-                "A.Bad": "removed", "A.Lost": "removed",
-                "A.Failed": "absent", "A.Lied": "absent",
+                "A.Broken": "new", "A.Came": "new", "A.Restart": "unread",
+                "A.Bad": "removed", "A.Lost": "maybeRemoved",
+                "A.Failed": "unchanged", "A.Lied": "unchanged",
             } })
         );
     }
@@ -1760,7 +1891,12 @@ mod tests {
     fn an_app_that_came_beside_an_earlier_one_is_not_ours_when_its_own_turn_comes() {
         for is_exported in [true, false] {
             let temp = tempfile::tempdir().unwrap();
-            let has_updated = std::cell::Cell::new(false);
+            let has_updated = Rc::new(Cell::new(false));
+            let has_it = has_updated.clone();
+            let windows = Lists::new(move || {
+                let last = if has_it.get() { 2 } else { 1 };
+                Ok(entries(&["A.Kept", "Gyan.FFmpeg"][..last]))
+            });
             let runner = Fake::new(
                 move |cmd| match (cmd.args[0].as_str(), cmd.args[2].as_str()) {
                     ("install", "A.Kept") => {
@@ -1785,6 +1921,12 @@ mod tests {
                         std::fs::write(&cmd.args[2], export).unwrap();
                         ok("")
                     }
+                    ("list", _) if cmd.args[1] == "--details" => {
+                        details(&["A.Kept", "Gyan.FFmpeg"])
+                    }
+                    ("list", "Gyan.FFmpeg") if has_updated.get() && is_details(cmd) => {
+                        details(&["Gyan.FFmpeg"])
+                    }
                     ("list", "Gyan.FFmpeg") if has_updated.get() => {
                         ok("Name Id Version\n---\nF Gyan.FFmpeg 9.0\n")
                     }
@@ -1798,7 +1940,10 @@ mod tests {
                 ],
                 ..Desired::default()
             };
-            let winget = winget(&runner, temp.path());
+            let winget = Winget {
+                windows: &windows,
+                ..winget(&runner, temp.path())
+            };
             let plan = compare(&desired, &winget.read(&desired).unwrap()).unwrap();
             assert_eq!(plan.changes.len(), 2);
             let report = winget.apply(&plan, &|_| {});
