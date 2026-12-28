@@ -423,6 +423,14 @@ struct Unseen {
     originals: Vec<Was>,
 }
 
+/// A write of a file by nix-win that told no end.
+#[derive(Debug)]
+struct Doubted {
+    originals: Vec<Was>,
+    /// What it was to write. `None` for a shortcut, which nobody else writes just so.
+    wanted: Option<Was>,
+}
+
 /// Who left each thing on the PC as it is.
 #[derive(Debug, Default)]
 struct Truth {
@@ -449,14 +457,18 @@ struct Truth {
     half_undone: BTreeMap<String, Vec<Was>>,
     may_be_back: BTreeSet<String>,
     /// What each file that nix-win has a record of was when nix-win last wrote it, or finished
-    /// with it as it was. Anything else there is an edit, whoever's it was before.
-    files: BTreeMap<String, Was>,
+    /// with it as it was. Anything else there is an edit, whoever's it was before. More than one
+    /// when someone else changed it while the first run that looked at it was going.
+    files: BTreeMap<String, Vec<Was>>,
     /// The files that someone else changed while the run was going, and those that it then wrote.
     late_files: BTreeMap<String, Was>,
     overwritten: BTreeMap<String, Was>,
-    /// What was there before a write of nix-win that told no end. Whoever puts that back can't be
-    /// told from a write that never came, and the record has it.
-    doubted_files: BTreeMap<String, Vec<Was>>,
+    /// What the run asked for and may have found before someone else changed it.
+    found_files: BTreeMap<String, Was>,
+    /// Whoever puts back what was there before such a write can't be told from a write that never
+    /// came, and whoever writes what it was to write not from one that did. The record has the
+    /// original, and the config the other.
+    doubted_files: BTreeMap<String, Doubted>,
     /// The tasks of someone else that nix-win wrote over where it had none.
     lost_tasks: Vec<String>,
     is_running: bool,
@@ -465,6 +477,7 @@ struct Truth {
     at_first: Atoms,
     /// What the running switch asks for.
     asked: BTreeSet<String>,
+    asked_files: BTreeMap<String, String>,
     /// Whether it asks for a task that is on.
     task_on: Option<bool>,
     /// The pins can't be known.
@@ -623,9 +636,17 @@ impl Truth {
                 || (self.is_running && is_a_file(&name) && self.asked.contains(&name));
             if self.is_running && self.files.contains_key(&name) {
                 self.late_files.insert(name.clone(), is.clone());
+            } else if was.is_some() && was.as_ref() == self.asked_files.get(&name) {
+                self.found_files.insert(name.clone(), was.clone());
             }
             if by_hand && (is_ours || name == "pins" || name.contains("startupapproved")) {
                 self.by_hand.insert(name.clone());
+            }
+            // Whether a task is on goes with it, and is no edit of its own.
+            let whole = name.trim_end_matches(" is on");
+            if by_hand && is.is_none() && whole != name && !self.ours.contains_key(whole) {
+                self.release(&name);
+                continue;
             }
             // Nobody can see that they wrote what nix-win had there, so either is right.
             if let Some(unseen) = self.unseen_edits.get(&name)
@@ -669,6 +690,9 @@ impl Truth {
 
     fn asks(&mut self, wanted: &Wanted) {
         self.asked = asked(wanted);
+        let settings = wanted.settings.iter();
+        let files = settings.filter_map(|want| contents_of(&want.setting));
+        self.asked_files = files.collect();
         self.task_on = wanted.settings.iter().find_map(|want| match &want.setting {
             Setting::ScheduledTask(task) => Some(task.enable),
             _ => None,
@@ -678,8 +702,10 @@ impl Truth {
     fn begin(&mut self, fake: &FakePc) {
         self.nix_win_worked(fake);
         self.asked.clear();
+        self.asked_files.clear();
         self.late_files.clear();
         self.overwritten.clear();
+        self.found_files.clear();
         self.at_first = self.last.clone();
         self.is_running = true;
         self.mine.values_mut().for_each(|mine| mine.is_old = true);
@@ -994,11 +1020,19 @@ impl Story<'_> {
     // It needs no word of nix-win's: the PC, and which files have a record.
     fn assert_no_edited_file_is_replaced(&self, force: bool, is_finished: bool) {
         let truth = &mut *self.truth.borrow_mut();
+        let doubted_files = std::mem::take(&mut truth.doubted_files);
+        for (name, doubted) in &doubted_files {
+            let was = truth.at_first.get(name).cloned();
+            if doubted.wanted.as_ref() == Some(&was) && !doubted.originals.contains(&was) {
+                truth.files.insert(name.clone(), vec![was]);
+                truth.ours.insert(name.clone(), doubted.originals.clone());
+            }
+        }
         let edited = truth.files.iter().filter(|(name, left)| {
             let was = truth.at_first.get(*name).cloned();
-            let doubted = truth.doubted_files.get(*name);
-            let is_known = doubted.is_none_or(|of| !of.contains(&was));
-            is_known && was != **left && truth.last.get(*name) != was.as_ref()
+            let doubted = doubted_files.get(*name);
+            let is_known = doubted.is_none_or(|of| !of.originals.contains(&was));
+            is_known && !left.contains(&was) && truth.last.get(*name) != was.as_ref()
         });
         let mut edited: BTreeSet<&String> = edited.map(|(name, _)| name).collect();
         edited.retain(|name| !force && truth.written.contains(*name));
@@ -1034,17 +1068,29 @@ impl Story<'_> {
         let undone: BTreeSet<String> = undone.map(file_atom).collect();
         let begun = state.settings.iter();
         let begun = begun.filter(|kept| json!(kept.record)["stage"] == "open");
-        let begun = begun.filter_map(|kept| file_of(&kept.setting).map(file_atom));
-        let originals = |name: String| Some((name.clone(), truth.ours.get(&name)?.clone()));
-        truth.doubted_files = begun.filter_map(originals).collect();
+        let doubted = begun.filter_map(|kept| {
+            let name = file_atom(file_of(&kept.setting)?);
+            let is = || vec![truth.last.get(&name).cloned()];
+            let originals = truth.ours.get(&name).cloned().unwrap_or_else(is);
+            let wanted = contents_of(&kept.setting).map(|(_, contents)| Some(contents));
+            Some((name, Doubted { originals, wanted }))
+        });
+        truth.doubted_files = doubted.collect();
         for name in held {
+            // Also a run that ended early may have found it as its config asks.
+            let is = truth.last.get(&name);
+            let is_found = is.is_some() && is == truth.asked_files.get(&name);
             let is_known = is_finished
+                || is_found
                 || truth.written.contains(&name)
                 || undone.contains(&name)
                 || !truth.files.contains_key(&name);
             if is_known && !truth.late_files.contains_key(&name) {
                 let is = truth.last.get(&name).cloned();
-                truth.files.insert(name, is);
+                let found = truth.found_files.remove(&name);
+                truth
+                    .files
+                    .insert(name, [is].into_iter().chain(found).collect());
             }
         }
     }
@@ -1375,6 +1421,14 @@ impl Story<'_> {
     }
 }
 
+fn contents_of(setting: &Setting) -> Option<(String, String)> {
+    let Setting::File(file) = setting else {
+        return None;
+    };
+    let contents = String::from_utf8_lossy(&file.contents.0).into_owned();
+    Some((file_atom(&file.path), contents))
+}
+
 fn asked(wanted: &Wanted) -> BTreeSet<String> {
     let own = wanted.settings.iter().map(|want| want.setting.clone());
     let user = wanted.user_registry.iter().cloned().map(Setting::Registry);
@@ -1437,7 +1491,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188, 4_030_129])
             .chain([31_005_591, 31_006_956, 31_008_626, 31_017_147, 32_000_981])
             .chain([
-                33_003_000, 33_004_835, 33_005_207, 33_006_125, 33_055_200, 33_064_072,
+                33_003_000, 33_004_835, 33_005_207, 33_006_125, 33_055_200, 33_064_072, 33_086_969,
             ])
             .collect::<Vec<u64>>(),
     };
