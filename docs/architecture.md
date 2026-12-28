@@ -236,6 +236,10 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   too when another one needs `--force`. nova-nix keeps it and says where.
 - **A record of nova-nix that has another form** than the pinned one's, or none: what someone changed of its settings then
   stops the switch as a file does, and `--force` replaces it without a copy.
+- **The mouse.** Of `HKCU\Control Panel\Mouse`, nova-nix also puts `MouseSpeed`, `MouseThreshold1` and `MouseThreshold2` in
+  force, but only when it writes them. One that someone changed and that the config still asks for is written back by
+  win-rebuild, so nova-nix has nothing left to do: the switch lists it as set again, but the mouse keeps the user's choice
+  until the next sign-in. No option of ours sets these, only a raw registry value.
 - **`restore` and nova-nix:** `nova-nix pc remove` leaves what someone changed and fails, so `restore` ends as partial and
   names it.
 - **A shell or file manager value** that another program set to just what nix-win has there is put back as nix-win's.
