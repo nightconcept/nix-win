@@ -1035,6 +1035,10 @@ impl Work<'_, '_> {
             }
             _ => return Ok(()),
         };
+        // Most kinds have one part, and take what was found whichever places they are asked for.
+        if places.is_empty() {
+            return Ok(());
+        }
         setting.adopt(&found, &mut self.open.state.settings[at].record, &places)
     }
 

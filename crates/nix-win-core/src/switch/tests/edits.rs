@@ -505,6 +505,22 @@ fn a_place_that_another_setting_takes_keeps_its_first_original_whoever_changed_i
     }
 }
 
+// Its record still has the key that nix-win made for an earlier value, but no value of nix-win's.
+#[test]
+fn a_value_that_nix_win_has_no_more_is_the_users_when_another_setting_takes_its_place() {
+    let bench = bench();
+    let pc = bench.fake.pc();
+    let raw = registry(RUN, "App", json!({ "type": "binary", "value": "0102" }));
+    bench.switch(&bench.plan("1", vec![raw]));
+    bench.switch(&bench.plan("2", vec![absent(RUN, "App")]));
+    put(&pc, RUN, "App", "mine");
+    let done = bench.switch(&bench.plan("3", vec![start(Some("a.exe"))]));
+    assert_eq!(done.problems, [""; 0]);
+    bench.restore();
+    let mine = value_of(&bench, RUN, "App");
+    assert_eq!(mine.as_deref(), Some("\"mine\""));
+}
+
 #[test]
 fn an_edited_value_of_nova_nix_that_win_rebuild_takes_keeps_its_first_original() {
     let bench = before_nix_win();
