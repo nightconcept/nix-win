@@ -938,6 +938,30 @@ fn a_file_that_nix_win_only_found_stays_when_someone_changes_it_while_a_switch_r
 }
 
 #[test]
+fn a_file_that_a_restore_put_back_but_could_not_read_again_is_no_edit() {
+    let file = setting("file", json!({ "path": LINK, "contents": "YQ==" }));
+    let mut failed = 0;
+    for reads in 0..20 {
+        let bench = bench();
+        let pc = bench.fake.pc();
+        pc.files.write(LINK.as_ref(), b"original").unwrap();
+        let plan = bench.plan("1", vec![file.clone()]);
+        bench.switch(&plan);
+        bench.seen.fail_read_after(Some(reads));
+        let done = bench.restore();
+        bench.seen.fail_read_after(None);
+        failed += usize::from(!done.problems.is_empty());
+        let done = bench.try_switch(&plan, Target::Config, false);
+        let done = done.unwrap_or_else(|error| panic!("after {reads} reads: {error:#}"));
+        assert_eq!(done.problems, [""; 0]);
+        bench.restore();
+        let back = pc.files.read(LINK.as_ref()).unwrap();
+        assert_eq!(back.unwrap(), b"original", "after {reads} reads");
+    }
+    assert!(failed > 1);
+}
+
+#[test]
 fn a_file_that_someone_changed_to_what_the_config_asks_for_is_in_nobodys_way() {
     let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
     let bench = bench();

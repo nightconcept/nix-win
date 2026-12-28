@@ -579,8 +579,13 @@ pub trait Kind: Serialize + DeserializeOwned {
             return Ok(outcome);
         }
         let left = self.changed_by_hand(&live, record);
+        let begun = record.clone();
         let done = self.put_back(pc, &live, record);
         let written = self.write_down(pc, record, &live);
+        if written.is_err() && begun.is_undoing() {
+            // As after a kill: `settle` then knows that it was an undo.
+            *record = begun;
+        }
         let mut outcome = done?;
         outcome.changed &= written?;
         if outcome.pending.is_none() && outcome.changed_by_hand.is_none() {
