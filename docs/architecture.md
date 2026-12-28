@@ -169,7 +169,12 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **What counts as an edit in some kinds.** For a service only the start type
   counts, since services start and stop by themselves; whether it runs is no reason to keep or to lose the start type.
   Turning a task or a startup entry that nix-win made on or off counts too, but an undo still takes it away. Windows writes
-  that into the task's XML, so it is left out where two are compared. A Store app
+  that into the task's XML, so it is left out where two are compared.
+  A task that someone made again under the name of one of nix-win's has no longer `nix-win` as its `<Source>`. Two things
+  tell it from a task that was never nix-win's: that mark in the task, and the record, which has the task that nix-win
+  made there and what was there before. With such a record the task is set again like any setting, and its whole XML goes
+  to `replaced/`, to be imported from there. Without one, the switch is refused before the prompt, also with `--force`.
+  A Store app
   that is back after nix-win removed it counts. The
   taskbar's layout is nix-win's own file: it is written again, and a copy of the edited one is kept.
 - **A file with something of its own.** A file or shortcut that is a symbolic link is refused before anything changes, also
@@ -216,6 +221,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   leaves it off and says so.
 - **A kill while nova-nix works,** in the moment between its write and win-rebuild's, leaves the original at a value that the
   config dropped and someone else had changed. What they had set is then only in `replaced/`.
+- **A task made again after a run without an end.** An undo or an apply that told no end may have deleted nix-win's own task,
+  or may never have made it. A task without nix-win's mark that is there then counts as someone else's: the switch is
+  refused until it is renamed or deleted, and an undo leaves it.
 - **`--force` and nova-nix's files:** a file that someone edits between win-rebuild's last look and nova-nix's write is replaced
   too when another one needs `--force`. nova-nix keeps it and says where.
 - **A record of nova-nix that has another form** than the pinned one's, or none: what someone changed of its settings then
