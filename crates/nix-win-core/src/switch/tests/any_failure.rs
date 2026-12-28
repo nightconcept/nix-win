@@ -650,6 +650,8 @@ impl Truth {
 /// What a seed did so far.
 struct Story<'a> {
     bench: &'a Bench,
+    /// The PC before any run.
+    before: Atoms,
     places: Vec<Setting>,
     truth: Rc<RefCell<Truth>>,
     edits: usize,
@@ -844,7 +846,11 @@ impl Story<'_> {
         let book = self.bench.user.book.borrow();
         let records = state.settings.iter().map(|kept| &kept.record);
         let mut records = records.chain(book.iter().map(|(_, record)| record));
-        records.any(|record| holds(&json!(record)["original"], &wrote))
+        records.any(|record| {
+            let original = &json!(record)["original"];
+            let start = serde_json::from_value::<StartType>(original["startupType"].clone());
+            holds(original, &wrote) || start.is_ok_and(|start| format!("{start:?}") == shown)
+        })
     }
 
     // A task that is someone else's from now on may still be wanted on or off, and is then theirs
@@ -892,7 +898,10 @@ impl Story<'_> {
 
     // Whether someone edited one of the settings that a line names.
     fn is_edit(&self, truth: &Truth, line: &str) -> bool {
-        let of = self.places.iter().filter(|s| line.contains(&s.target()));
+        let of = self.places.iter().filter(|s| {
+            let place = s.key().replace("\\\\", "\\");
+            line.contains(&s.target()) || line.starts_with(&place)
+        });
         let mut names = of.flat_map(may_ask).map(|(name, _)| name);
         names.any(|name| truth.by_hand.contains(&name) || self.is_unsure(&name))
     }
@@ -960,9 +969,10 @@ impl Story<'_> {
             let is_known = is_told(name) || (is_as_made && self.lost_a_word) || is_as_asked;
             // nix-win had left it to them, so to another setting it is the original.
             let was_left = !is_told(name) && self.truth.borrow().told.contains(name);
-            // Its place was free by then, so who has it now has the edit as its original.
+            // Its place was free by then, so who has it now has the edit as its original. It was
+            // also free if what nix-win was to write there last was the original.
             if was_left
-                || !mine.is_old
+                || (!mine.is_old || mine.was_back)
                     && mine
                         .left
                         .as_deref()
@@ -1174,29 +1184,40 @@ impl Story<'_> {
         assert_reached(self.bench, wanted, &done, &self.to_string());
         let asked = asked(wanted);
         let truth = self.truth.borrow();
-        for name in truth.not_back().map(|(name, _)| name) {
+        for (name, of) in truth.not_back() {
             let is_known = asked.contains(name) || truth.told.contains(name);
             assert!(
-                is_known || !done.waits.is_empty() || name == "pins",
-                "nothing asks for {name} any more\n{self}"
+                is_known
+                    || !done.waits.is_empty()
+                    || name == "pins"
+                    || self.may_have_been_so(&truth, name, of),
+                "nothing asks for {name} any more, was {of:?}, now {:?}\n{self}",
+                truth.last.get(name)
             );
         }
         drop(truth);
         done
     }
 
-    fn assert_is_back(&self, before: &Atoms) {
+    // It went and came, or someone else turned it after a run that told no end. So what it is now
+    // may be how it was.
+    fn may_have_been_so(&self, truth: &Truth, name: &str, was: &[Was]) -> bool {
+        let is_first = truth.last.get(name) == self.before.get(name);
+        (self.comers.is_some() || is_first)
+            && is_a_switch(name, was.last().unwrap())
+            && self.is_unsure(name)
+    }
+
+    fn assert_is_back(&self) {
         let truth = self.truth.borrow();
         for (name, was) in truth.not_back() {
-            // It went and came, so what it is now may be how it came.
-            let is_comer = self.comers.is_some() && is_a_switch(name, was.last().unwrap());
             assert!(
-                (name == "pins" && truth.unseen) || (is_comer && self.is_unsure(name)),
+                (name == "pins" && truth.unseen) || self.may_have_been_so(&truth, name, was),
                 "{name} was {was:?}, now {:?}\n{self}",
                 truth.last.get(name)
             );
         }
-        for (name, was, is) in changed(before, &truth.last) {
+        for (name, was, is) in changed(&self.before, &truth.last) {
             let is_hidden = || {
                 let world = self.bench.fake.world();
                 let mut hidden = world.hidden_services.iter();
@@ -1273,6 +1294,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         // The last ones found something that none of the first did.
         Err(_) => (0..300)
             .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188, 4_030_129])
+            .chain([31_005_591, 31_006_956, 31_008_626, 31_017_147, 32_000_981])
             .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
@@ -1364,6 +1386,7 @@ fn run_seed(seed: u64) {
         told: BTreeSet::new(),
         lost_the_pins: false,
         runs: runs.collect(),
+        before,
         comers,
         is_calm,
     };
@@ -1461,7 +1484,7 @@ fn run_seed(seed: u64) {
     let done = bench.restore();
     story.ran("restore", &Ok(done.clone()));
     assert_eq!(done.problems, Vec::<String>::new(), "{story}");
-    story.assert_is_back(&before);
+    story.assert_is_back();
     let state = bench.state();
     assert!(
         state.settings.iter().all(|kept| waits(&done, kept)),
