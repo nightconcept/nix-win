@@ -69,6 +69,14 @@ pub fn listed(id: &str, name: &str, folder: &str) -> Entry {
     }
 }
 
+/// The same, with the command that uninstalls it.
+pub fn uninstalled_by(command: &str, entry: Entry) -> Entry {
+    Entry {
+        uninstall: vec![String::new(), command.into()],
+        ..entry
+    }
+}
+
 pub fn exit(code: i32, stdout: &str) -> Output {
     Output {
         code,

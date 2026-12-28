@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 
-use crate::testing::{Fake, Lists, Random, exit, listed, ok};
+use crate::testing::{Fake, Lists, Random, exit, listed, ok, uninstalled_by};
 use crate::{Action, AppRecord, Change, Cmd, Manager, Output, npm, winget};
 
 const NAMES: [&str; 5] = ["A.One", "A.Two", "A.Three", "A.Four", "A.Five"];
@@ -17,6 +17,8 @@ const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum By {
     NixWin,
+    /// winget's install for nix-win, which failed all the same.
+    Failed,
     Beside,
     Hand,
 }
@@ -27,6 +29,8 @@ struct Key {
     id: String,
     name: String,
     folder: String,
+    /// The path of the program that uninstalls it.
+    uninstaller: String,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +116,11 @@ impl Pc {
             id,
             name: format!("{name} {version}"),
             folder: String::new(),
+            uninstaller: match self.random.below(4) {
+                0 => String::new(),
+                1 => "MsiExec.exe".into(),
+                _ => format!(r"C:\Apps\{name}\uninstall.exe"),
+            },
         }
     }
 
@@ -122,8 +131,8 @@ impl Pc {
         let way = match self.is_npm {
             true => 0,
             // Most take the old copy away first.
-            false if self.is_killed => 4,
-            false => self.random.below(6),
+            false if self.is_killed => 5,
+            false => self.random.below(7),
         };
         self.events.push(format!("over {name}, way {way}, {key:?}"));
         let app = self.apps.get_mut(name).unwrap();
@@ -136,8 +145,14 @@ impl Pc {
         match way {
             0 | 1 => {}
             2 => app.keys = vec![key],
-            3 => {
-                key.folder = app.keys[0].folder.to_uppercase();
+            3 | 4 => {
+                // Another name, and only one thing that tells whose files they are.
+                let old = &app.keys[0];
+                key.folder = old.folder.to_uppercase();
+                key.uninstaller = match old.folder.is_empty() {
+                    true => old.uninstaller.to_uppercase().replace('\\', "/"),
+                    false => String::new(),
+                };
                 app.keys.push(key);
             }
             _ => {
@@ -159,15 +174,18 @@ impl Pc {
             By::NixWin if self.taken.contains(name) => By::Hand,
             by => by,
         };
-        if by != By::NixWin && self.random.chance(40) {
+        if matches!(by, By::Hand | By::Beside) && self.random.chance(40) {
             self.unknown.insert(name.into());
         }
         let is_seen = !self.unknown.contains(name) && !self.hidden.iter().any(|h| h == name);
         let mut key = self.new_key(name, version);
-        if by == By::Hand && self.random.chance(50) {
-            // An older installer had another name for it.
+        if matches!(by, By::Hand | By::Beside) && self.random.chance(50) {
+            // An older installer, or the one of another app, has another name for it.
             key.name = format!("Former {name}");
-            key.folder = format!(r"C:\Apps\{name}\");
+            match self.random.chance(50) {
+                true => key.folder = format!(r"C:\Apps\{name}\"),
+                false => key.uninstaller = format!(r"C:\Apps\{name}\uninstall.exe"),
+            }
         }
         let is_new = self.was_ever_there.insert(name.into());
         let app = App {
@@ -175,7 +193,7 @@ impl Pc {
             by,
             keys: vec![key],
             is_swapped: self.brought.contains(name) && !self.seen_gone.contains(name),
-            must_be_named: by == By::Beside && is_new && is_seen,
+            must_be_named: is_new && (by == By::Failed || by == By::Beside && is_seen),
         };
         self.apps.insert(name.into(), app);
         if by == By::NixWin {
@@ -208,7 +226,12 @@ impl Pc {
         self.events.push(format!("install {name}: {works}"));
         if works || self.random.chance(30) {
             self.unknown.remove(name);
-            self.arrive(name, version, By::NixWin);
+            // Of npm and Scoop, nix-win owns what a failed install left.
+            let by = match works || self.is_npm {
+                true => By::NixWin,
+                false => By::Failed,
+            };
+            self.arrive(name, version, by);
         }
         let other = NAMES[self.random.below(NAMES.len())];
         if !self.is_npm && self.random.chance(30) && !self.apps.contains_key(other) && other != name
@@ -291,7 +314,10 @@ impl Pc {
     fn lists(&mut self) -> anyhow::Result<Vec<winget::Entry>> {
         anyhow::ensure!(!self.fails(15), "access denied");
         let keys = self.apps.values().flat_map(|app| &app.keys);
-        let entries = keys.map(|key| listed(&key.id, &key.name, &key.folder));
+        let entries = keys.map(|key| {
+            let command = format!("\"{}\" /S", key.uninstaller);
+            uninstalled_by(&command, listed(&key.id, &key.name, &key.folder))
+        });
         Ok(entries.collect())
     }
 

@@ -126,16 +126,46 @@ fn words(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether both may be the same app: in one folder, or with a name that is the start of the other's.
+/// The path of the program that a command to uninstall starts. `None` for one that says nothing of whose
+/// app it is: msiexec, a part of Windows, or a name without a path.
+fn uninstaller(command: &str) -> Option<String> {
+    let command = command.to_lowercase().replace('/', "\\");
+    let is_quoted = command.trim_start().starts_with('"');
+    let text = command.split('"').find(|part| !part.trim().is_empty())?;
+    // A path with spaces isn't always between quotes.
+    let mut ends = text.match_indices(".exe").map(|(at, end)| at + end.len());
+    let path = match ends.find(|end| text[*end..].is_empty() || text[*end..].starts_with(' ')) {
+        Some(end) => &text[..end],
+        None if is_quoted => text,
+        None => text.split_whitespace().next()?,
+    };
+    let parts: Vec<_> = path.split('\\').filter(|part| !part.is_empty()).collect();
+    let path = parts.join("\\");
+    let windows = std::env::var("SystemRoot").map(|folder| folder.to_lowercase() + "\\");
+    let is_shared = parts.len() < 2
+        || path.ends_with("\\msiexec.exe")
+        || windows.is_ok_and(|windows| path.starts_with(&windows));
+    (!is_shared).then(|| path.trim().to_string())
+}
+
+/// Whether both may be the same app: in one folder, with one program to uninstall them, or with a name that
+/// is the start of the other's.
 fn may_be_same(a: &Entry, b: &Entry) -> bool {
     let folder = |entry: &Entry| {
         let folder = entry.folder.replace('/', "\\").to_lowercase();
         folder.trim_matches(['"', '\\', ' ']).to_string()
     };
+    let uninstallers = |entry: &Entry| -> BTreeSet<_> {
+        let commands = entry.uninstall.iter();
+        commands
+            .filter_map(|command| uninstaller(command))
+            .collect()
+    };
     let (one, other) = (words(&a.name), words(&b.name));
     let has_names = !one.is_empty() && !other.is_empty();
     (has_names && (one.starts_with(&other) || other.starts_with(&one)))
         || (!folder(a).is_empty() && folder(a) == folder(b))
+        || !uninstallers(a).is_disjoint(&uninstallers(b))
 }
 
 pub fn ids(entries: &[Entry]) -> BTreeSet<&str> {
@@ -169,7 +199,7 @@ pub fn is_new(before: &[Entry], after: &[Entry], named: &[String]) -> Option<boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Fake, exit, listed as entry};
+    use crate::testing::{Fake, exit, listed as entry, uninstalled_by};
 
     #[test]
     fn an_app_is_new_only_when_nothing_else_can_be_it() {
@@ -206,6 +236,41 @@ mod tests {
         }
         let two = [named[0].clone(), old[0].id.clone()];
         assert_eq!(is_new(&old, &with(new), &two), None, "two copies");
+    }
+
+    #[test]
+    fn an_app_with_the_uninstall_program_of_another_may_be_that_one() {
+        let is_new = |one: &str, other: &str| {
+            let old = uninstalled_by(one, entry(r"ARP\Machine\X86\old", "Old Name", ""));
+            let new = uninstalled_by(other, entry(r"ARP\User\X64\new", "The App", ""));
+            let named = [new.id.clone()];
+            super::is_new(std::slice::from_ref(&old), &[old.clone(), new], &named)
+        };
+        let program = r#""C:\Program Files\The App\uninstall.exe" /S"#;
+        for same in [
+            r"C:\Program Files\The App\Uninstall.exe",
+            r"c:\program files\the app\UNINSTALL.EXE --mode x.exe",
+            r#""C:/Program Files/The App\\uninstall.exe"  "C:\a.exe""#,
+            r#"  "C:\Program Files\The App\uninstall.exe" _?=C:\Program Files"#,
+        ] {
+            assert_eq!(is_new(program, same), None, "{same}");
+            assert_eq!(is_new(same, program), None, "{same}");
+        }
+        let script = r"C:\App\uninstall /S";
+        assert_eq!(is_new(script, r"C:\App\uninstall -q"), None);
+        assert_eq!(is_new(program, script), Some(true));
+        assert_eq!(is_new(program, r"D:\Other\uninstall.exe"), Some(true));
+        let windows = std::env::var("SystemRoot").unwrap();
+        for shared in [
+            "",
+            "MsiExec.exe /X{1}",
+            r"D:\Tools\msiexec.exe /X{1}",
+            &format!(r#""{windows}\SysWOW64\rundll32.exe" x.dll,Uninstall"#),
+            &format!("{}/system32/cmd.exe /c x", windows.to_uppercase()),
+            "winget uninstall --product-code An.App",
+        ] {
+            assert_eq!(is_new(shared, shared), Some(true), "{shared}");
+        }
     }
 
     #[test]

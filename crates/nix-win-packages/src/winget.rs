@@ -690,7 +690,7 @@ impl Winget<'_> {
     /// the wanted one is a problem.
     ///
     /// An install makes an app nix-win's own when Windows' lists, read right before and right after it,
-    /// show that the app is new. What came beside an app, such as a dependency, is in the record too.
+    /// show that the app is new, and winget calls it a success. What came beside an app, such as a dependency, is in the record too.
     ///
     /// Accepts the terms of winget's sources. When they kept the plan from being made, it is made now.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
@@ -759,6 +759,8 @@ impl Winget<'_> {
                 let is_new = lists.filter(|_| is_done).and_then(|(before, after)| {
                     windows::is_new(&before, &after, &self.entries_of(id).ok()?)
                 });
+                // What a failed install leaves isn't known to be the app.
+                let is_new = is_new.filter(|is_new| !is_new || ran.is_ok());
                 report.apps.note_new(WINGET, id, is_new);
             } else {
                 let is_there = match &found {
@@ -1292,7 +1294,7 @@ mod tests {
     #[test]
     fn what_winget_installs_beside_an_app_is_recorded() {
         const ALL: [&str; 3] = ["Valve.Steam", "Gyan.FFmpeg", "A.New"];
-        for code in [0, 1] {
+        for (code, fate) in [(0, "new"), (1, "unread")] {
             let temp = tempfile::tempdir().unwrap();
             let ran = Rc::new(Cell::new(false));
             let has_run = ran.clone();
@@ -1322,7 +1324,7 @@ mod tests {
             let record = winget.apply(&plan, &|_| {}).apps;
             assert_eq!(
                 serde_json::to_value(&record).unwrap(),
-                serde_json::json!({ "winget": { "A.New": "new", "Gyan.FFmpeg": "addedBeside" } })
+                serde_json::json!({ "winget": { "A.New": fate, "Gyan.FFmpeg": "addedBeside" } })
             );
         }
     }
@@ -1648,7 +1650,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&report.apps).unwrap(),
             serde_json::json!({ "winget": {
-                "A.Broken": "new", "A.Came": "new", "A.Restart": "unread",
+                "A.Broken": "unread", "A.Came": "new", "A.Restart": "unread",
                 "A.Bad": "removed", "A.Lost": "maybeRemoved",
                 "A.Failed": "unchanged", "A.Lied": "unchanged",
             } })

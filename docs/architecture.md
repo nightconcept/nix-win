@@ -141,12 +141,16 @@ and `Packages` compares and applies them. `kinds/package.rs` only lets their ent
 - **Whose a winget app is.** winget can miss an app that is installed until it runs that app's installer over it.
   So `winget/windows.rs` reads Windows' own lists right before and after each install: the Uninstall keys and
   the Store apps. An app is nix-win's only when its entry is new, no other entry went, and none from before has
-  the same folder or a name that may be the same. winget only says which entry an id has. Any doubt leaves the
-  app: a list that can't be read, a restart, a killed run, or a record without this proof.
-  - Too careful: a dependency that replaces its older entry during an install makes that app count as in doubt.
-  - Not seen: a copy in no list, such as an unpacked one; an app that comes by hand while an install runs; and
-    one that was removed and installed again by hand while no switch looked. A font has no entry, so it always
-    stays. An app that came beside another is named only if winget has an id for it by the end of the run.
+  the same folder, the same uninstall program or a name that may be the same. winget only says which entry an id
+  has. Any doubt leaves the app: a list that can't be read, a failed install, a restart, a killed run, or a
+  record without this proof. msiexec and programs in Windows' own folder say nothing of whose an app is.
+  - Too careful: a dependency that replaces its older entry during an install makes that app count as in doubt,
+    and so does an uninstall program that several apps share, as Steam's games do.
+  - Not seen: a copy in no list, such as an unpacked one; an old entry that stays beside a new one with another
+    name, unless both have the same folder or uninstall program, written alike; an app that comes by hand while an
+    install runs; and one that was removed and installed again by hand while no switch looked. A font has no
+    entry, so it always stays. An app that came beside another is named only if winget has an id for it by the
+    end of the run.
 - **Scoop's downloads.** A cached file saves a download only if it has the hash of the locked manifest. An app
   without a download for this PC is a problem in the plan. A need named with its bucket moves the app there.
 - **The lock.** A `Session` has one `RunLock`. A command takes it with `hold_lock`, and can then call others.
