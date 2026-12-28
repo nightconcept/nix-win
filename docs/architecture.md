@@ -211,6 +211,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   leaves it off and says so.
 - **A kill while nova-nix works,** in the moment between its write and win-rebuild's, leaves the original at a value that the
   config dropped and someone else had changed. What they had set is then only in `replaced/`.
+- **`--force` and nova-nix's files:** a file that someone edits between win-rebuild's last look and nova-nix's write is replaced
+  too when another one needs `--force`. nova-nix keeps it and says where.
 - **A record of nova-nix that has another form** than the pinned one's, or none: what someone changed of its settings then
   stops the switch as a file does, and `--force` replaces it without a copy.
 - **`restore` and nova-nix:** `nova-nix pc remove` leaves what someone changed and fails, so `restore` ends as partial and
