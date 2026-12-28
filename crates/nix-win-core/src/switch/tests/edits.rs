@@ -893,6 +893,11 @@ fn a_file_that_nix_win_only_found_or_put_back_is_replaced_only_with_force() {
                 let now = pc.files.read(LINK.as_ref()).unwrap();
                 assert_eq!(now.as_deref(), theirs, "{case}");
 
+                let changes = bench
+                    .run(|engine, open| engine.compare(&open.state, None, &plan, Target::Config));
+                let changes = changes.unwrap();
+                assert_eq!(changes.changed(false), [""; 0], "{case}");
+
                 let done = bench.try_switch(&plan, Target::Config, true).unwrap();
                 assert_eq!(done.problems, [""; 0], "{case}");
                 assert!(is_so(next, &pc), "{case}");

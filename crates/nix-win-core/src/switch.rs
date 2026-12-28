@@ -168,6 +168,8 @@ struct Line {
     admin: bool,
     /// It runs at every switch, whatever the PC has.
     runs: bool,
+    /// An edited file, which stops a switch without `--force`.
+    needs_force: bool,
 }
 
 impl std::fmt::Display for Line {
@@ -195,17 +197,19 @@ impl Changes {
         self.lines.iter().map(Line::to_string).collect()
     }
 
-    /// What isn't as nix-win set it any more, and is set again. `lines` leaves it out.
-    pub fn changed(&self) -> Vec<String> {
-        self.changed.iter().map(Line::to_string).collect()
+    /// What isn't as nix-win set it any more, and is set again. `lines` leaves it out. Without
+    /// `force` so do the edited files, since they are in [`Changes::refusal`].
+    pub fn changed(&self, force: bool) -> Vec<String> {
+        let changed = self.changed.iter();
+        let changed = changed.filter(|line| force || !line.needs_force);
+        changed.map(Line::to_string).collect()
     }
 
-    pub fn say_changed(&self, say: &dyn Fn(&str)) {
-        if !self.changed.is_empty() {
+    pub fn say_changed(&self, say: &dyn Fn(&str), force: bool) {
+        let changed = self.changed(force);
+        if !changed.is_empty() {
             say(CHANGED);
-            self.changed()
-                .iter()
-                .for_each(|line| say(&format!("  {line}")));
+            changed.iter().for_each(|line| say(&format!("  {line}")));
         }
     }
 
@@ -383,9 +387,14 @@ impl Engine<'_> {
             option: BY_NOVA_NIX.into(),
             admin: false,
             runs: false,
+            needs_force: false,
         };
         let files = changes.edited_by_nova_nix.iter();
-        let mut lines: Vec<Line> = files.map(|item| line(format!("replace {item}"))).collect();
+        let files = files.map(|item| Line {
+            needs_force: true,
+            ..line(format!("replace {item}"))
+        });
+        let mut lines: Vec<Line> = files.collect();
         for edit in edited {
             let at = edit.setting().key();
             let user = wanted.user_registry.iter().find(|value| place(value) == at);
@@ -504,6 +513,7 @@ impl Engine<'_> {
                         option: kept.option.clone(),
                         admin: false,
                         runs: false,
+                        needs_force: false,
                     });
                 }
             }
@@ -530,6 +540,7 @@ impl Engine<'_> {
                 option: kept.option.clone(),
                 admin,
                 runs: false,
+                needs_force: false,
             });
         };
         match undo {
@@ -597,6 +608,7 @@ impl Engine<'_> {
                     option: option.to_string(),
                     admin,
                     runs: false,
+                    needs_force: false,
                 });
             }
         }
@@ -604,6 +616,10 @@ impl Engine<'_> {
             matches!(comparison, Comparison::Differs(_)) && restarts_explorer(setting);
         let runs = matches!(comparison, Comparison::Runs(_));
         if let Comparison::Differs(text) | Comparison::Runs(text) = comparison {
+            // Also as what takes the place of an edited file.
+            let mut edited = changes.edited.iter();
+            let places = setting.places();
+            let needs_force = edited.any(|edited| edited.setting.places() == places);
             let lines = match is_changed {
                 true => &mut changes.changed,
                 false => &mut changes.lines,
@@ -613,6 +629,7 @@ impl Engine<'_> {
                 option: option.to_string(),
                 admin: setting.needs_admin(),
                 runs,
+                needs_force,
             });
         }
         changes.found.push(live);
@@ -654,7 +671,7 @@ impl Engine<'_> {
         for line in changes.lines() {
             (self.say)(&line);
         }
-        changes.say_changed(self.say);
+        changes.say_changed(self.say, force);
         let generation = self.begin(open, wanted, target, &changes)?;
         let mut work = Work {
             engine: self,

@@ -255,11 +255,11 @@ impl<'a> Session<'a> {
     pub fn check(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let path = self.build(flake)?;
         let changes = self.changes(&self.look()?, &self.wanted(&path)?)?;
-        if let Some(why) = changes.refused_by_nova_nix {
-            bail!("{why}");
-        }
-        changes.say_changed(self.say);
+        changes.say_changed(self.say, false);
         self.say_package_problems(&path)?;
+        if let Some(refusal) = changes.refusal(Target::Config, false) {
+            bail!("a switch wouldn't start: {refusal}");
+        }
         Ok(path)
     }
 
@@ -356,8 +356,9 @@ impl<'a> Session<'a> {
             "\nEverything else, by win-rebuild:",
             &changes.lines().join("\n"),
         );
-        if !changes.changed().is_empty() {
-            part(&format!("\n{CHANGED}"), &changes.changed().join("\n"));
+        let changed = changes.changed(false);
+        if !changed.is_empty() {
+            part(&format!("\n{CHANGED}"), &changed.join("\n"));
         }
         if !wanted.not_applied.is_empty() {
             part(&format!("\n{NOT_APPLIED}"), &wanted.not_applied.join("\n"));

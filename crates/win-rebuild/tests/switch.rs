@@ -337,6 +337,28 @@ fn a_hand_edit_is_shown_and_only_replaced_by_force() {
 }
 
 #[test]
+fn a_look_at_an_edited_file_says_that_a_switch_would_stop() {
+    let bench = bench();
+    bench.config(json!([bench.file("f", "one"), bench.binary("A", "01")]));
+    bench.works(&["switch"]);
+    std::fs::write(bench.at("f"), "mine").unwrap();
+    bench.put("A", "mine");
+    for (command, said) in [
+        ("check", bench.fails(&["check"])),
+        ("dry-activate", bench.works(&["dry-activate"])),
+    ] {
+        let (before, after) = said.split_once("witch wouldn't start: ").expect(&said);
+        assert!(before.contains("\\A: \"mine\" -> "), "{command}: {said}");
+        assert!(!before.contains("(file f)"), "{command}: {said}");
+        assert!(after.contains("(file f)"), "{command}: {said}");
+        assert!(after.contains("switch --force"), "{command}: {said}");
+    }
+    bench.works(&["switch", "--force"]);
+    bench.works(&["check"]);
+    bench.works(&["restore"]);
+}
+
+#[test]
 fn a_changed_setting_is_listed_by_each_command_and_set_again() {
     let bench = bench();
     bench.config(json!([bench.binary("A", "01"), bench.binary("B", "02")]));
