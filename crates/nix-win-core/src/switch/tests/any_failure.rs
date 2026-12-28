@@ -366,6 +366,8 @@ struct Truth {
     at_first: Atoms,
     /// What the running switch asks for.
     asked: BTreeSet<String>,
+    /// Whether it asks for a task that is on.
+    task_on: Option<bool>,
     /// The pins can't be known.
     unseen: bool,
     steps: Vec<String>,
@@ -518,6 +520,14 @@ impl Truth {
             }
         }
         self.last = now;
+    }
+
+    fn asks(&mut self, wanted: &Wanted) {
+        self.asked = asked(wanted);
+        self.task_on = wanted.settings.iter().find_map(|want| match &want.setting {
+            Setting::ScheduledTask(task) => Some(task.enable),
+            _ => None,
+        });
     }
 
     fn begin(&mut self, fake: &FakePc) {
@@ -769,7 +779,10 @@ impl Story<'_> {
                 self.truth.borrow_mut().ours.insert(name.clone(), left);
                 continue;
             }
-            assert!(mine.is_old && is_known, "{why}\n{self}");
+            // It is on for a moment when it is made, also where they had turned it off just before.
+            let is_same = name.ends_with(" is on")
+                && mine.left == self.truth.borrow().task_on.map(|on| on.to_string());
+            assert!(is_same || (mine.is_old && is_known), "{why}\n{self}");
             if mine.was_back
                 && let Some(of) = self.truth.borrow_mut().ours.get_mut(name)
             {
@@ -856,7 +869,11 @@ impl Story<'_> {
             edited.retain(|line| {
                 // nova-nix may have taken one of its places that an undo had freed before it failed.
                 let is_half_undone = line.contains(FILE_MANAGER) && self.lost_folders;
-                !line.contains("this read failed") && !is_half_undone && {
+                // Nor does nix-win know that it made a task a second time, and not yet turned it off.
+                let is_half_made = line.contains("task ")
+                    && self.lost_a_word
+                    && self.unfinished.iter().any(|name| name.ends_with(" is on"));
+                !line.contains("this read failed") && !is_half_undone && !is_half_made && {
                     let mut of = self.places.iter().filter(|s| line.contains(&s.target()));
                     !of.any(|s| {
                         may_ask(s)
@@ -942,12 +959,12 @@ impl Story<'_> {
     // As a user who reads the refusal and then insists.
     fn goes_to(&mut self, wanted: &Wanted, target: Target) -> Done {
         self.truth.borrow_mut().begin(&self.bench.fake);
-        self.truth.borrow_mut().asked = asked(wanted);
+        self.truth.borrow_mut().asks(wanted);
         let mut done = self.bench.try_switch(wanted, target, false);
         self.ran(&format!("then to {target:?} {:?}", wanted.path), &done);
         if done.is_err() {
             self.truth.borrow_mut().begin(&self.bench.fake);
-            self.truth.borrow_mut().asked = asked(wanted);
+            self.truth.borrow_mut().asks(wanted);
             done = self.bench.try_switch(wanted, target, true);
             self.ran("with --force", &done);
         }
@@ -1144,7 +1161,7 @@ fn run_seed(seed: u64) {
         let numbers = bench.state().generations;
         let older = random.below(4) == 0 && !numbers.is_empty();
         story.truth.borrow_mut().begin(&bench.fake);
-        story.truth.borrow_mut().asked = asked(&wanted);
+        story.truth.borrow_mut().asks(&wanted);
         if others && random.chance() {
             story.others_will_edit(random);
         }

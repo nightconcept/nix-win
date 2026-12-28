@@ -189,6 +189,7 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   told from what was there. It becomes the original: the setting replaces it, and an undo brings it back.
 - **A file manager whose undo failed halfway** while nova-nix took one of the values already put back: going back to
   that file manager is refused as if someone else had changed the value, and needs `--force`. Nothing is lost by it.
+  The same goes for a task that is to be off, when a step that made it a second time was killed before it turned it off.
 - **A shell or file manager value** that another program set to just what nix-win has there is put back as nix-win's.
 
 ## The plan
