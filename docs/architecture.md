@@ -194,6 +194,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **An edit of what nix-win set back itself.** When a config asks for just what was there before nix-win, nix-win has
   nothing there any more, whatever it wrote before. What someone then makes of it is replaced like anything else that
   nix-win never wrote, and an undo brings it back.
+- **A feature that waits for a restart of Windows** to go off may read as absent until then. A `restore` before that restart
+  leaves it off and says so.
 - **An app that comes back with another start type or state** than it had before nix-win changed that is taken for an edit
   and needs `--force`.
 - **A file manager whose undo failed halfway** while nova-nix took one of the values already put back: going back to

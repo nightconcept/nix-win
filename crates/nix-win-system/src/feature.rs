@@ -158,6 +158,10 @@ impl Features for LiveFeatures {
         *self.read.lock().unwrap() = None;
         let output = self.tools.run("dism.exe", &args)?;
         if output.status.code() == Some(RESTART_REQUIRED) {
+            // Until then Windows may list it as neither on nor off, and the record is made now.
+            let mut all = self.read_all()?;
+            all.insert(name.to_lowercase(), on);
+            *self.read.lock().unwrap() = Some(all);
             return Ok(true);
         }
         succeeded(&output, "dism")?;
