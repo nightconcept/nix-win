@@ -251,7 +251,11 @@ fn atoms(fake: &FakePc) -> Atoms {
     }
     for (path, task) in &world.tasks {
         atoms.insert(format!("task {path} is on"), task.enabled.to_string());
-        atoms.insert(format!("task {path}"), task.xml.clone());
+        let turned = [true, false].map(|on| format!("<Enabled>{on}</Enabled>"));
+        let xml = turned
+            .iter()
+            .fold(task.xml.clone(), |xml, on| xml.replace(on, ""));
+        atoms.insert(format!("task {path}"), xml);
     }
     atoms.insert("hibernation".into(), world.hibernate.to_string());
     atoms

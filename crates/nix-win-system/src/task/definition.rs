@@ -203,6 +203,18 @@ pub fn is_ours(xml: &str) -> bool {
     element(xml, "RegistrationInfo").and_then(|info| element(info, "Source")) == Some(SOURCE)
 }
 
+/// The task without its on or off, which the Task Scheduler writes there when someone turns it.
+pub fn without_enabled(xml: &str) -> String {
+    let without = || {
+        let settings = element(xml, "Settings")?;
+        let start = settings.find("<Enabled>")?;
+        let (before, on) = settings.split_at(start);
+        let after = on.split_once("</Enabled>")?.1;
+        Some(xml.replacen(settings, &(before.trim_end().to_string() + after), 1))
+    };
+    without().unwrap_or_else(|| xml.to_string())
+}
+
 // The path of each element, such as `Task/Actions/Exec`. `None` for text that is no whole XML.
 fn element_paths(xml: &str) -> Option<Vec<String>> {
     let (mut open, mut found): (Vec<&str>, Vec<String>) = (Vec::new(), Vec::new());

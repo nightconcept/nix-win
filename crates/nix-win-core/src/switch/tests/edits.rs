@@ -215,6 +215,28 @@ fn a_task_that_someone_turned_off_is_refused_until_it_is_forced() {
 }
 
 #[test]
+fn a_task_that_nix_win_made_goes_however_often_someone_turned_it() {
+    for turns in [&[false][..], &[false, true]] {
+        for takes_over in [false, true] {
+            let bench = bench();
+            bench.switch(&bench.plan("1", vec![task(Some("a.exe"))]));
+            let pc = bench.fake.pc();
+            for on in turns {
+                pc.tasks.set_enabled("\\x\\T", *on).unwrap();
+            }
+            if takes_over {
+                let mut value = json!(task(Some("a.exe")))["value"].clone();
+                value["enable"] = json!(turns.last());
+                bench.switch(&bench.plan("2", vec![setting("scheduledTask", value)]));
+            }
+            let done = bench.switch(&bench.plan("3", vec![]));
+            assert_eq!(done.left, [""; 0], "{turns:?}, {takes_over}");
+            assert!(bench.fake.world().tasks.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_place_waits_for_every_setting_that_still_has_it() {
     let (class, name) = arke_class();
     let off = |command: Option<&str>| {

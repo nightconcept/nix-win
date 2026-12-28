@@ -4,6 +4,7 @@ mod live;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use definition::without_enabled;
 pub use definition::{Day, RunLevel, TaskDefinition, Trigger};
 use definition::{is_complete, is_ours};
 pub use live::LiveTasks;
@@ -230,7 +231,7 @@ impl Kind for ScheduledTask {
             return Ok(TaskState {
                 task: Some(TaskFound {
                     enabled: found.enabled,
-                    own_xml: own.then_some(found.xml),
+                    own_xml: own.then(|| without_enabled(&found.xml)),
                 }),
                 missing_folders: Vec::new(),
             });

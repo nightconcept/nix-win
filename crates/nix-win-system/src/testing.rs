@@ -19,7 +19,7 @@ use crate::registry::{Key, Listing, RawValue, Registry};
 use crate::script::{ScriptRun, Scripts};
 use crate::service::{Services, StartType};
 use crate::shortcut::Link;
-use crate::task::{FoundTask, Tasks};
+use crate::task::{FoundTask, Tasks, without_enabled};
 
 mod explorer;
 
@@ -462,10 +462,22 @@ impl Features for FakePc {
     }
 }
 
+// Windows writes it into the task. One that was never turned off can do without.
+fn with_enabled(xml: &str, on: bool) -> String {
+    let end = format!("<Enabled>{on}</Enabled></Settings>");
+    without_enabled(xml).replace("</Settings>", &end)
+}
+
 impl Tasks for FakePc {
     fn get(&self, path: &str) -> Result<Option<FoundTask>> {
         self.reads()?;
-        Ok(self.world().tasks.get(&path.to_lowercase()).cloned())
+        let found = self.world().tasks.get(&path.to_lowercase()).cloned();
+        Ok(found.map(|mut task| {
+            if !task.enabled || task.xml != without_enabled(&task.xml) {
+                task.xml = with_enabled(&task.xml, task.enabled);
+            }
+            task
+        }))
     }
 
     fn check(&self, _: &str) -> Result<()> {
@@ -475,7 +487,7 @@ impl Tasks for FakePc {
     fn register(&self, path: &str, xml: &str) -> Result<()> {
         self.wrote()?;
         let task = FoundTask {
-            enabled: true,
+            enabled: xml == without_enabled(xml) || xml != with_enabled(xml, false),
             xml: xml.to_string(),
         };
         self.world().tasks.insert(path.to_lowercase(), task);
@@ -486,7 +498,9 @@ impl Tasks for FakePc {
         self.wrote()?;
         let mut world = self.world();
         let task = world.tasks.get_mut(&path.to_lowercase());
-        task.context("no such task")?.enabled = enabled;
+        let task = task.context("no such task")?;
+        task.enabled = enabled;
+        task.xml = with_enabled(&task.xml, enabled);
         Ok(())
     }
 
