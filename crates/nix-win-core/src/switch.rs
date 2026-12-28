@@ -152,8 +152,8 @@ pub struct Changes {
     pub restarts_explorer: bool,
 }
 
-/// A file that the plan wants to change, and that has neither what nix-win last left there nor the
-/// original. Only `--force` replaces it.
+/// A file that the plan wants to change, and that isn't as nix-win last left or found it. Only
+/// `--force` replaces it.
 struct Edited {
     option: String,
     setting: Setting,
@@ -285,10 +285,12 @@ fn is_wanted(wanted: &Wanted, key: &str) -> bool {
     wanted.settings.iter().any(|want| want.setting.key() == key)
 }
 
-// The places that nix-win has through this setting, or may have.
+// The places that nix-win has through this setting, or may have. A file is in it also when nix-win
+// found it as wanted: an edit of it is the user's.
 fn held(kept: &Kept) -> Result<Vec<String>> {
+    let is_file = file_of(&kept.setting).is_some();
     let parts = kept.setting.parts_of(kept.record.applied(), &kept.record)?;
-    let ours = parts.into_iter().filter(|part| part.is_ours);
+    let ours = parts.into_iter().filter(|part| part.is_ours || is_file);
     Ok(ours.map(|part| part.place).collect())
 }
 
@@ -1027,6 +1029,11 @@ impl Work<'_, '_> {
             self.failed(&target, &error);
             return Ok(());
         }
+        if let Err(error) = self.look_for_a_late_edit(at) {
+            let target = kept_target(&self.open.state, at);
+            self.failed(&target, &error);
+            return Ok(());
+        }
         let reads = reads_at_start(&self.open.state.settings[at].setting);
         let before = self.expect_explorer(reads);
         let kept = &mut self.open.state.settings[at];
@@ -1040,6 +1047,20 @@ impl Work<'_, '_> {
         }
         self.undone(at, &target, done);
         self.open.save()
+    }
+
+    // What is about to take the place of a file would replace what someone wrote there since the
+    // changes were listed.
+    fn look_for_a_late_edit(&mut self, at: usize) -> Result<()> {
+        let Kept {
+            setting, record, ..
+        } = &self.open.state.settings[at];
+        if file_of(setting).is_some() {
+            let live = setting.read(self.engine.pc)?;
+            let edited = edited_at(setting, &live, record, &setting.places())?;
+            self.left.extend(edited);
+        }
+        Ok(())
     }
 
     fn undone(&mut self, at: usize, target: &str, done: Result<Outcome>) {
@@ -1358,8 +1379,12 @@ fn edited_at(
     record: &Record,
     places: &[String],
 ) -> Result<Vec<String>> {
+    let is_file = file_of(setting).is_some();
     let parts = setting.parts_of(live, record)?.into_iter();
-    let edited = parts.filter(|part| part.undo == Undo::ChangedByHand);
+    let edited = parts.filter(|part| match is_file {
+        true => part.is_edited,
+        false => part.undo == Undo::ChangedByHand,
+    });
     let edited = edited.map(|part| part.place);
     Ok(edited.filter(|place| places.contains(place)).collect())
 }

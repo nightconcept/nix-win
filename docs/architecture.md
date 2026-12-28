@@ -149,7 +149,10 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   - **A setting** (all but files and shortcuts) that the config still asks for is set again, also when it was changed after
     step 2. It is listed under a title of its own, and a copy of what was there goes to `replaced/`. The original in the
     record stays the first one, so `restore` still goes back to before nix-win.
-  - **A file or a shortcut** stops the switch before it changes anything. `--force` replaces what step 2 found, and no
+  - **A file or a shortcut** stops the switch before it changes anything. That goes for all that has a record and is no
+    longer as nix-win last left or found it: also one that nix-win never wrote, since it was as wanted already, one that
+    someone deleted, and one that someone set back to what it was before nix-win. Only the edit that the config asks for
+    now is let through. `--force` replaces what step 2 found, and no
     more: one that was edited later stays, and the switch ends as partial.
   - **What the config drops** stays, whatever it is, and is named.
 - **Edits of what nova-nix set.** nova-nix refuses all of its part for one edit, with exit code 0 in a dry run, and its
@@ -158,8 +161,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   nova-nix, called without `--force`, finds its own again, knows the first original, and still refuses a file, also one
   edited at that very moment. An entry that is gone from the user's Path is added again. A value that the config drops
   gets what nova-nix wrote only while nova-nix works, and then what someone else had set.
-- **What nix-win never wrote is nobody's edit:** a service, task, feature, value or Store app that wasn't here and comes, or one
-  that was as wanted already and that an app or Windows sets to something else. What is there then is the original, so the
+- **What nix-win never wrote is nobody's edit,** except a file or a shortcut: a service, task, feature, value or Store app that
+  wasn't here and comes, or one that was as wanted already and that an app or Windows sets to something else. What is there then is the original, so the
   setting replaces it and lists the change, and an undo brings it back. Only what comes or changes while the prompt is open
   stays for that once, and the switch ends as partial: the records of the step are saved by then, and a kill would lose it.
   The next switch goes on.
@@ -206,7 +209,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   state Windows hides from win-rebuild and whose administrator's step told no end, isn't started again either.
 - **An edit of what nix-win set back itself.** When a config asks for just what was there before nix-win, nix-win has
   nothing there any more, whatever it wrote before. What someone then makes of it is replaced like anything else that
-  nix-win never wrote, and an undo brings it back.
+  nix-win never wrote, and an undo brings it back. Not so for a file or a shortcut, which stops the switch.
+- **A file that was edited and edited back,** with a switch in between whose config asked for the edit: the record still
+  has what nix-win wrote first, so a later config replaces that without a word. Nothing is lost but what nix-win wrote.
 - **A feature that waits for a restart of Windows** to go off may read as absent until then. A `restore` before that restart
   leaves it off and says so.
 - **A kill while nova-nix works,** in the moment between its write and win-rebuild's, leaves the original at a value that the

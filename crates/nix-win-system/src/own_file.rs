@@ -110,6 +110,19 @@ impl Kind for OwnFile {
         Ok(Outcome::changed())
     }
 
+    fn is_edited(&self, live: &FileState, record: &Record<FileState>) -> bool {
+        live.contents != record.applied.contents
+            || self.plan_undo(live, record) == Undo::ChangedByHand
+    }
+
+    // Else the original would look as if someone else had put it back.
+    fn after_lost_undo(&self, live: &FileState, record: &Record<FileState>) -> FileState {
+        match live.contents == record.original.contents {
+            true => live.clone(),
+            false => record.applied.clone(),
+        }
+    }
+
     fn plan_undo(&self, live: &FileState, record: &Record<FileState>) -> Undo {
         let ours = record.original != record.applied;
         let undo = match Undo::of(&live.contents, &record.part(|state| state.contents.clone())) {

@@ -448,6 +448,12 @@ struct Truth {
     /// What was there before an undo that told no end and that this run did again.
     half_undone: BTreeMap<String, Vec<Was>>,
     may_be_back: BTreeSet<String>,
+    /// What each file that nix-win has a record of was when nix-win last wrote it, or finished
+    /// with it as it was. Anything else there is an edit, whoever's it was before.
+    files: BTreeMap<String, Was>,
+    /// The files that someone else changed while the run was going, and those that it then wrote.
+    late_files: BTreeMap<String, Was>,
+    overwritten: BTreeMap<String, Was>,
     is_running: bool,
     has_raw_approval: bool,
     /// The PC when the run began.
@@ -521,6 +527,9 @@ impl Truth {
                 }
             }
             self.written.insert(name.clone());
+            if let Some(theirs) = self.late_files.get(name) {
+                self.overwritten.insert(name.clone(), theirs.clone());
+            }
             if !self.ours.contains_key(name) {
                 self.ours.insert(name.clone(), vec![was.clone()]);
                 if let Some(unseen) = self.unseen_edits.get(name) {
@@ -599,7 +608,13 @@ impl Truth {
             self.may_be_unseen(&name, was.clone());
             // It is an edit only where nix-win has something. An entry that it made is on without a
             // value, and that is its own too.
-            let is_ours = self.ours.contains_key(&name) || self.unseen_edits.contains_key(&name);
+            let is_ours = self.ours.contains_key(&name)
+                || self.unseen_edits.contains_key(&name)
+                || self.files.contains_key(&name)
+                || (self.is_running && is_a_file(&name) && self.asked.contains(&name));
+            if self.is_running && self.files.contains_key(&name) {
+                self.late_files.insert(name.clone(), is.clone());
+            }
             if by_hand && (is_ours || name == "pins" || name.contains("startupapproved")) {
                 self.by_hand.insert(name.clone());
             }
@@ -654,6 +669,8 @@ impl Truth {
     fn begin(&mut self, fake: &FakePc) {
         self.nix_win_worked(fake);
         self.asked.clear();
+        self.late_files.clear();
+        self.overwritten.clear();
         self.at_first = self.last.clone();
         self.is_running = true;
         self.mine.values_mut().for_each(|mine| mine.is_old = true);
@@ -684,6 +701,7 @@ struct Story<'a> {
     comers: Option<Random>,
     /// Nothing fails and nobody edits, so nothing may be in a switch's way.
     is_calm: bool,
+    finds_files: bool,
 }
 
 impl Story<'_> {
@@ -708,11 +726,18 @@ impl Story<'_> {
         self.edits += 1;
         let (hands, number) = (self.bench.hands(), self.edits);
         let truth = self.truth.clone();
+        let original = file_of(&place).and_then(|path| self.before.get(&file_atom(path)));
+        let original = original.cloned();
+        let puts_back = self.finds_files && number.is_multiple_of(2);
         Some(move || {
             let fake = hands.fake.clone();
             let mut truth = truth.borrow_mut();
-            truth.others_work(&fake, "someone else", true, || {
-                hands.edit(&place, number);
+            truth.others_work(&fake, "someone else", true, || match file_of(&place) {
+                Some(path) if puts_back => match original {
+                    Some(original) => fake.pc().files.write(path, original.as_bytes()).unwrap(),
+                    None => fake.pc().files.remove(path).unwrap(),
+                },
+                _ => drop(hands.edit(&place, number)),
             });
             if let Setting::Registry(_) = place {
                 for (name, _) in asks(&place) {
@@ -944,6 +969,56 @@ impl Story<'_> {
         }
     }
 
+    // It needs no word of nix-win's: the PC, and which files have a record.
+    fn assert_no_edited_file_is_replaced(&self, force: bool, is_finished: bool) {
+        let truth = &mut *self.truth.borrow_mut();
+        let edited = truth.files.iter().filter(|(name, left)| {
+            let was = truth.at_first.get(*name).cloned();
+            was != **left && truth.last.get(*name) != was.as_ref()
+        });
+        let mut edited: BTreeSet<&String> = edited.map(|(name, _)| name).collect();
+        edited.retain(|name| !force && truth.written.contains(*name));
+        // When its place was free by then, it is the original of what has the place now.
+        let lost = truth.overwritten.iter().filter(|(name, theirs)| {
+            let theirs = theirs.as_deref();
+            theirs.is_some_and(|theirs| !self.is_original(name, theirs))
+        });
+        edited.extend(lost.map(|(name, _)| name));
+        assert!(
+            edited.is_empty(),
+            "edited files were replaced: {edited:?}\n{}",
+            truth.steps.join("\n")
+        );
+        let state = self.bench.state();
+        let held = state
+            .settings
+            .iter()
+            .filter_map(|kept| file_of(&kept.setting));
+        let held: BTreeSet<String> = held.map(file_atom).collect();
+        truth.files.retain(|name, _| held.contains(name));
+        // An undo that told no end has to be taken for whoever put the original back.
+        let files = state.settings.iter();
+        let files = files.filter(|kept| file_of(&kept.setting).is_some());
+        let undone = files.filter(|kept| {
+            let live = seen_of(&self.bench.fake.pc(), &kept.setting);
+            let record = json!(kept.record);
+            let mut live = live.as_object().unwrap().iter();
+            record["stage"] == "undoing" && live.all(|(name, is)| record["original"][name] == *is)
+        });
+        let undone = undone.filter_map(|kept| file_of(&kept.setting));
+        let undone: BTreeSet<String> = undone.map(file_atom).collect();
+        for name in held {
+            let is_known = is_finished
+                || truth.written.contains(&name)
+                || undone.contains(&name)
+                || !truth.files.contains_key(&name);
+            if is_known && !truth.late_files.contains_key(&name) {
+                let is = truth.last.get(&name).cloned();
+                truth.files.insert(name, is);
+            }
+        }
+    }
+
     fn ran(&mut self, what: &str, done: &Result<Done>) {
         self.bench.meanwhile.0.take();
         self.note(format!("{what}: {done:#?}"));
@@ -953,6 +1028,11 @@ impl Story<'_> {
         truth.nix_win_worked(&self.bench.fake);
         let said = self.bench.said.take();
         drop(truth);
+        let is_finished = matches!(done, Ok(done) if done.problems.is_empty());
+        self.assert_no_edited_file_is_replaced(
+            what.contains("force true") || what == "with --force",
+            is_finished,
+        );
         let replaces = said
             .iter()
             .filter(|text| text.contains("; what was there is in "));
@@ -1052,7 +1132,6 @@ impl Story<'_> {
             Err(error) => !error.to_string().contains("nothing was changed"),
         };
         self.lost_a_word |= lost_a_word;
-        let is_finished = matches!(done, Ok(done) if done.problems.is_empty());
         if !is_finished {
             self.told = told;
             let truth = self.truth.borrow();
@@ -1327,6 +1406,13 @@ fn run_seed(seed: u64) {
     let random = &mut Random::new(seed);
     let bench = random_pc(random);
     let pc = bench.fake.pc();
+    // Files that may be as the config asks before nix-win has any, and that someone puts back.
+    let finds_files = matches!(seed % 10, 2..=4);
+    if finds_files {
+        for file in ["D:\\data\\new\\f", "D:\\data\\new\\g", LINK] {
+            pc.files.write(file.as_ref(), b"a").unwrap();
+        }
+    }
     let mut generations: Vec<Wanted> = Vec::new();
     let mut settings: BTreeMap<String, Setting> = BTreeMap::new();
     let mut last: BTreeMap<usize, Vec<Setting>> = BTreeMap::new();
@@ -1407,6 +1493,7 @@ fn run_seed(seed: u64) {
         before,
         comers,
         is_calm,
+        finds_files,
     };
     // Half of them have nobody else, to see that none of nix-win's own work looks like it.
     let others = random.chance() && !is_calm;

@@ -310,6 +310,22 @@ impl Kind for Shortcut {
         Ok(Outcome::changed())
     }
 
+    fn is_edited(&self, live: &ShortcutState, record: &Record<ShortcutState>) -> bool {
+        live.file != record.applied.file || self.plan_undo(live, record) == Undo::ChangedByHand
+    }
+
+    // Else the original would look as if someone else had put it back.
+    fn after_lost_undo(
+        &self,
+        live: &ShortcutState,
+        record: &Record<ShortcutState>,
+    ) -> ShortcutState {
+        match live.file == record.original.file {
+            true => live.clone(),
+            false => record.applied.clone(),
+        }
+    }
+
     fn plan_undo(&self, live: &ShortcutState, record: &Record<ShortcutState>) -> Undo {
         let ours = record.original != record.applied;
         let undo = match Undo::of(&live.file, &record.part(|state| state.file.clone())) {

@@ -82,7 +82,7 @@ pub struct Part {
     /// nix-win has it, or may have it.
     pub is_ours: bool,
     /// nix-win has it, or made what it belongs to, and the PC has neither the original nor what
-    /// nix-win left there.
+    /// nix-win left there. A file is edited whenever it isn't as nix-win last left or found it.
     pub is_edited: bool,
     /// Whether the PC has it as this setting asks. `None` when it asks for nothing there.
     pub is_wanted: Option<bool>,
@@ -174,12 +174,17 @@ pub trait Kind: Serialize + DeserializeOwned {
         let parts = self.places().into_iter().map(|place| Part {
             place,
             name: self.target(),
-            is_edited: undo == Undo::ChangedByHand,
+            is_edited: self.is_edited(live, record),
             undo: undo.clone(),
             is_ours: record.is_ours(),
             is_wanted: Some(!matches!(self.compare(live), Comparison::Differs(_))),
         });
         parts.collect()
+    }
+
+    /// `Part::is_edited` of a setting with one part.
+    fn is_edited(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
+        self.plan_undo(live, record) == Undo::ChangedByHand
     }
 
     /// Make `to` tell the same of these places as `from`.
@@ -615,11 +620,15 @@ macro_rules! settings {
             }
 
             /// Count what is at these places as written by nix-win, so that `undo` puts back the
-            /// original in place of it.
+            /// original in place of it. Where nix-win has nothing, it is the original.
             pub fn adopt(&self, found: &Value, record: &mut Record, at: &[String]) -> Result<()> {
                 match self { $(Self::$variant(k) => {
                     let mut typed = record.typed()?;
-                    k.copy_parts(&state::<$kind>(found)?, &mut typed.applied, at);
+                    let found = state::<$kind>(found)?;
+                    if !typed.is_ours() {
+                        k.copy_parts(&found, &mut typed.original, at);
+                    }
+                    k.copy_parts(&found, &mut typed.applied, at);
                     *record = typed.to_json()?;
                     Ok(())
                 })+ }

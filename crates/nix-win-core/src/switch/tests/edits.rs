@@ -692,6 +692,103 @@ fn by_themselves() -> Vec<(Setting, Change)> {
 }
 
 #[test]
+fn a_file_that_nix_win_only_found_or_put_back_is_replaced_only_with_force() {
+    let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
+    let link = |program: &str| {
+        let link = json!({ "target": format!("C:\\{program}.exe") });
+        setting("shortcut", json!({ "path": LINK, "link": link }))
+    };
+    let kinds = [
+        ("file", file("YQ=="), file("YmI="), link("x")),
+        ("shortcut", link("x"), link("y"), file("YQ==")),
+    ];
+    for (kind, wanted, other, another_kind) in &kinds {
+        for next in [wanted, other, another_kind] {
+            for how in ["found", "put back", "deleted"] {
+                let case = format!("{kind}, {how}, then {next:?}");
+                let bench = bench();
+                let pc = bench.fake.pc();
+                let original = b"original".as_slice();
+                pc.files.write(LINK.as_ref(), original).unwrap();
+                if how == "found" {
+                    let mut record = wanted.record(&pc, None).unwrap();
+                    wanted.apply(&pc, &mut record).unwrap();
+                }
+                bench.switch(&bench.plan("1", vec![wanted.clone()]));
+                let theirs = match how {
+                    "found" => Some(b"theirs".as_slice()),
+                    "put back" => Some(original),
+                    _ => None,
+                };
+                match theirs {
+                    Some(theirs) => pc.files.write(LINK.as_ref(), theirs).unwrap(),
+                    None => pc.files.remove(LINK.as_ref()).unwrap(),
+                }
+                let saved = bench.state();
+                let plan = bench.plan("2", vec![next.clone(), binary("A", "01")]);
+                let refused = bench.try_switch(&plan, Target::Config, false);
+                let refused = refused.expect_err(&case).to_string();
+                assert!(refused.contains(LINK), "{case}: {refused}");
+                assert_eq!(bench.state(), saved, "{case}");
+                assert_eq!(live(&bench, &binary("A", "01")), json!("absent"), "{case}");
+                let now = pc.files.read(LINK.as_ref()).unwrap();
+                assert_eq!(now.as_deref(), theirs, "{case}");
+
+                let done = bench.try_switch(&plan, Target::Config, true).unwrap();
+                assert_eq!(done.problems, [""; 0], "{case}");
+                assert!(is_so(next, &pc), "{case}");
+                if let Some(theirs) = theirs {
+                    let copies = bench.replaced.borrow();
+                    assert_eq!(*copies, [theirs.to_vec()], "{case}");
+                }
+                bench.restore();
+                let back = pc.files.read(LINK.as_ref()).unwrap();
+                let first = match how {
+                    "found" => theirs,
+                    _ => Some(original),
+                };
+                assert_eq!(back.as_deref(), first, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_nix_win_only_found_stays_when_someone_changes_it_while_a_switch_runs() {
+    let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
+    let link = json!({ "path": LINK, "link": { "target": "C:\\x.exe" } });
+    for next in [file("YmI="), setting("shortcut", link)] {
+        let bench = bench();
+        let pc = bench.fake.pc();
+        pc.files.write(LINK.as_ref(), b"a").unwrap();
+        bench.switch(&bench.plan("1", vec![file("YQ==")]));
+        let hands = bench.fake.of_windows();
+        bench.meanwhile.at(Moment::Apps, move || {
+            hands.pc().files.write(LINK.as_ref(), b"theirs").unwrap()
+        });
+        let done = bench.switch(&bench.plan("2", vec![next.clone()]));
+        assert!(done.problems[0].contains(CHANGED_MEANWHILE), "{done:?}");
+        let now = pc.files.read(LINK.as_ref()).unwrap();
+        assert_eq!(now.unwrap(), b"theirs", "{next:?}");
+    }
+}
+
+#[test]
+fn a_file_that_someone_changed_to_what_the_config_asks_for_is_in_nobodys_way() {
+    let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
+    let bench = bench();
+    let pc = bench.fake.pc();
+    pc.files.write(LINK.as_ref(), b"a").unwrap();
+    bench.switch(&bench.plan("1", vec![file("YQ==")]));
+    pc.files.write(LINK.as_ref(), b"bb").unwrap();
+    let next = bench.plan("2", vec![file("YmI=")]);
+    assert_eq!(bench.switch(&next).problems, [""; 0]);
+    // What nix-win found it as now is what counts from here on.
+    pc.files.write(LINK.as_ref(), b"a").unwrap();
+    assert!(bench.try_switch(&next, Target::Config, false).is_err());
+}
+
+#[test]
 fn what_nix_win_never_wrote_is_no_edit_whenever_it_comes() {
     // `None` is between two switches.
     for moment in [None, Some(Moment::Apps), Some(Moment::Prompt)] {
@@ -715,8 +812,9 @@ fn what_nix_win_never_wrote_is_no_edit_whenever_it_comes() {
                     Some(Moment::Prompt) => !wanted.needs_admin(),
                     _ => false,
                 };
-                // Then it is an edit of that.
-                if writes && is_written_first {
+                // Then it is an edit of that. Of a file it is one also when nix-win only found it.
+                let is_found_first = is_written_first && file_of(&wanted).is_some();
+                if writes && is_written_first || is_found_first {
                     continue;
                 }
                 // The prompt is for something else too.
