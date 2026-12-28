@@ -291,7 +291,8 @@ impl UserPart for FakeNova {
         self.meanwhile.reached(Moment::NovaNix);
         self.take_back()?;
         let changes = self.changes(plan)?;
-        if !force && !(changes.edited.is_empty() && changes.edited_files.is_empty()) {
+        let is_edited = !changes.edited.is_empty() || !changes.edited_files.is_empty();
+        if is_edited && !force {
             bail!("nova-nix refuses: {changes:?}");
         }
         if self.fails.get() {

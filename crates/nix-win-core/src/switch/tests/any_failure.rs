@@ -1101,7 +1101,7 @@ impl Story<'_> {
             edited.retain(|line| {
                 let is_file = self.named(line).iter().any(|name| is_a_file(name));
                 let is_read_error = line.contains("this read failed");
-                !is_read_error && !(is_file && self.is_edit(&truth, line))
+                !(is_read_error || is_file && self.is_edit(&truth, line))
             });
             let is_edit = refused.contains("no longer as nix-win left them");
             let is_untouched = truth.at_first == truth.last;
