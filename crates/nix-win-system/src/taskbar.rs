@@ -17,6 +17,8 @@ pub(crate) const TASKBAND: &str =
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
 /// Explorer saves here when the layout file that it read was last written, as a FILETIME.
 pub(crate) const READ_TIME: &str = "LayoutXMLLastModified";
+const MARK: &str = "<!-- Written by nix-win; edits are overwritten. -->";
+
 pub(crate) const LAYOUT: &str = "LayoutModification.xml";
 const LINKS: &str = "links";
 pub(crate) const PINNED: [&str; 2] = ["TaskBar", "ImplicitAppShortcuts"];
@@ -557,7 +559,7 @@ impl Taskbar {
         }
         format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
-             <!-- Written by nix-win; edits are overwritten. -->\r\n\
+             {MARK}\r\n\
              <LayoutModificationTemplate\r\n\
              \x20   xmlns=\"http://schemas.microsoft.com/Start/2014/LayoutModification\"\r\n\
              \x20   xmlns:defaultlayout=\"http://schemas.microsoft.com/Start/2014/FullDefaultLayout\"\r\n\
@@ -574,6 +576,11 @@ impl Taskbar {
              </LayoutModificationTemplate>\r\n"
         )
     }
+}
+
+fn has_mark(layout: &Contents) -> bool {
+    let mark = MARK.as_bytes();
+    layout.0.windows(mark.len()).any(|part| part == mark)
 }
 
 impl Kind for Taskbar {
@@ -745,6 +752,12 @@ impl Kind for Taskbar {
             && let Ok(shell) = pc.explorer.shell()
         {
             record.applied.layout = LayoutRead::WaitsFor(shell.taskbar_process);
+            // One that an earlier record left there. The next Explorer would read it, so it isn't
+            // what to go back to.
+            let layout = Path::new(LAYOUT);
+            if (record.original.files.get(layout)).is_some_and(has_mark) {
+                record.original.files.remove(layout);
+            }
         }
         // The Explorer from before the layout is still there, so what changed is the user's.
         if let LayoutRead::WaitsFor(process @ 1..) = record.applied.layout
@@ -1428,6 +1441,22 @@ mod tests {
         assert_eq!(pins_of(&pc), ["MSEdge"]);
         assert!(undo_all(&wanted, &pc, policy, &mut record).changed);
         assert_eq!(pins_of(&pc), ["Firefox"]);
+    }
+
+    #[test]
+    fn a_layout_that_was_left_unread_goes_only_after_the_policy() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        set_pins(&pc, &["Firefox".into()]);
+        let wanted = taskbar(&["MSEdge"]);
+        wanted
+            .apply(&pc, &mut wanted.record(&pc, None).unwrap())
+            .unwrap();
+        let mut record = wanted.record(&pc, None).unwrap();
+        set_policy(&pc);
+        wanted.apply(&pc, &mut record).unwrap();
+        let undone = wanted.undo(&pc, &mut record).unwrap();
+        assert!(undone.pending.is_some_and(|why| why.contains("policy")));
     }
 
     #[test]
