@@ -208,6 +208,7 @@ impl FakePc {
                 common_startup: "C:\\ProgramData\\Startup".into(),
                 pinned: "C:\\Users\\Fake\\User Pinned".into(),
                 taskbar: "C:\\Users\\Fake\\Local\\nix-win\\taskbar".into(),
+                nova_nix: "C:\\Users\\Fake\\Local\\nova-nix".into(),
             },
             user_sid: "S-1-5-21-1-2-3-1001".into(),
         }

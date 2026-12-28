@@ -35,6 +35,7 @@ if exist "%~dp0nova-nix-fails" echo it failed 1>&2 & exit /b 1
 if "%2"=="remove" del "%~dp0applied.json" & echo removed & exit /b 0
 if "%3"=="--dry-run" goto dry
 echo %2 >> "%~dp0calls.txt"
+if exist "%~dp0edited-key" for /f "usebackq delims=" %%k in ("%~dp0edited-key") do reg query "%%k" /v A > "%~dp0found.txt" & del "%~dp0edited"
 if not exist "%~dp0nova-nix-waits" goto write
 echo x > "%~dp0begun"
 :wait
@@ -46,6 +47,7 @@ for %%f in (%*) do copy /y "%%~dpfpc.json" "%~dp0applied.json" >nul 2>&1
 echo switched
 exit /b 0
 :dry
+if exist "%~dp0edited" type "%~dp0edited" & exit /b 0
 for %%f in (%*) do fc /b "%%~dpfpc.json" "%~dp0applied.json" >nul 2>&1 && echo 0 changes; nothing was changed&& exit /b 0
 echo 1 change; nothing was changed
 exit /b 0
@@ -353,6 +355,60 @@ fn a_changed_setting_is_listed_by_each_command_and_set_again() {
     let kept = std::fs::read_dir(bench.at("cache/state/replaced")).unwrap();
     assert_eq!(kept.count(), 1);
     assert!(!bench.works(&["switch"]).contains("Changed since"));
+    bench.works(&["restore"]);
+}
+
+#[test]
+fn nova_nix_finds_what_it_wrote_last_where_someone_changed_a_setting_but_not_a_file() {
+    let bench = bench();
+    bench.config(json!([bench.registry("A", json!("two"))]));
+    bench.put("A", "mine");
+    let written = RawValue::text("one");
+    let hex = json!(written)["hex"].clone();
+    let value = json!({
+        "key": bench.key, "name": "A", "original": null, "written": { "type": 1, "hex": hex },
+        "about": { "option": null, "area": null },
+    });
+    let record =
+        json!({ "form": "pc-state-1", "held": { "files": [], "values": [value], "path": null } });
+    let folder = bench.at("home/AppData/Local/nova-nix/pc");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("state.json"), record.to_string()).unwrap();
+    std::fs::write(bench.at("edited-key"), &bench.key).unwrap();
+
+    // As nova-nix 0.24 says it, with exit code 0.
+    let by_hand = "somebody changed it after nova-nix set it";
+    let value = format!("  the registry value {} [A]: {by_hand}", bench.key);
+    let file = format!("  the file .gitconfig: {by_hand}");
+    let refuses = |items: &[&str]| {
+        let lines = [
+            &["a switch is refused because of:"],
+            items,
+            &["0 changes; nothing was changed"],
+        ];
+        std::fs::write(bench.at("edited"), lines.concat().join("\r\n")).unwrap();
+    };
+    refuses(&[&file, &value]);
+    let said = bench.works(&["dry-activate"]);
+    assert!(said.contains("wouldn't start"), "{said}");
+    let refusal = bench.fails(&["switch"]);
+    assert!(refusal.contains("- the file .gitconfig (your"), "{refusal}");
+    assert!(!bench.at("calls.txt").exists());
+    assert_eq!(bench.value("A"), Some(RawValue::text("mine")));
+
+    refuses(&[&value]);
+    let line = format!(
+        "{}\\A: \"mine\" -> \"two\" (your settings, by nova-nix)",
+        bench.key
+    );
+    for command in ["check", "dry-activate", "switch"] {
+        let said = bench.works(&[command]);
+        assert_eq!(said.matches(&line).count(), 1, "{command}: {said}");
+        assert!(!said.contains("refused because"), "{command}: {said}");
+    }
+    // The stand-in writes nothing itself.
+    assert!(read(&bench.at("found.txt")).contains("one"));
+    assert_eq!(bench.value("A"), Some(written));
     bench.works(&["restore"]);
 }
 

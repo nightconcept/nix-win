@@ -938,7 +938,9 @@ impl Story<'_> {
         truth.nix_win_worked(&self.bench.fake);
         let said = self.bench.said.take();
         drop(truth);
-        let replaces = said.iter().filter(|text| text.contains(" is replaced; "));
+        let replaces = said
+            .iter()
+            .filter(|text| text.contains("; what was there is in "));
         let mut told: BTreeSet<String> = replaces
             .flat_map(|text| {
                 let of = self.places.iter().filter(|s| text.starts_with(&s.target()));

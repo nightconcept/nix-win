@@ -103,6 +103,19 @@ fn the_example_builds_and_its_changes_are_listed() {
     succeeded(&win_rebuild("check", &flake));
 }
 
+// nova-nix's dry run ends with exit code 0 then.
+#[test]
+#[ignore = "needs the network and nixpkgs"]
+fn what_nova_nix_refuses_stops_a_switch_before_it_starts() {
+    let (_dir, flake) =
+        flake_with(r#"{ home.stateVersion = "25.05"; home.file."AppData".text = "x"; }"#);
+    let changes = succeeded(&win_rebuild("dry-activate", &flake));
+    let (_, why) = changes.split_once("A switch wouldn't start").unwrap();
+    assert!(why.contains("the file AppData: "), "{changes}");
+    let refused = win_rebuild("check", &flake);
+    assert!(!refused.status.success(), "{changes}");
+}
+
 #[test]
 #[ignore = "needs the network and nixpkgs"]
 fn every_source_of_a_file_is_read() {

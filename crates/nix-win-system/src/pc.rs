@@ -52,6 +52,8 @@ pub struct Folders {
     /// part of the setting: one that a config could move would leave files where undoing doesn't
     /// look.
     pub taskbar: PathBuf,
+    /// nova-nix's own.
+    pub nova_nix: PathBuf,
 }
 
 fn known_folder(id: &GUID) -> Result<PathBuf> {
@@ -73,6 +75,7 @@ impl Folders {
             pinned: known_folder(&FOLDERID_RoamingAppData)?
                 .join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned"),
             taskbar: known_folder(&FOLDERID_LocalAppData)?.join("nix-win\\taskbar"),
+            nova_nix: known_folder(&FOLDERID_LocalAppData)?.join("nova-nix"),
         })
     }
 }

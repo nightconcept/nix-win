@@ -10,7 +10,11 @@ use sha2::{Digest, Sha256};
 
 use crate::fetch::{Download, download, move_into_place};
 use crate::plan::pc_file;
-use crate::switch::UserPart;
+use crate::switch::{UserChanges, UserPart};
+
+mod edits;
+
+pub use edits::with_entry;
 
 pub const VERSION: &str = "0.24.0.0";
 const URL: &str =
@@ -26,12 +30,21 @@ pub struct NovaNix {
     /// Given to every evaluation, so that a fetch in someone's Nix code writes to our cache and
     /// not to `C:\nix`.
     store: PathBuf,
+    /// Where nova-nix writes down what it set.
+    record: PathBuf,
     pub show_trace: bool,
 }
 
 impl NovaNix {
-    pub fn find(cache: &Path, program: Option<PathBuf>, say: &dyn Fn(&str)) -> Result<Self> {
+    /// `folder` is nova-nix's own, below the user's local AppData.
+    pub fn find(
+        cache: &Path,
+        folder: &Path,
+        program: Option<PathBuf>,
+        say: &dyn Fn(&str),
+    ) -> Result<Self> {
         let store = cache.join("store");
+        let record = folder.join("pc").join("state.json");
         if let Some(program) = program {
             if !program.is_file() {
                 bail!("{OVERRIDE} names {}, which isn't a file", program.display());
@@ -39,6 +52,7 @@ impl NovaNix {
             return Ok(Self {
                 program,
                 store,
+                record,
                 show_trace: false,
             });
         }
@@ -54,6 +68,7 @@ impl NovaNix {
         Ok(Self {
             program,
             store,
+            record,
             show_trace: false,
         })
     }
@@ -106,10 +121,10 @@ impl NovaNix {
 }
 
 impl UserPart for NovaNix {
-    fn changes(&self, plan: &Path, force: bool) -> Result<String> {
-        let mut arguments = vec!["switch", "--dry-run"];
-        arguments.extend(force.then_some("--force"));
-        self.pc(&arguments, Some(plan)).with_context(|| {
+    fn changes(&self, plan: &Path) -> Result<UserChanges> {
+        let text = self.pc(&["switch", "--dry-run"], Some(plan));
+        let changes = text.and_then(|text| edits::read_dry_run(&text, &self.record));
+        changes.with_context(|| {
             let part = pc_file(plan);
             format!(
                 "nova-nix refuses the user's part of the plan ({})",
@@ -207,7 +222,8 @@ mod tests {
     fn an_override_must_be_a_file() {
         let cache = tempfile::tempdir().unwrap();
         let missing = Some(cache.path().join("none.exe"));
-        let err = NovaNix::find(cache.path(), missing, &|_| ()).err().unwrap();
+        let found = NovaNix::find(cache.path(), cache.path(), missing, &|_| ());
+        let err = found.err().unwrap();
         assert!(err.to_string().contains(OVERRIDE));
     }
 }

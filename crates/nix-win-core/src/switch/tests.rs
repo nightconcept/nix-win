@@ -148,6 +148,9 @@ struct FakeNova {
     plans: RefCell<BTreeMap<PathBuf, Vec<RegistryValue>>>,
     book: Rc<RefCell<Book>>,
     stopped: Rc<RefCell<Option<Stopped>>>,
+    /// Its entries in the user's Path, and the files that someone else changed.
+    path: RefCell<Vec<String>>,
+    edited_files: Rc<RefCell<Vec<String>>>,
     calls: RefCell<Vec<&'static str>>,
     /// It fails after its dry run, before it changes anything.
     fails: Cell<bool>,
@@ -173,11 +176,48 @@ impl FakeNova {
         Ok(())
     }
 
-    fn edited(&self) -> Vec<String> {
+    // It lets pass what it wrote last, what the plan wants there now, and the original of what the
+    // plan drops.
+    fn edited(&self, wanted: &[RegistryValue]) -> Vec<UserEdit> {
         let pc = self.fake.pc();
         let book = self.book.borrow();
-        let edited = book.iter().filter(|(setting, _)| !is_so(setting, &pc));
-        edited.map(|(setting, _)| setting.target()).collect()
+        let edited = book.iter().filter(|(setting, record)| {
+            let user = wanted.iter().find(|value| place(value) == setting.key());
+            let live = setting.read(&pc).unwrap();
+            let is_edited = match user {
+                Some(user) => !is_so_registry(user, &pc),
+                None => setting.plan_undo(&live, record).unwrap() == Undo::ChangedByHand,
+            };
+            is_edited && !is_so(setting, &pc)
+        });
+        let values = edited.map(|(setting, record)| {
+            let Setting::Registry(value) = setting else {
+                unreachable!()
+            };
+            let original = json!(record)["original"]["value"].clone();
+            UserEdit {
+                key: value.key.clone(),
+                name: value.name.clone(),
+                held: Held::Value {
+                    original: serde_json::from_value(original).ok(),
+                    written: value.value.to_raw().unwrap(),
+                },
+            }
+        });
+        let mut edited: Vec<UserEdit> = values.collect();
+        let key = Key::parse("HKCU\\Environment").unwrap();
+        let path = pc.registry.get(&key, "Path").unwrap();
+        let path = path.and_then(|path| path.as_text()).unwrap_or_default();
+        for entry in self.path.borrow().iter() {
+            if !path.split(';').any(|one| one == entry) {
+                edited.push(UserEdit {
+                    key: key.clone(),
+                    name: "Path".into(),
+                    held: Held::PathEntry(entry.clone()),
+                });
+            }
+        }
+        edited
     }
 
     fn go_to(&self, wanted: &[RegistryValue]) -> Result<()> {
@@ -234,30 +274,45 @@ impl FakeNova {
 }
 
 impl UserPart for FakeNova {
-    fn changes(&self, _: &Path, force: bool) -> Result<String> {
-        // Like nova-nix, this looks at the PC as it is once a stopped run is taken back.
-        if self.stopped.borrow().is_none() && !force && !self.edited().is_empty() {
-            bail!("nova-nix refuses: {:?}", self.edited());
-        }
-        Ok(String::new())
+    fn changes(&self, plan: &Path) -> Result<UserChanges> {
+        // Like nova-nix, this says nothing of edits while a stopped run isn't taken back yet.
+        Ok(match self.stopped.borrow().is_some() {
+            true => UserChanges::default(),
+            false => UserChanges {
+                text: String::new(),
+                edited: self.edited(&self.plans.borrow()[plan]),
+                edited_files: self.edited_files.borrow().clone(),
+            },
+        })
     }
 
     fn switch(&self, plan: &Path, force: bool) -> Result<String> {
         self.calls.borrow_mut().push("switch");
         self.meanwhile.reached(Moment::NovaNix);
-        self.changes(plan, force)?;
+        self.take_back()?;
+        let changes = self.changes(plan)?;
+        if !force && !(changes.edited.is_empty() && changes.edited_files.is_empty()) {
+            bail!("nova-nix refuses: {changes:?}");
+        }
         if self.fails.get() {
             bail!("it failed");
         }
         let wanted = self.plans.borrow()[plan].clone();
         self.go_to(&wanted)?;
+        self.edited_files.take();
         Ok(String::new())
     }
 
     fn remove(&self) -> Result<String> {
         self.calls.borrow_mut().push("remove");
+        self.take_back()?;
+        // The real one fails when it leaves something, and keeps that in its record.
+        let left = self.edited(&[]).into_iter();
+        let left: Vec<String> = left
+            .map(|edit| left_as_it_is(&edit.setting().target()))
+            .collect();
         self.go_to(&[])?;
-        Ok(String::new())
+        Ok(left.join("\n"))
     }
 }
 
@@ -361,6 +416,8 @@ fn bench() -> Bench {
             plans: RefCell::default(),
             book: Rc::default(),
             stopped: Rc::default(),
+            path: RefCell::default(),
+            edited_files: Rc::default(),
             calls: RefCell::default(),
             fails: Cell::default(),
         },
@@ -575,21 +632,16 @@ fn holds(all: &Value, part: &Value) -> bool {
 #[derive(Clone)]
 struct Hands {
     fake: FakePc,
-    book: Rc<RefCell<Book>>,
     stopped: Rc<RefCell<Option<Stopped>>>,
 }
 
 impl Hands {
-    // They write what no config has. nova-nix answers for the values that it holds. None when what
-    // was written can't be known again.
+    // They write what no config has. None when what was written can't be known again.
     fn edit(&self, setting: &Setting, number: usize) -> Option<Edit> {
         let pc = self.fake.pc();
         let text = format!("mine {number}");
         let value = |key: &str, name: &str| {
-            let mut book = self.book.borrow().clone().into_iter();
-            let at = registry(key, name, json!(0)).key();
-            let held = book.any(|(held, _)| held.key() == at);
-            if held || self.stopped.borrow().is_some() {
+            if self.stopped.borrow().is_some() {
                 return None;
             }
             put(&pc, key, name, &text);
@@ -662,7 +714,6 @@ impl Bench {
     fn hands(&self) -> Hands {
         Hands {
             fake: self.fake.of_windows(),
-            book: self.user.book.clone(),
             stopped: self.user.stopped.clone(),
         }
     }
@@ -992,7 +1043,7 @@ fn the_same_plan_again_makes_no_generation_and_changes_nothing() {
     bench.switch(&plan);
     let saved = bench.state();
     let lines = bench.run(|engine, open| {
-        let changes = engine.compare(&open.state, None, &plan, Target::Config, false);
+        let changes = engine.compare(&open.state, None, &plan, Target::Config);
         changes.unwrap().lines()
     });
     assert_eq!(lines, Vec::<String>::new());
@@ -1034,17 +1085,85 @@ fn an_app_that_fails_is_named_and_the_settings_are_still_applied() {
 }
 
 #[test]
-fn what_nova_nix_refuses_ends_the_switch_before_the_prompt() {
+fn a_file_of_nova_nix_that_someone_edited_stops_the_switch_until_it_is_forced() {
     let bench = bench();
     let machine = registry("HKLM\\SOFTWARE\\M", "W", json!(1));
     let text = |text: &str| registry("HKCU\\Software\\N", "A", json!(text));
     bench.switch(&bench.plan("1", vec![text("one")]));
     put(&bench.fake.pc(), "HKCU\\Software\\N", "A", "mine");
+    let edited = |name: &str| bench.user.edited_files.borrow_mut().push(name.into());
+    edited("the file .gitconfig");
     let next = bench.plan("2", vec![text("two"), machine]);
-    let refused = bench.try_switch(&next, Target::Config, false);
-    assert!(refused.unwrap_err().to_string().contains("nova-nix"));
+    let (before, saved) = (bench.fake.world().registry.clone(), bench.state());
+    let refused = bench.try_switch(&next, Target::Config, false).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("the file .gitconfig (your settings, by nova-nix)"));
+    assert!(!refused.contains("HKCU"), "{refused}");
     assert_eq!(bench.administrator.prompts.get(), 0);
-    assert_eq!(bench.state().generations.len(), 1);
+    assert_eq!((bench.state(), bench.replaced.borrow().len()), (saved, 0));
+    assert_eq!(bench.fake.world().registry, before);
+
+    let done = bench.try_switch(&next, Target::Config, true).unwrap();
+    assert_eq!(done.problems, [""; 0]);
+    assert!(is_so(&text("two"), &bench.fake.pc()));
+}
+
+#[test]
+fn a_file_of_nova_nix_that_someone_edits_while_a_switch_runs_is_never_replaced() {
+    let text = |text: &str| registry("HKCU\\Software\\N", "A", json!(text));
+    for (moment, force) in [
+        (Moment::Apps, false),
+        (Moment::Apps, true),
+        (Moment::NovaNix, false),
+    ] {
+        let bench = bench();
+        bench.switch(&bench.plan("1", vec![text("one")]));
+        put(&bench.fake.pc(), "HKCU\\Software\\N", "A", "mine");
+        if force {
+            let mut files = bench.user.edited_files.borrow_mut();
+            files.push("the file seen".into());
+        }
+        let files = bench.user.edited_files.clone();
+        bench.meanwhile.at(moment, move || {
+            files.borrow_mut().push("the file .gitconfig".into());
+        });
+        let next = bench.plan("2", vec![text("two")]);
+        let done = bench.try_switch(&next, Target::Config, force).unwrap();
+        assert!(done.problems[0].contains(".gitconfig"), "{done:?}");
+        assert!(!bench.user.edited_files.borrow().is_empty());
+    }
+}
+
+#[test]
+fn an_entry_that_someone_took_out_of_the_users_path_is_added_again() {
+    let bench = bench();
+    let text = |text: &str| registry("HKCU\\Software\\N", "A", json!(text));
+    bench.switch(&bench.plan("1", vec![text("one")]));
+    put(&bench.fake.pc(), "HKCU\\Environment", "Path", "C:\\a;");
+    bench.user.path.borrow_mut().push("C:\\ours".into());
+    let done = bench.switch(&bench.plan("2", vec![text("two")]));
+    assert_eq!((done.problems, done.left), (vec![], vec![]));
+    let line = "  add C:\\ours to your Path (your settings, by nova-nix)";
+    assert_eq!(bench.changed(), [line]);
+    let path = registry("HKCU\\Environment", "Path", json!("C:\\a;C:\\ours;"));
+    assert!(is_so(&path, &bench.fake.pc()));
+    assert_eq!(bench.fake.calls(), ["announce"]);
+}
+
+#[test]
+fn an_edit_that_nova_nix_only_sees_once_it_took_back_a_stopped_run_is_set_again() {
+    let text = |text: &str| registry("HKCU\\Software\\N", "A", json!(text));
+    let bench = bench();
+    put(&bench.fake.pc(), "HKCU\\Software\\N", "A", "theirs");
+    bench.switch(&bench.plan("1", vec![text("one")]));
+    put(&bench.fake.pc(), "HKCU\\Software\\N", "A", "mine");
+    let stopped = (Vec::new(), Vec::new(), bench.user.book.borrow().clone());
+    *bench.user.stopped.borrow_mut() = Some(stopped);
+    let done = bench.switch(&bench.plan("2", vec![text("two")]));
+    assert_eq!((done.problems, done.left), (vec![], vec![]));
+    assert!(is_so(&text("two"), &bench.fake.pc()));
+    bench.restore();
+    assert!(is_so(&text("theirs"), &bench.fake.pc()));
 }
 
 #[test]
@@ -1054,7 +1173,7 @@ fn dry_run_tells_what_goes_and_what_comes() {
     let next = bench.plan("2", vec![registry("HKLM\\SOFTWARE\\M", "W", json!(1))]);
     let before = bench.state();
     let lines = bench.run(|engine, open| {
-        let changes = engine.compare(&open.state, None, &next, Target::Config, false);
+        let changes = engine.compare(&open.state, None, &next, Target::Config);
         changes.unwrap().lines()
     });
     assert!(

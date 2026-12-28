@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use nix_win_system::{Data, Pc, RegistryValue, Setting, file_place, registry_place};
+use nix_win_system::{Data, Key, Pc, RegistryValue, Setting, file_place, registry_place};
 use serde_json::{Value, json};
 
 use crate::kinds::{Appliers, Own};
@@ -23,7 +23,7 @@ pub struct Wanted {
     pub user: Option<User>,
     /// How many things nova-nix applies.
     pub by_nova_nix: usize,
-    /// The registry values among them.
+    /// The registry values among them, the user's variables too.
     pub user_registry: Vec<RegistryValue>,
     /// The places of everything that nova-nix applies.
     pub user_places: Vec<String>,
@@ -32,22 +32,34 @@ pub struct Wanted {
     pub not_applied: Vec<String>,
 }
 
-/// The registry values of the part of a plan that nova-nix applies.
+/// The key of the user's variables.
+pub const USER_ENVIRONMENT: &str = "HKCU\\Environment";
+
+pub fn is_environment(key: &Key) -> bool {
+    key.to_string().eq_ignore_ascii_case(USER_ENVIRONMENT)
+}
+
+/// The registry values of the part of a plan that nova-nix applies, the user's variables too.
 pub fn user_registry(pc_part: &Value) -> Vec<RegistryValue> {
     let changes = pc_part["changes"].as_array().into_iter().flatten();
     changes
-        .filter(|change| change["kind"] == "registry")
         .filter_map(|change| {
-            let data = json!({ "type": change["type"], "value": change["value"] });
+            let (key, kind) = match change["kind"].as_str()? {
+                "registry" => (change["key"].as_str()?, change["type"].clone()),
+                "variable" if change["expand"] == true => (USER_ENVIRONMENT, json!("expandString")),
+                "variable" => (USER_ENVIRONMENT, json!("string")),
+                _ => return None,
+            };
+            let data = json!({ "type": kind, "value": change["value"] });
             let data = Data::try_from(data).ok()?;
-            RegistryValue::new(change["key"].as_str()?, change["name"].as_str()?, data).ok()
+            RegistryValue::new(key, change["name"].as_str()?, data).ok()
         })
         .collect()
 }
 
 // Paths of files are below the user's folder.
 fn user_places(pc_part: &Value, home: &Path) -> Vec<String> {
-    let environment = |name: &str| registry_place("HKCU\\Environment", name);
+    let environment = |name: &str| registry_place(USER_ENVIRONMENT, name);
     let changes = pc_part["changes"].as_array().into_iter().flatten();
     changes
         .filter_map(|change| {

@@ -248,6 +248,11 @@ fn changed_by_someone() -> Vec<(Setting, Change, &'static str)> {
             "HKCU\\Software\\N\\A: \"mine\" -> REG_BINARY 01",
         ),
         (
+            registry("HKCU\\Software\\N", "A", json!("by nova-nix")),
+            |fake| put(&fake.pc(), "HKCU\\Software\\N", "A", "mine"),
+            "HKCU\\Software\\N\\A: \"mine\" -> \"by nova-nix\"",
+        ),
+        (
             setting("machineVariable", variable),
             |fake| put(&fake.pc(), ENVIRONMENT, "X", "mine"),
             "machine variable X: \"mine\" -> \"ours\"",
@@ -376,6 +381,23 @@ fn a_place_that_another_setting_takes_keeps_its_first_original_whoever_changed_i
             assert_eq!(value_of(&bench, RUN, "App"), theirs);
         }
     }
+}
+
+#[test]
+fn an_edited_value_of_nova_nix_that_win_rebuild_takes_keeps_its_first_original() {
+    let bench = before_nix_win();
+    let theirs = value_of(&bench, RUN, "App");
+    let by_nova_nix = registry(RUN, "App", json!("one"));
+    bench.switch(&bench.plan("1", vec![by_nova_nix]));
+    put(&bench.fake.pc(), RUN, "App", "mine");
+    bench.said.take();
+    let next = start(Some("a.exe"));
+    let done = bench.switch(&bench.plan("2", vec![next.clone()]));
+    assert_eq!((done.problems, done.left), (vec![], vec![]));
+    assert!(is_so(&next, &bench.fake.pc()));
+    assert_eq!(bench.changed().len(), 1);
+    assert_eq!(bench.restore().left, [""; 0]);
+    assert_eq!(value_of(&bench, RUN, "App"), theirs);
 }
 
 #[test]

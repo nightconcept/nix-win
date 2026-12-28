@@ -141,7 +141,9 @@ impl<'a> Session<'a> {
         appliers: Appliers,
         say: &'a dyn Fn(&str),
     ) -> Result<Self> {
-        let mut nova = NovaNix::find(&environment.cache, environment.nova_nix.clone(), say)?;
+        let Environment { cache, pc, .. } = &environment;
+        let program = environment.nova_nix.clone();
+        let mut nova = NovaNix::find(cache, &pc.folders.nova_nix, program, say)?;
         nova.show_trace = environment.show_trace;
         Ok(Self {
             lock: RunLock::new(&environment.cache),
@@ -252,7 +254,7 @@ impl<'a> Session<'a> {
     /// Build, and compare the plan with this PC.
     pub fn check(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let path = self.build(flake)?;
-        let changes = self.changes(&self.look()?, &self.wanted(&path)?, false)?;
+        let changes = self.changes(&self.look()?, &self.wanted(&path)?)?;
         if let Some(why) = changes.refused_by_nova_nix {
             bail!("{why}");
         }
@@ -299,10 +301,10 @@ impl<'a> Session<'a> {
         Ok(current.transpose()?.map(plan))
     }
 
-    fn changes(&self, state: &State, wanted: &Wanted, force: bool) -> Result<Changes> {
+    fn changes(&self, state: &State, wanted: &Wanted) -> Result<Changes> {
         let previous = self.plan_of_current(state)?;
         let engine = self.engine();
-        engine.compare(state, previous.as_deref(), wanted, Target::Config, force)
+        engine.compare(state, previous.as_deref(), wanted, Target::Config)
     }
 
     /// The current generation, what it wants, and how the PC stands to that. It writes only to the
@@ -315,7 +317,7 @@ impl<'a> Session<'a> {
         // It may have been split between nova-nix and win-rebuild in another way.
         let plan = Built::read(&self.environment.state.plan_of(&generation))?;
         let plan = plan.write(&self.environment.cache.join("plans"), &self.appliers)?;
-        let changes = self.changes(state, &self.wanted(&plan)?, true)?;
+        let changes = self.changes(state, &self.wanted(&plan)?)?;
         Ok(Some((generation, changes)))
     }
 
@@ -333,7 +335,7 @@ impl<'a> Session<'a> {
                 user.name, user.home
             ));
         }
-        let changes = self.changes(&self.look()?, &wanted, false)?;
+        let changes = self.changes(&self.look()?, &wanted)?;
         let mut part = |title: &str, lines: &str| {
             out.push_str(&format!("{title}\n"));
             out.push_str(&match lines.trim() {
