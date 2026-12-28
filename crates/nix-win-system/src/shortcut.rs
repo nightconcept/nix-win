@@ -310,6 +310,10 @@ impl Kind for Shortcut {
         Ok(Outcome::changed())
     }
 
+    fn has_more_than_folders(&self, record: &Record<ShortcutState>) -> bool {
+        record.part(|state| state.file.clone()).is_ours()
+    }
+
     fn is_edited(&self, live: &ShortcutState, record: &Record<ShortcutState>) -> bool {
         live.file != record.applied.file || self.plan_undo(live, record) == Undo::ChangedByHand
     }

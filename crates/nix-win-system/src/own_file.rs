@@ -110,6 +110,10 @@ impl Kind for OwnFile {
         Ok(Outcome::changed())
     }
 
+    fn has_more_than_folders(&self, record: &Record<FileState>) -> bool {
+        record.part(|state| state.contents.clone()).is_ours()
+    }
+
     fn is_edited(&self, live: &FileState, record: &Record<FileState>) -> bool {
         live.contents != record.applied.contents
             || self.plan_undo(live, record) == Undo::ChangedByHand

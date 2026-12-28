@@ -785,6 +785,27 @@ fn a_pin_that_the_user_adds_after_a_killed_restore_is_never_lost() {
     }
 }
 
+// nix-win made the key around it, for this value or the one beside it, and took it away again.
+#[test]
+fn a_value_that_nobody_changed_is_not_listed_as_changed() {
+    let value = |name: &str, value: Value| registry("HKLM\\SOFTWARE\\Q", name, value);
+    let absent = || value("W", json!({ "type": "absent" }));
+    let bench = bench();
+    let (beside, one) = (value("Z", json!(1)), value("W", json!(1)));
+    bench.switch(&bench.plan("1", vec![beside.clone(), one]));
+    bench.switch(&bench.plan("2", vec![beside, absent()]));
+    bench.switch(&bench.plan("3", vec![absent()]));
+    bench.said.take();
+    let done = bench.switch(&bench.plan("4", vec![value("W", json!("text"))]));
+    assert_eq!(done.problems, [""; 0]);
+    let said = bench.said.borrow().clone();
+    assert!(said[0].contains("absent -> \"text\""), "{said:?}");
+    assert_eq!(bench.changed(), [""; 0]);
+    bench.restore();
+    let key = Key::parse("HKLM\\SOFTWARE\\Q").unwrap();
+    assert!(!bench.fake.pc().registry.key_exists(&key).unwrap());
+}
+
 type Change = fn(&FakePc);
 
 // A setting with what brings or changes it without anybody asking: an app, an update or Windows.

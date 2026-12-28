@@ -199,6 +199,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 
 ### What it can't do
 
+- **After a kill right after the first write of a file,** someone who puts back what was there before leaves the PC as if
+  nix-win had never written it. So the next switch writes it again and doesn't stop. The original is in the record.
 - **After a kill in the middle of a write,** a value that someone else then set to just what the config asks counts as
   nix-win's. For a service that is also so for `automatic` and `automatic-delayed`, which Windows writes in two steps.
 - **Explorer read the layout while no win-rebuild ran:** at a sign-in before the restart, or after a kill during it. The earlier

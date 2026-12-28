@@ -454,6 +454,9 @@ struct Truth {
     /// The files that someone else changed while the run was going, and those that it then wrote.
     late_files: BTreeMap<String, Was>,
     overwritten: BTreeMap<String, Was>,
+    /// What was there before a write of nix-win that told no end. Whoever puts that back can't be
+    /// told from a write that never came, and the record has it.
+    doubted_files: BTreeMap<String, Vec<Was>>,
     /// The tasks of someone else that nix-win wrote over where it had none.
     lost_tasks: Vec<String>,
     is_running: bool,
@@ -993,7 +996,9 @@ impl Story<'_> {
         let truth = &mut *self.truth.borrow_mut();
         let edited = truth.files.iter().filter(|(name, left)| {
             let was = truth.at_first.get(*name).cloned();
-            was != **left && truth.last.get(*name) != was.as_ref()
+            let doubted = truth.doubted_files.get(*name);
+            let is_known = doubted.is_none_or(|of| !of.contains(&was));
+            is_known && was != **left && truth.last.get(*name) != was.as_ref()
         });
         let mut edited: BTreeSet<&String> = edited.map(|(name, _)| name).collect();
         edited.retain(|name| !force && truth.written.contains(*name));
@@ -1027,6 +1032,11 @@ impl Story<'_> {
         });
         let undone = undone.filter_map(|kept| file_of(&kept.setting));
         let undone: BTreeSet<String> = undone.map(file_atom).collect();
+        let begun = state.settings.iter();
+        let begun = begun.filter(|kept| json!(kept.record)["stage"] == "open");
+        let begun = begun.filter_map(|kept| file_of(&kept.setting).map(file_atom));
+        let originals = |name: String| Some((name.clone(), truth.ours.get(&name)?.clone()));
+        truth.doubted_files = begun.filter_map(originals).collect();
         for name in held {
             let is_known = is_finished
                 || truth.written.contains(&name)

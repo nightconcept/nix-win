@@ -182,6 +182,11 @@ pub trait Kind: Serialize + DeserializeOwned {
         parts.collect()
     }
 
+    /// Whether nix-win has more than the keys or folders that it made around it.
+    fn has_more_than_folders(&self, record: &Record<Self::State>) -> bool {
+        record.is_ours()
+    }
+
     /// `Part::is_edited` of a setting with one part.
     fn is_edited(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
         self.plan_undo(live, record) == Undo::ChangedByHand
@@ -380,6 +385,9 @@ pub trait Kind: Serialize + DeserializeOwned {
             self.copy_parts(state, &mut with_it, std::slice::from_ref(&part.place));
             with_it == *live
         };
+        if !self.has_more_than_folders(record) {
+            return false;
+        }
         let parts = self.parts(live, record).into_iter();
         let mut unwanted = parts.filter(|part| part.is_ours && part.is_wanted == Some(false));
         unwanted.any(|part| {
@@ -636,7 +644,7 @@ macro_rules! settings {
                 match self { $(Self::$variant(k) => {
                     let mut typed = record.typed()?;
                     let found = state::<$kind>(found)?;
-                    if !typed.is_ours() {
+                    if !k.has_more_than_folders(&typed) {
                         k.copy_parts(&found, &mut typed.original, at);
                     }
                     k.copy_parts(&found, &mut typed.applied, at);
