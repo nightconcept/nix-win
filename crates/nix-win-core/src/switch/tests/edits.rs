@@ -279,6 +279,42 @@ fn a_task_that_nix_win_never_made_stops_the_switch_before_the_prompt() {
 }
 
 #[test]
+fn a_task_that_someone_puts_back_and_turns_on_stays_on() {
+    let off = |program: &str| {
+        let create = json!({ "program": program, "triggers": [{ "type": "logon" }] });
+        let value = json!({ "path": "\\x\\T", "enable": false, "create": create });
+        setting("scheduledTask", value)
+    };
+    let mut refused = 0;
+    for writes in 0..12 {
+        let bench = bench();
+        let administrator = bench.fake.as_administrator().pc();
+        let mut record = off("a.exe").record(&administrator, None).unwrap();
+        off("a.exe").apply(&administrator, &mut record).unwrap();
+        let earlier = bench.fake.world().tasks.clone();
+        bench.switch(&bench.plan("1", vec![off("b.exe")]));
+        let ours = bench.fake.world().tasks.clone();
+
+        // Nobody turned it on: an undo that ended before it had turned it off again goes on.
+        bench.fake.refuse_after(writes, true);
+        drop(bench.run(|engine, open| engine.restore(open, None)));
+        refused += usize::from(bench.fake.refuse_none());
+        bench.restore();
+        assert_eq!(bench.fake.world().tasks, earlier, "after {writes} writes");
+
+        bench.switch(&bench.plan("1", vec![off("b.exe")]));
+        assert_eq!(bench.fake.world().tasks, ours);
+        let mut theirs = earlier.clone();
+        theirs.get_mut("\\x\\t").unwrap().enabled = true;
+        bench.fake.world().tasks = theirs.clone();
+        let done = bench.restore();
+        assert_eq!(bench.fake.world().tasks, theirs);
+        assert_eq!(done.left.len(), 1, "{done:?}");
+    }
+    assert!(refused > 4);
+}
+
+#[test]
 fn a_task_that_someone_makes_again_during_the_prompt_stays() {
     for is_edited in [false, true] {
         let bench = bench();

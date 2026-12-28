@@ -425,9 +425,11 @@ impl Kind for ScheduledTask {
             Undo::Nothing if original != applied && live != original && live.task.is_none() => {
                 Undo::PutBack
             }
-            // An undo that ended between its two writes: the task is back, but not yet turned off.
+            // An undo that may have ended between its two writes: the task is back, but not yet
+            // turned off. Where nothing is in doubt, someone else turned it on.
             Undo::ChangedByHand
-                if xml(live).is_some()
+                if record.in_doubt()
+                    && xml(live).is_some()
                     && xml(live) == xml(original)
                     && xml(live) != xml(applied) =>
             {
@@ -480,6 +482,12 @@ impl Kind for ScheduledTask {
     }
 
     fn after_lost_undo(&self, live: &TaskState, record: &Record<TaskState>) -> TaskState {
+        let is_back = matches!(live.definition(), Some(Some(_)))
+            && live.definition() == record.original.definition();
+        if is_back && live.definition() != record.applied.definition() {
+            // It is on when it is made again, and turned off only after that.
+            return live.clone();
+        }
         left_to_them(live, &record.applied)
     }
 
