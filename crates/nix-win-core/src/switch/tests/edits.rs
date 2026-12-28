@@ -177,7 +177,124 @@ fn an_edit_of_a_part_that_an_old_record_still_has_is_replaced_and_kept() {
         assert_eq!(done.problems, [""; 0], "{what}");
         let copies = bench.replaced.borrow();
         let copy = String::from_utf8_lossy(copies.last().unwrap()).into_owned();
-        assert!(copy.contains("found"), "{what}: {copy}");
+        let is_whole = copy.replace('\0', "").contains("<Task");
+        assert!(copy.contains("found") || is_whole, "{what}: {copy}");
+    }
+}
+
+// As an app does that registers it, in place of one of the same name.
+fn make_task(fake: &FakePc, whose: &str) {
+    let task = FoundTask {
+        enabled: true,
+        xml: format!("<Task><!-- {whose} --><Settings></Settings></Task>"),
+    };
+    fake.world().tasks.insert("\\x\\t".into(), task);
+}
+
+fn whole_task(bench: &Bench) -> String {
+    bench.fake.world().tasks["\\x\\t"].xml.clone()
+}
+
+#[test]
+fn a_task_of_nix_win_that_someone_made_again_is_set_again_with_its_whole_xml_kept() {
+    let bench = bench();
+    bench.switch(&bench.plan("1", vec![task(Some("a.exe"))]));
+    make_task(&bench.fake, "mine");
+    let theirs = whole_task(&bench);
+    bench.said.take();
+    let other = registry(MACHINE, "V", json!(1));
+    let done = bench.switch(&bench.plan("2", vec![task(Some("b.exe")), other.clone()]));
+    assert_eq!((done.problems, done.left), (vec![], vec![]));
+    assert!(is_so(&other, &bench.fake.pc()));
+    assert!(whole_task(&bench).contains("b.exe"));
+    let changed = bench.changed();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    let copies = bench.replaced.borrow().clone();
+    let units = copies[0]
+        .chunks(2)
+        .map(|two| u16::from_le_bytes([two[0], two[1]]));
+    let copy = String::from_utf16(&units.collect::<Vec<u16>>()).unwrap();
+    assert_eq!(copy, format!("\u{feff}{theirs}"));
+    bench.restore();
+    assert!(bench.fake.world().tasks.is_empty());
+}
+
+#[test]
+fn a_task_that_nix_win_never_made_stops_the_switch_before_the_prompt() {
+    let lost = |bench: &Bench, how: Pretend, work: &dyn Fn(&Bench)| {
+        bench.administrator.how.set(how);
+        work(bench);
+        bench.administrator.how.set(Pretend::Agree);
+        bench.fake.world().tasks.clear();
+    };
+    let make = |bench: &Bench| {
+        bench.switch(&bench.plan("1", vec![task(Some("a.exe"))]));
+    };
+    type Before<'a> = &'a dyn Fn(&Bench);
+    let befores: [(&str, Before); 5] = [
+        ("nothing", &|_| ()),
+        ("only turned off", &|bench| {
+            make_task(&bench.fake, "mine");
+            bench.switch(&bench.plan("1", vec![task(None)]));
+        }),
+        ("a restore", &|bench| {
+            make(bench);
+            bench.restore();
+        }),
+        // It may have deleted the one that nix-win made.
+        ("a restore without results", &|bench| {
+            make(bench);
+            lost(bench, Pretend::LoseResults, &|bench| {
+                bench.restore();
+            });
+        }),
+        ("a switch without results that takes it away", &|bench| {
+            make(bench);
+            lost(bench, Pretend::LoseResults, &|bench| {
+                bench.switch(&bench.plan("2", vec![task(None)]));
+            });
+        }),
+    ];
+    for (what, before) in befores {
+        for force in [false, true] {
+            let bench = bench();
+            before(&bench);
+            make_task(&bench.fake, "mine");
+            let (saved, world) = (bench.state(), bench.fake.world().clone());
+            let prompts = bench.administrator.prompts.get();
+            let other = registry(MACHINE, "V", json!(1));
+            let plan = bench.plan("3", vec![other, task(Some("a.exe"))]);
+            let refused = bench.try_switch(&plan, Target::Config, force);
+            let refused = refused.expect_err(what).to_string();
+            let why = "a task that nix-win didn't make is at \\x\\T; rename yours or delete";
+            assert!(refused.contains(why), "{what}: {refused}");
+            assert_eq!(bench.administrator.prompts.get(), prompts, "{what}");
+            assert_eq!(bench.state(), saved, "{what}");
+            assert_eq!(*bench.fake.world(), world, "{what}");
+            // As it says.
+            bench.fake.world().tasks.clear();
+            assert_eq!(bench.switch(&plan).problems, [""; 0], "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_task_that_someone_makes_again_during_the_prompt_stays() {
+    for is_edited in [false, true] {
+        let bench = bench();
+        bench.switch(&bench.plan("1", vec![task(Some("a.exe"))]));
+        if is_edited {
+            make_task(&bench.fake, "mine");
+        }
+        let hands = bench.fake.of_windows();
+        let work = move || make_task(&hands, "mine 2");
+        bench.meanwhile.at(Moment::Prompt, work);
+        let other = registry(MACHINE, "V", json!(1));
+        let done = bench.switch(&bench.plan("2", vec![task(Some("b.exe")), other.clone()]));
+        assert_eq!(done.problems.len(), 1, "{done:?}");
+        assert!(done.problems[0].contains(CHANGED_MEANWHILE), "{done:?}");
+        assert!(whole_task(&bench).contains("mine 2"));
+        assert!(is_so(&other, &bench.fake.pc()));
     }
 }
 
@@ -226,6 +343,11 @@ fn changed_by_someone() -> Vec<(Setting, Change, &'static str)> {
                 }
             },
             "change the task \\x\\T: mine.exe -> a.exe",
+        ),
+        (
+            task(Some("a.exe")),
+            |fake| make_task(fake, "mine"),
+            "replace the task \\x\\T, which nix-win didn't make, by one that runs a.exe",
         ),
         (
             start(Some("a.exe")),

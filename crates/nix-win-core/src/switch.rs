@@ -558,10 +558,14 @@ impl Engine<'_> {
         let live = setting.read(self.pc)?;
         let comparison = setting.compare(&live)?;
         if setting.needs_admin() {
+            let record = self.record(state, setting)?;
+            if let Err(error) = setting.check_replaces(&live, &record) {
+                changes.refused.push(format!("{error:#} ({option})"));
+            }
             self.check(
                 Operation::Apply {
                     setting: setting.clone(),
-                    record: self.record(state, setting)?,
+                    record,
                     found: live.clone(),
                 },
                 changes,
@@ -736,12 +740,24 @@ impl Engine<'_> {
         let target = setting.target();
         let path = file_of(setting);
         let contents = path.map(|path| self.pc.files.read(path)).transpose()?;
-        let (name, contents) = match (path.and_then(Path::file_name), contents.flatten()) {
-            (Some(name), Some(contents)) => (name.to_string_lossy().into_owned(), contents),
-            _ => {
-                let copy = json!({ "target": target, "found": found });
-                (format!("{target}.json"), serde_json::to_vec_pretty(&copy)?)
+        let task = match setting {
+            Setting::ScheduledTask(task) if task.create.is_some() => {
+                self.pc.tasks.get(&task.path)?
             }
+            _ => None,
+        };
+        let (name, contents) = if let Some(task) = task {
+            // As the Task Scheduler writes it, so that it can be imported there.
+            let text = format!("\u{feff}{}", task.xml);
+            let bytes = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            (format!("{target}.xml"), bytes)
+        } else if let (Some(name), Some(contents)) =
+            (path.and_then(Path::file_name), contents.flatten())
+        {
+            (name.to_string_lossy().into_owned(), contents)
+        } else {
+            let copy = json!({ "target": target, "found": found });
+            (format!("{target}.json"), serde_json::to_vec_pretty(&copy)?)
         };
         let copy = open.keep_replaced(&name, &contents)?;
         let copy = copy.display();
@@ -1127,6 +1143,7 @@ impl Work<'_, '_> {
         if (is_foreign && is_file) || is_left {
             bail!(CHANGED_MEANWHILE);
         }
+        setting.check_replaces(&live, &record)?;
         if is_foreign {
             self.engine
                 .keep_copy(self.open, setting, &live, "is replaced")?;

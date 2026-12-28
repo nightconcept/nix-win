@@ -454,6 +454,8 @@ struct Truth {
     /// The files that someone else changed while the run was going, and those that it then wrote.
     late_files: BTreeMap<String, Was>,
     overwritten: BTreeMap<String, Was>,
+    /// The tasks of someone else that nix-win wrote over where it had none.
+    lost_tasks: Vec<String>,
     is_running: bool,
     has_raw_approval: bool,
     /// The PC when the run began.
@@ -531,6 +533,10 @@ impl Truth {
                 self.overwritten.insert(name.clone(), theirs.clone());
             }
             if !self.ours.contains_key(name) {
+                let is_theirs = was.as_ref().is_some_and(|xml| !xml.contains("nix-win"));
+                if is_theirs && name.starts_with("task ") && !name.ends_with(" is on") {
+                    self.lost_tasks.push(format!("{name}: {was:?}"));
+                }
                 self.ours.insert(name.clone(), vec![was.clone()]);
                 if let Some(unseen) = self.unseen_edits.get(name) {
                     self.half_undone
@@ -701,7 +707,7 @@ struct Story<'a> {
     comers: Option<Random>,
     /// Nothing fails and nobody edits, so nothing may be in a switch's way.
     is_calm: bool,
-    finds_files: bool,
+    finds_more: bool,
 }
 
 impl Story<'_> {
@@ -728,10 +734,23 @@ impl Story<'_> {
         let truth = self.truth.clone();
         let original = file_of(&place).and_then(|path| self.before.get(&file_atom(path)));
         let original = original.cloned();
-        let puts_back = self.finds_files && number.is_multiple_of(2);
+        let puts_back = self.finds_more && number.is_multiple_of(2);
+        let makes_again = self.finds_more && !number.is_multiple_of(2);
         Some(move || {
             let fake = hands.fake.clone();
             let mut truth = truth.borrow_mut();
+            if let Setting::ScheduledTask(task) = &place
+                && makes_again
+            {
+                truth.others_work(&fake, "someone else", true, || {
+                    let mine = format!("<Task><!-- mine {number} --><Settings></Settings></Task>");
+                    let (enabled, xml) = (number % 4 == 1, mine);
+                    let task_of_theirs = FoundTask { enabled, xml };
+                    let path = task.path.to_lowercase();
+                    fake.world().tasks.insert(path, task_of_theirs);
+                });
+                return;
+            }
             truth.others_work(&fake, "someone else", true, || match file_of(&place) {
                 Some(path) if puts_back => match original {
                     Some(original) => fake.pc().files.write(path, original.as_bytes()).unwrap(),
@@ -984,6 +1003,7 @@ impl Story<'_> {
             theirs.is_some_and(|theirs| !self.is_original(name, theirs))
         });
         edited.extend(lost.map(|(name, _)| name));
+        edited.extend(&truth.lost_tasks);
         assert!(
             edited.is_empty(),
             "edited files were replaced: {edited:?}\n{}",
@@ -1180,7 +1200,8 @@ impl Story<'_> {
             edited.retain(|line| {
                 let is_file = self.named(line).iter().any(|name| is_a_file(name));
                 let is_read_error = line.contains("this read failed");
-                !(is_read_error || is_file && self.is_edit(&truth, line))
+                let is_refused_task = line.contains("a task that nix-win didn't make");
+                !(is_read_error || is_refused_task || is_file && self.is_edit(&truth, line))
             });
             let is_edit = refused.contains("no longer as nix-win left them");
             let is_untouched = truth.at_first == truth.last;
@@ -1200,7 +1221,10 @@ impl Story<'_> {
             } = &mut *truth;
             for name in asked.iter() {
                 let is_switch = |mine: &Mine| is_a_switch(name, &mine.left);
-                if mine.get(name).is_some_and(is_switch)
+                if is_a_file(name) {
+                    // It is in the config, so a later one may replace it.
+                    mine.remove(name);
+                } else if mine.get(name).is_some_and(is_switch)
                     && let Some(mine) = mine.remove(name)
                 {
                     ours.entry(name.clone()).or_default().push(mine.left);
@@ -1270,6 +1294,16 @@ impl Story<'_> {
         self.truth.borrow_mut().asks(wanted);
         let mut done = self.bench.try_switch(wanted, target, false);
         self.ran(&format!("then to {target:?} {:?}", wanted.path), &done);
+        let is_theirs = |why: &anyhow::Error| why.to_string().contains("rename yours or delete");
+        if done.as_ref().is_err_and(is_theirs) {
+            self.others_work("someone deletes theirs", true, |pc| {
+                pc.tasks.delete("\\x\\y\\T").unwrap()
+            });
+            self.truth.borrow_mut().begin(&self.bench.fake);
+            self.truth.borrow_mut().asks(wanted);
+            done = self.bench.try_switch(wanted, target, false);
+            self.ran("again", &done);
+        }
         if done.is_err() {
             self.truth.borrow_mut().begin(&self.bench.fake);
             self.truth.borrow_mut().asks(wanted);
@@ -1406,9 +1440,10 @@ fn run_seed(seed: u64) {
     let random = &mut Random::new(seed);
     let bench = random_pc(random);
     let pc = bench.fake.pc();
-    // Files that may be as the config asks before nix-win has any, and that someone puts back.
-    let finds_files = matches!(seed % 10, 2..=4);
-    if finds_files {
+    // Files may be as the config asks before nix-win has any, someone puts back what was there,
+    // and makes a task again.
+    let finds_more = matches!(seed % 10, 2..=4);
+    if finds_more {
         for file in ["D:\\data\\new\\f", "D:\\data\\new\\g", LINK] {
             pc.files.write(file.as_ref(), b"a").unwrap();
         }
@@ -1493,7 +1528,7 @@ fn run_seed(seed: u64) {
         before,
         comers,
         is_calm,
-        finds_files,
+        finds_more,
     };
     // Half of them have nobody else, to see that none of nix-win's own work looks like it.
     let others = random.chance() && !is_calm;

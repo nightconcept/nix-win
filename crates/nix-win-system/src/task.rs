@@ -9,6 +9,8 @@ pub use definition::{Day, RunLevel, TaskDefinition, Trigger};
 use definition::{is_complete, is_ours};
 pub use live::LiveTasks;
 
+use sha2::{Digest, Sha256};
+
 use crate::Pc;
 use crate::feature::on_off;
 use crate::record::{Placed, Record};
@@ -60,13 +62,40 @@ pub struct TaskState {
     pub missing_folders: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskFound {
     pub enabled: bool,
     /// The whole task, for one that nix-win made.
     #[serde(with = "crate::found")]
     pub own_xml: Option<String>,
+    /// Tells one task of someone else from the next one, within a run. An app may make its own
+    /// anew at any time, so two states are the same whatever this says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub their_version: Option<String>,
+}
+
+impl PartialEq for TaskFound {
+    fn eq(&self, other: &Self) -> bool {
+        (self.enabled, &self.own_xml) == (other.enabled, &other.own_xml)
+    }
+}
+
+// After a run that told no end: it may have deleted the task that nix-win made, and what is there
+// may have come only then. So nix-win doesn't count its own as there, and never replaces theirs.
+fn left_to_them(live: &TaskState, applied: &TaskState) -> TaskState {
+    let mut left = applied.clone();
+    if live.is_theirs()
+        && let Some(task) = &mut left.task
+    {
+        task.own_xml = None;
+    }
+    left
+}
+
+fn version_of(xml: &str) -> String {
+    let hash = Sha256::digest(without_enabled(xml));
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn folders(path: &str) -> impl Iterator<Item = &str> {
@@ -94,6 +123,7 @@ impl TaskFound {
         Self {
             enabled: pick(self.enabled != before.enabled).enabled,
             own_xml: pick(self.own_xml != before.own_xml).own_xml.clone(),
+            their_version: None,
         }
     }
 }
@@ -107,21 +137,15 @@ impl TaskState {
     fn is_on(&self) -> Option<bool> {
         self.task.as_ref().map(|task| task.enabled)
     }
+
+    fn is_theirs(&self) -> bool {
+        self.definition() == Some(None)
+    }
 }
 
 impl ScheduledTask {
     fn is_on_place(&self) -> String {
         format!("{} is on", self.key())
-    }
-
-    fn refuse_theirs(&self, found: Option<&TaskFound>) -> Result<()> {
-        if self.create.is_some() && found.is_some_and(|found| found.own_xml.is_none()) {
-            bail!(
-                "a task that nix-win didn't make is at {}; rename yours or delete that one",
-                self.path
-            );
-        }
-        Ok(())
     }
 
     fn register(&self, pc: &Pc, xml: &str, enabled: bool) -> Result<()> {
@@ -232,6 +256,7 @@ impl Kind for ScheduledTask {
                 task: Some(TaskFound {
                     enabled: found.enabled,
                     own_xml: own.then(|| without_enabled(&found.xml)),
+                    their_version: (!own).then(|| version_of(&found.xml)),
                 }),
                 missing_folders: Vec::new(),
             });
@@ -267,11 +292,28 @@ impl Kind for ScheduledTask {
     }
 
     fn check_write(&self, pc: &Pc) -> Result<()> {
-        self.refuse_theirs(self.read(pc)?.task.as_ref())?;
         match &self.create {
             Some(wanted) => pc.tasks.check(&wanted.to_xml(&pc.user_sid)),
             None => Ok(()),
         }
+    }
+
+    // Only the record tells whose place it is: a task that was made again has no mark of nix-win's.
+    fn check_replaces(&self, live: &TaskState, record: &Record<TaskState>) -> Result<()> {
+        let (original, applied) = (record.original.definition(), record.applied.definition());
+        let made_one = matches!(applied, Some(Some(_))) && applied != original;
+        if self.create.is_some() && live.is_theirs() && !made_one {
+            bail!(
+                "a task that nix-win didn't make is at {}; rename yours or delete that one",
+                self.path
+            );
+        }
+        Ok(())
+    }
+
+    fn is_same_version(&self, one: &TaskState, other: &TaskState) -> bool {
+        let version = |state: &TaskState| state.task.as_ref()?.their_version.clone();
+        version(one) == version(other)
     }
 
     fn check_put_back(&self, pc: &Pc, original: &TaskState) -> Result<()> {
@@ -306,7 +348,13 @@ impl Kind for ScheduledTask {
                 let enabled = enabled.merged(&was.enabled, &is.enabled);
                 let own_xml = part.part(|task| task.own_xml.clone());
                 let own_xml = own_xml.merged(&was.own_xml, &is.own_xml);
-                let both = |enabled, own_xml| state(TaskFound { enabled, own_xml });
+                let both = |enabled, own_xml| {
+                    state(TaskFound {
+                        enabled,
+                        own_xml,
+                        their_version: None,
+                    })
+                };
                 (both(enabled.0, own_xml.0), both(enabled.1, own_xml.1))
             }
             (None, Some(last)) => {
@@ -332,7 +380,8 @@ impl Kind for ScheduledTask {
         if let Some(wanted) = wanted {
             let Some(xml) = &found.own_xml else {
                 return Comparison::Differs(format!(
-                    "create the task {path}, but one that nix-win didn't make is there"
+                    "replace the task {path}, which nix-win didn't make, by one that runs {}",
+                    wanted.command()
                 ));
             };
             let found = TaskDefinition::from_xml(xml);
@@ -356,8 +405,7 @@ impl Kind for ScheduledTask {
         ))
     }
 
-    fn write(&self, pc: &Pc, live: &TaskState) -> Result<Outcome> {
-        self.refuse_theirs(live.task.as_ref())?;
+    fn write(&self, pc: &Pc, _: &TaskState) -> Result<Outcome> {
         match &self.create {
             Some(wanted) => self.register(pc, &wanted.to_xml(&pc.user_sid), self.enable)?,
             None => pc.tasks.set_enabled(&self.path, self.enable)?,
@@ -402,7 +450,7 @@ impl Kind for ScheduledTask {
 
     fn after_lost_apply(&self, applied: &TaskState, live: &TaskState) -> TaskState {
         if self.create.is_none() && live.task.is_some() {
-            let mut left = applied.clone();
+            let mut left = left_to_them(live, applied);
             if live.is_on() == Some(self.enable) {
                 self.copy_parts(live, &mut left, &[self.is_on_place()]);
             }
@@ -431,12 +479,17 @@ impl Kind for ScheduledTask {
         }
     }
 
+    fn after_lost_undo(&self, live: &TaskState, record: &Record<TaskState>) -> TaskState {
+        left_to_them(live, &record.applied)
+    }
+
     fn put_back(&self, pc: &Pc, live: &TaskState, record: &Record<TaskState>) -> Result<Outcome> {
         let original = &record.original;
         match &original.task {
             Some(TaskFound {
                 enabled,
                 own_xml: Some(xml),
+                ..
             }) => {
                 let is_turned = |now: &&TaskFound| {
                     let applied = record.applied.task.as_ref();

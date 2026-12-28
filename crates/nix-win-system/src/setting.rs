@@ -269,7 +269,17 @@ pub trait Kind: Serialize + DeserializeOwned {
         Ok(())
     }
 
-    /// The same for putting back the original.
+    /// Refuse to write over what isn't nix-win's to replace, as far as the record tells.
+    fn check_replaces(&self, _live: &Self::State, _record: &Record<Self::State>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether what someone else has there is still the very same, where a state leaves that out.
+    fn is_same_version(&self, _one: &Self::State, _other: &Self::State) -> bool {
+        true
+    }
+
+    /// The same as `check_write` for putting back the original.
     fn check_put_back(&self, pc: &Pc, _original: &Self::State) -> Result<()> {
         self.check_write(pc)
     }
@@ -349,7 +359,7 @@ pub trait Kind: Serialize + DeserializeOwned {
             found.is_none_or(|found| {
                 let mut before = live.clone();
                 self.copy_parts(found, &mut before, std::slice::from_ref(&part.place));
-                before != *live
+                before != *live || !self.is_same_version(found, live)
             })
         };
         let was_asked = |part: &Part| {
@@ -414,6 +424,7 @@ pub trait Kind: Serialize + DeserializeOwned {
             if found.is_some() && self.is_foreign(None, found, &live, &begun) {
                 bail!("someone else changed it while this ran, so it stays as it is");
             }
+            self.check_replaces(&live, record)?;
             let dropped = self.put_back_dropped(pc, &live, record)?;
             let live = if dropped.changed {
                 self.read(pc)?
@@ -644,6 +655,12 @@ macro_rules! settings {
 
             pub fn validate(&self) -> Result<()> {
                 match self { $(Self::$variant(k) => k.validate(),)+ }
+            }
+
+            pub fn check_replaces(&self, live: &Value, record: &Record) -> Result<()> {
+                match self { $(Self::$variant(k) => {
+                    k.check_replaces(&state::<$kind>(live)?, &record.typed()?)
+                })+ }
             }
 
             pub fn needs_admin(&self) -> bool {

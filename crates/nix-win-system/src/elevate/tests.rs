@@ -620,8 +620,14 @@ fn what_this_pc_does_not_allow_is_refused_before_the_first_write() {
         "scheduledTask",
         json!({ "path": "\\Theirs", "create": create }),
     );
+    // Only the record can tell this one, so it holds up nothing else.
+    let of_theirs = json!({ "version": 1, "operations": [applying(&pc(), task)] });
+    let Answer::Ran(results) = serve_raw(&bench, &of_theirs) else {
+        panic!("the whole plan was refused");
+    };
     let why = "a task that nix-win didn't make";
-    assert_refuses_all(&bench, applying(&pc(), task), pc(), why);
+    assert!(matches!(&results[0], OperationResult::Failed { error, .. } if error.contains(why)));
+    assert_eq!(fake.world().tasks["\\theirs"].xml, "<Task />");
 
     let path = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
     let path = apply(
