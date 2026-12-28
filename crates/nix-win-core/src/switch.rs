@@ -7,8 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use nix_win_system::elevate::{self, Elevated, Operation, OperationResult, Turn};
 use nix_win_system::{
-    Comparison, Data, Key, Outcome, Part, Pc, RawValue, Record, RegistryValue, Restart, Setting,
-    Undo, explorer_reads_at_start, left_as_it_is, restart_explorer,
+    Comparison, Data, Key, Outcome, Pc, RawValue, Record, RegistryValue, Restart, Setting, Undo,
+    explorer_reads_at_start, left_as_it_is, restart_explorer,
 };
 use serde_json::{Value, json};
 
@@ -804,7 +804,7 @@ struct Work<'a, 'e> {
     /// The edited files that `--force` replaces with the original, since another setting takes
     /// their places.
     adopted: BTreeMap<String, (Value, Vec<String>)>,
-    /// The places where an undo of this run left what someone else wrote.
+    /// The places of the files that an undo of this run left as someone else wrote them.
     left: BTreeSet<String>,
     /// The edited files that `--force` lets nova-nix replace.
     replaces_by_nova_nix: Vec<String>,
@@ -1045,20 +1045,9 @@ impl Work<'_, '_> {
     fn undone(&mut self, at: usize, target: &str, done: Result<Outcome>) {
         match done {
             Ok(outcome) => {
-                if outcome.changed_by_hand.is_some() {
-                    let kept = &self.open.state.settings[at];
-                    let live = kept.setting.read(self.engine.pc);
-                    let parts = live.and_then(|live| kept.setting.parts_of(&live, &kept.record));
-                    let left = match parts {
-                        Ok(parts) => {
-                            let parts = parts.into_iter();
-                            let left = parts
-                                .filter(|part| part.is_ours && part.undo == Undo::ChangedByHand);
-                            left.map(|part| part.place).collect()
-                        }
-                        Err(_) => kept.setting.places(),
-                    };
-                    self.left.extend(left);
+                let setting = &self.open.state.settings[at].setting;
+                if outcome.changed_by_hand.is_some() && file_of(setting).is_some() {
+                    self.left.extend(setting.places());
                 }
                 if outcome.pending.is_none() {
                     self.open.state.settings.remove(at);
@@ -1112,9 +1101,9 @@ impl Work<'_, '_> {
             Some(kept) => setting.is_foreign(&kept.setting, found, &live, &kept.record)?,
             None => false,
         };
-        let mut parts = setting.parts_of(&live, &record)?.into_iter();
-        let is_left = |part: Part| part.is_wanted == Some(false) && self.left.contains(&part.place);
-        if (is_foreign && is_file) || parts.any(is_left) {
+        let mut places = setting.places().into_iter();
+        let is_left = places.any(|place| self.left.contains(&place)) && !is_so(setting, pc);
+        if (is_foreign && is_file) || is_left {
             bail!(CHANGED_MEANWHILE);
         }
         if is_foreign {

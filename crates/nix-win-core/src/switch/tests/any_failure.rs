@@ -489,6 +489,17 @@ impl Truth {
     fn nix_win_worked(&mut self, fake: &FakePc) {
         let now = atoms(fake);
         let all = changed(&self.last, &now);
+        // nova-nix works with what it wrote there last, and then they get theirs back.
+        for (name, _, is) in &all {
+            let is_it = |(of, mine): &mut (String, Mine)| of == name && mine.left == *is;
+            let of_user = name.starts_with("hkcu") && is.is_some();
+            for (name, mine) in self.replaced.extract_if(.., |one| of_user && is_it(one)) {
+                self.written.remove(&name);
+                self.last.extend(is.clone().map(|is| (name.clone(), is)));
+                self.mine.insert(name, mine);
+            }
+        }
+        let all = changed(&self.last, &now);
         for (name, was, is) in &all {
             // A service stops and starts by itself too, and is looked at only at the end.
             if name.ends_with(" runs") || (name == "pins" && self.unseen) {
@@ -916,7 +927,11 @@ impl Story<'_> {
         for problem in problems.iter().filter(|p| p.contains(CHANGED_MEANWHILE)) {
             let truth = self.truth.borrow();
             let named = self.named(problem);
-            let is_late = named.iter().any(|name| truth.too_late.contains(name));
+            let is_late = |name: &String| {
+                let on = on_of_task(name);
+                truth.too_late.contains(name) || truth.too_late.contains(&on)
+            };
+            let is_late = named.iter().any(is_late);
             let is_file = named.iter().all(|name| is_a_file(name));
             let is_true = is_late || (is_file && self.is_edit(&truth, problem));
             drop(truth);
@@ -1298,6 +1313,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         Err(_) => (0..300)
             .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188, 4_030_129])
             .chain([31_005_591, 31_006_956, 31_008_626, 31_017_147, 32_000_981])
+            .chain([33_003_000, 33_004_835, 33_005_207, 33_006_125])
             .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds

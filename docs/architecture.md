@@ -104,7 +104,7 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
    and set what someone else changed of its settings to what nova-nix wrote there last. If it fails, the switch ends here
    as partial.
 7. Apply the user's other settings. **S** before each, with a record made just then and marked as begun, and after it.
-   An apply first puts back the parts that the setting no longer asks for. A place that step 5 left to someone else isn't
+   An apply first puts back the parts that the setting no longer asks for. A file that step 5 left to someone else isn't
    written, also by another setting or nova-nix, and the switch ends as partial.
 8. The administrator's step, with at most one prompt: undo what was dropped, the last one first, apply the rest, then run
    `system.activationScripts`. **S** before it, with all of these as begun, in records made just then, and with every record
