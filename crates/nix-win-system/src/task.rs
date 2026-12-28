@@ -156,7 +156,7 @@ impl Kind for ScheduledTask {
         );
         let is_another = Undo::of(&live.definition(), &definition) == Undo::ChangedByHand;
         let is_switched = Undo::of(&live.is_on(), &is_on) == Undo::ChangedByHand;
-        let is_whole = definition.is_ours() || is_another;
+        let is_whole = definition.is_ours();
         let only = |it: bool| if it { undo.clone() } else { Undo::Nothing };
         let made = |xml: Option<String>| xml.and_then(|xml| TaskDefinition::from_xml(&xml));
         vec![
@@ -431,16 +431,14 @@ impl Kind for ScheduledTask {
                 enabled,
                 own_xml: Some(xml),
             }) => {
-                let on_or_off = record.part(|state| state.task.as_ref().map(|t| t.enabled));
-                let now = live.task.as_ref();
-                let is_edited = now.is_some_and(|now| {
+                let is_turned = |now: &&TaskFound| {
                     let applied = record.applied.task.as_ref();
-                    applied.is_some_and(|applied| applied.own_xml == now.own_xml)
-                        && Undo::of(&Some(now.enabled), &on_or_off) == Undo::ChangedByHand
-                });
-                let enabled = now
-                    .filter(|_| is_edited)
-                    .map_or(*enabled, |now| now.enabled);
+                    applied.is_some_and(|applied| {
+                        applied.own_xml == now.own_xml && applied.enabled != now.enabled
+                    })
+                };
+                let now = live.task.as_ref().filter(is_turned);
+                let enabled = now.map_or(*enabled, |now| now.enabled);
                 self.register(pc, xml, enabled)?;
             }
             Some(TaskFound { enabled, .. }) => pc.tasks.set_enabled(&self.path, *enabled)?,
@@ -512,9 +510,10 @@ mod tests {
         assert!(wanted.apply(&pc, &mut from_theirs).is_err());
         let mut as_if_ours = from_absent.clone();
         as_if_ours.applied = from_theirs.applied;
-        for record in [&mut from_absent, &mut as_if_ours] {
+        for (record, is_told) in [(&mut from_absent, false), (&mut as_if_ours, true)] {
             let undone = wanted.undo(&pc, record).unwrap();
-            assert!(undone.changed_by_hand.is_some() && !undone.changed);
+            assert_eq!(undone.changed_by_hand.is_some(), is_told);
+            assert!(!undone.changed);
         }
         assert_eq!(*fake.world(), before);
 

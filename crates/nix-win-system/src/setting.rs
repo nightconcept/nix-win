@@ -38,7 +38,7 @@ pub enum Comparison {
 /// What undoing a setting would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Undo {
-    /// The PC has the original already, or nix-win never wrote what differs.
+    /// The PC has the original already, or nix-win never wrote what differs: nobody asks about that.
     Nothing,
     PutBack,
     /// Nothing of nix-win is left: the PC has neither the original nor what nix-win left there. It
@@ -54,16 +54,10 @@ impl Undo {
             Self::Nothing
         } else if *live == record.applied {
             Self::PutBack
-        } else {
+        } else if record.is_ours() {
             Self::ChangedByHand
-        }
-    }
-
-    // For one of several parts: nobody asks about one that nix-win never wrote.
-    pub(crate) fn unless_untouched<T: PartialEq>(self, record: &Record<T>) -> Self {
-        match self {
-            Self::ChangedByHand if !record.is_ours() => Self::Nothing,
-            plan => plan,
+        } else {
+            Self::Nothing
         }
     }
 
@@ -87,7 +81,8 @@ pub struct Part {
     pub undo: Undo,
     /// nix-win has it, or may have it.
     pub is_ours: bool,
-    /// The PC has neither the original nor what nix-win left there.
+    /// nix-win has it, or made what it belongs to, and the PC has neither the original nor what
+    /// nix-win left there.
     pub is_edited: bool,
     /// Whether the PC has it as this setting asks. `None` when it asks for nothing there.
     pub is_wanted: Option<bool>,
@@ -334,9 +329,9 @@ pub trait Kind: Serialize + DeserializeOwned {
         record.open();
     }
 
-    /// Whether applying would replace what someone else left in one of the parts: neither the
-    /// original, nor what nix-win last wrote, nor what `last` asked for, the setting that nix-win
-    /// applied before. With `found`, only what they wrote since the PC read like that.
+    /// Whether applying would replace an edit by someone else that `last` didn't ask for, the
+    /// setting that nix-win applied before. With `found`, only what they wrote since the PC read
+    /// like that.
     fn is_foreign(
         &self,
         last: Option<&Self>,
@@ -345,7 +340,6 @@ pub trait Kind: Serialize + DeserializeOwned {
         record: &Record<Self::State>,
     ) -> bool {
         let last = last.map(|last| last.parts(live, record));
-        let differs = |part: &Part| part.is_edited && part.is_wanted == Some(false);
         let is_new = |part: &Part| {
             found.is_none_or(|found| {
                 let mut before = live.clone();
@@ -353,19 +347,14 @@ pub trait Kind: Serialize + DeserializeOwned {
                 before != *live
             })
         };
-        // What nix-win never had there is the original from now on.
         let was_asked = |part: &Part| {
-            last.as_ref().is_none_or(|last| {
-                let mut last = last.iter().filter(|last| last.place == part.place);
-                last.any(|last| match last.is_wanted {
-                    Some(is_so) => !is_so,
-                    None => part.is_ours,
-                })
-            })
+            let mut last = last.iter().flatten();
+            last.any(|last| last.place == part.place && last.is_wanted == Some(true))
         };
-        let parts = self.parts(live, record);
-        let mut parts = parts.iter().filter(|part| differs(part));
-        parts.any(|part| is_new(part) && was_asked(part))
+        let mut parts = self.parts(live, record).into_iter();
+        parts.any(|part| {
+            part.is_edited && part.is_wanted == Some(false) && is_new(&part) && !was_asked(&part)
+        })
     }
 
     /// What `undo` leaves, since it is no longer as nix-win left it.
@@ -398,7 +387,11 @@ pub trait Kind: Serialize + DeserializeOwned {
             self.validate()?;
             self.check_record(record)?;
             let live = self.read(pc)?;
-            if found.is_some() && self.is_foreign(None, found, &live, record) {
+            // Of what came since `found` the record knows nothing, and a run that is killed now
+            // would forget it. So it stays, also where nix-win had nothing.
+            let mut begun = record.clone();
+            begun.open();
+            if found.is_some() && self.is_foreign(None, found, &live, &begun) {
                 bail!("someone else changed it while this ran, so it stays as it is");
             }
             let dropped = self.put_back_dropped(pc, &live, record)?;
@@ -522,7 +515,10 @@ pub trait Kind: Serialize + DeserializeOwned {
             record.applied = self.after_lost_undo(live, record);
             record.settled();
         }
-        if !record.in_doubt() {
+        // An apply does nothing to what isn't here, also when it comes before the write.
+        let was_here = !matches!(self.compare(&record.applied), Comparison::NotHere(_));
+        if !record.in_doubt() || !(was_here || record.is_unclear()) {
+            record.close();
             return;
         }
         let left = self.after_lost_apply(&record.applied, live);

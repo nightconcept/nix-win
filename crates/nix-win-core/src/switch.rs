@@ -82,8 +82,8 @@ pub struct Changes {
     pub refused_by_nova_nix: Option<String>,
     apps: Option<Box<dyn AppChanges>>,
     lines: Vec<Line>,
-    /// One for each wanted setting, in their order.
-    wanted: Vec<Compared>,
+    /// What the PC has for each wanted setting, in their order.
+    found: Vec<Value>,
     edited: Vec<Edited>,
     /// The keys of the settings that are put back: those that nothing wants, and those that have
     /// what another setting writes from now on.
@@ -94,11 +94,6 @@ pub struct Changes {
     explorer: bool,
     /// Explorer has to restart for this or for an earlier switch.
     pub restarts_explorer: bool,
-}
-
-struct Compared {
-    record: Record,
-    found: Value,
 }
 
 /// Something that the plan wants to change, and that has neither what nix-win last left there nor
@@ -290,7 +285,7 @@ impl Engine<'_> {
             refused_by_nova_nix,
             apps: apps.transpose()?,
             lines: Vec::new(),
-            wanted: Vec::new(),
+            found: Vec::new(),
             edited: Vec::new(),
             leaving: BTreeSet::new(),
             refused: Vec::new(),
@@ -452,12 +447,11 @@ impl Engine<'_> {
         let Want { option, setting } = want;
         let live = setting.read(self.pc)?;
         let comparison = setting.compare(&live)?;
-        let record = self.record(state, setting)?;
         if setting.needs_admin() {
             self.check(
                 Operation::Apply {
                     setting: setting.clone(),
-                    record: record.clone(),
+                    record: self.record(state, setting)?,
                     found: live.clone(),
                 },
                 changes,
@@ -499,10 +493,7 @@ impl Engine<'_> {
                 runs,
             });
         }
-        changes.wanted.push(Compared {
-            record,
-            found: live,
-        });
+        changes.found.push(live);
         Ok(())
     }
 
@@ -550,12 +541,12 @@ impl Engine<'_> {
                 ..Done::default()
             },
             taskbar_due: false,
-            compared: BTreeMap::new(),
+            found: BTreeMap::new(),
             adopted: BTreeMap::new(),
             left: BTreeSet::new(),
         };
         let wants = wanted.settings.iter().map(|want| want.setting.key());
-        work.compared.extend(wants.zip(changes.wanted));
+        work.found.extend(wants.zip(changes.found));
         for edited in changes.edited.into_iter().filter(|e| !e.taken.is_empty()) {
             let key = edited.setting.key();
             work.adopted.insert(key, (edited.found, edited.taken));
@@ -635,7 +626,7 @@ impl Engine<'_> {
             open,
             done: Done::default(),
             taskbar_due: false,
-            compared: BTreeMap::new(),
+            found: BTreeMap::new(),
             adopted: BTreeMap::new(),
             left: BTreeSet::new(),
         };
@@ -669,9 +660,9 @@ struct Work<'a, 'e> {
     open: &'a mut Open,
     done: Done,
     taskbar_due: bool,
-    /// The wanted settings when the changes were listed, by their keys. Only what the PC had then
-    /// may be replaced.
-    compared: BTreeMap<String, Compared>,
+    /// What the PC had for each wanted setting when the changes were listed, by its key. Of what
+    /// nix-win has, only that may be replaced.
+    found: BTreeMap<String, Value>,
     /// The edits that `--force` replaces with the original, since another setting takes their
     /// places.
     adopted: BTreeMap<String, (Value, Vec<String>)>,
@@ -872,8 +863,28 @@ impl Work<'_, '_> {
         self.done.restart_windows |= outcome.restart_windows;
     }
 
-    // The record is made right before the write: nova-nix and the undos change what is there. It is
-    // saved as open only now, so a run that ends before this leaves no doubt.
+    // The record is made right before the write, with what the PC has then: the apps, nova-nix and
+    // the undos change that. An error when someone else edited it since the changes were listed.
+    fn prepare(&self, want: &Want) -> Result<(Record, Value)> {
+        let (setting, pc) = (&want.setting, self.engine.pc);
+        let key = setting.key();
+        let kept = self.open.state.kept(&key);
+        let live = setting.read(pc)?;
+        let record = self.engine.record(&self.open.state, setting)?;
+        let found = Some(self.found.get(&key).context("not compared")?);
+        let is_foreign = match kept {
+            Some(kept) => setting.is_foreign(&kept.setting, found, &live, &kept.record)?,
+            None => false,
+        };
+        let mut parts = setting.parts_of(&live, &record)?.into_iter();
+        let is_left = |part: Part| part.is_wanted == Some(false) && self.left.contains(&part.place);
+        if is_foreign || parts.any(is_left) {
+            bail!(CHANGED_MEANWHILE);
+        }
+        Ok((record, live))
+    }
+
+    // The record is saved as open only now, so a run that ends before this leaves no doubt.
     fn apply(&mut self, want: &Want, leaving: &BTreeSet<String>) -> Result<()> {
         let (setting, pc) = (&want.setting, self.engine.pc);
         let key = setting.key();
@@ -885,28 +896,7 @@ impl Work<'_, '_> {
             self.done.problems.push(why);
             return Ok(());
         }
-        let compared = self.compared.get(&key).context("not compared")?;
-        let prepared = (|| {
-            let live = setting.read(pc)?;
-            let found = Some(&compared.found);
-            let is_foreign = match self.open.state.kept(&key) {
-                // The kept record still knows what was there before a place went to nova-nix, which
-                // may just have put it back.
-                Some(kept) => [&compared.record, &kept.record]
-                    .iter()
-                    .map(|record| setting.is_foreign(&kept.setting, found, &live, record))
-                    .try_fold(true, |all, one| anyhow::Ok(all && one?))?,
-                None => false,
-            };
-            let mut parts = setting.parts_of(&live, &compared.record)?.into_iter();
-            let is_left =
-                |part: Part| part.is_wanted == Some(false) && self.left.contains(&part.place);
-            if is_foreign || parts.any(is_left) {
-                bail!(CHANGED_MEANWHILE);
-            }
-            Ok((self.engine.record(&self.open.state, setting)?, live))
-        })();
-        let (record, found) = match prepared {
+        let (record, found) = match self.prepare(want) {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.failed(&setting.target(), &error);
@@ -966,44 +956,39 @@ impl Work<'_, '_> {
     }
 
     fn administrator(&mut self, wanted: &[&Want], leaving: &BTreeSet<String>) -> Result<()> {
-        let undos = self.still_there(leaving, Setting::needs_admin);
-        let undos = undos.into_iter().map(|key| (key, true));
-        let applies = wanted.iter().map(|want| (want.setting.key(), false));
-        let steps: Vec<(String, bool)> = undos.chain(applies).collect();
-        if steps.is_empty() {
-            return Ok(());
-        }
+        let mut steps = Vec::new();
+        let mut operations = Vec::new();
         // Each is saved as begun, since only the PC can tell how far a step came that ended without
         // a word.
         let before = self.open.state.settings.clone();
-        for want in wanted {
-            let compared = self.compared.get(&want.setting.key());
-            let mut record = compared.context("not compared")?.record.clone();
-            want.setting.open(self.engine.pc, &mut record)?;
-            self.keep(want, record);
-        }
-        let mut operations = Vec::new();
-        for (key, undo) in &steps {
-            let at = self.at(key)?;
+        for key in self.still_there(leaving, Setting::needs_admin) {
+            let at = self.at(&key)?;
             let kept = &mut self.open.state.settings[at];
-            if *undo {
-                kept.record.begin_undo();
-            }
-            let Kept {
-                setting, record, ..
-            } = kept.clone();
-            operations.push(match undo {
-                true => Operation::Undo { setting, record },
-                false => {
-                    let compared = self.compared.get(key).context("not compared")?;
-                    let found = compared.found.clone();
-                    Operation::Apply {
-                        setting,
-                        record,
-                        found,
-                    }
+            kept.record.begin_undo();
+            let (setting, record) = (kept.setting.clone(), kept.record.clone());
+            operations.push(Operation::Undo { setting, record });
+            steps.push((key, true));
+        }
+        for want in wanted {
+            let setting = want.setting.clone();
+            let (mut record, found) = match self.prepare(want) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.failed(&setting.target(), &error);
+                    continue;
                 }
+            };
+            setting.open(self.engine.pc, &mut record)?;
+            self.keep(want, record.clone());
+            steps.push((setting.key(), false));
+            operations.push(Operation::Apply {
+                setting,
+                record,
+                found,
             });
+        }
+        if steps.is_empty() {
+            return Ok(());
         }
         let reads = operations.iter().any(|o| reads_at_start(o.setting()));
         let explorer = self.expect_explorer(reads);

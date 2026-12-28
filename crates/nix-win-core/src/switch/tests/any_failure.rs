@@ -1,11 +1,12 @@
 //! Random generations with a failure or a kill at any write, while someone else edits the PC, and
-//! while parts of it change by themselves.
+//! while parts of it come, go and change by themselves.
 //!
 //! [`Truth`] knows of each thing on the PC who left it as it is, from what the PC was before and
 //! after each of them had it. nix-win's own word for that doesn't count.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use nix_win_system::FoundTask;
 
 use super::*;
 
@@ -142,6 +143,76 @@ fn random_settings(random: &mut Random, target: usize) -> Vec<Setting> {
     vec![one]
 }
 
+/// How many things there are that come and go by themselves.
+const COMERS: usize = 4;
+
+fn a_comer(random: &mut Random, number: usize) -> Setting {
+    let on = random.chance();
+    match number {
+        0 => {
+            let start = *random.pick(&["disabled", "manual"]);
+            setting("service", json!({ "name": "c", "startupType": start }))
+        }
+        1 => setting("optionalFeature", json!({ "name": "late", "enable": on })),
+        2 => setting(
+            "scheduledTask",
+            json!({ "path": "\\theirs\\T", "enable": on }),
+        ),
+        _ => setting("removeApp", json!({ "name": "App" })),
+    }
+}
+
+/// What an app, an update or Windows does, whoever uses the PC. The version of a Store app is new.
+fn come_or_go(fake: &FakePc, what: usize, number: usize) {
+    let pc = fake.pc();
+    let text = format!("updated {number}");
+    let mut world = fake.world();
+    match what {
+        0 if world.services.remove("c").is_none() => {
+            drop(world);
+            add_service(fake, "c", StartType::Automatic, false);
+        }
+        1 if world.features.remove("late").is_none() => {
+            world.features.insert("late".into(), true);
+        }
+        2 if world.tasks.remove("\\theirs\\t").is_none() => {
+            let xml = "<Task><Settings></Settings></Task>".into();
+            let task = FoundTask { enabled: true, xml };
+            world.tasks.insert("\\theirs\\t".into(), task);
+        }
+        3 => {
+            let package = format!("App_{number}_x64__h");
+            world.installed = BTreeSet::from([package.clone()]);
+            world.provisioned = BTreeSet::from([package]);
+        }
+        4 => {
+            if let Some(service) = world.services.get_mut("c") {
+                service.startup_type = StartType::Automatic;
+            }
+        }
+        5 => {
+            drop(world);
+            put(&pc, "HKLM\\SOFTWARE\\M", "W", &text);
+        }
+        6 => {
+            drop(world);
+            put(&pc, ENVIRONMENT, "X", &text);
+        }
+        7 => {
+            drop(world);
+            let key = Key::parse(ENVIRONMENT).unwrap();
+            let path = pc.registry.get(&key, "Path").unwrap().unwrap();
+            let path = format!("{};C:\\{text}", path.as_text().unwrap());
+            put(&pc, ENVIRONMENT, "Path", &path);
+        }
+        _ => {}
+    }
+}
+
+fn is_store_app(name: &str) -> bool {
+    name.starts_with("store app")
+}
+
 fn random_pc(random: &mut Random) -> Bench {
     let bench = bench();
     let fake = &bench.fake;
@@ -258,6 +329,14 @@ fn atoms(fake: &FakePc) -> Atoms {
         atoms.insert(format!("task {path}"), xml);
     }
     atoms.insert("hibernation".into(), world.hibernate.to_string());
+    for (packages, name) in [
+        (&world.installed, "store app app"),
+        (&world.provisioned, "store app app for new users"),
+    ] {
+        if !packages.is_empty() {
+            atoms.insert(name.into(), String::new());
+        }
+    }
     atoms
 }
 
@@ -303,6 +382,7 @@ fn asks(setting: &Setting) -> Vec<(String, String)> {
         }
         Setting::OptionalFeature(feature) => all(format!("feature {}", feature.name)),
         Setting::Hibernate(_) => all("hibernation".into()),
+        Setting::RemoveApp(_) | Setting::DeprovisionApp(_) => all(setting.key()),
         _ => Vec::new(),
     }
 }
@@ -355,6 +435,8 @@ struct Truth {
     written: BTreeSet<String>,
     /// What nix-win said that it leaves.
     told: BTreeSet<String>,
+    /// What became another while the prompt of this run was open.
+    too_late: BTreeSet<String>,
     /// All that others wrote over while nix-win didn't have it.
     earlier: BTreeMap<String, Vec<Was>>,
     /// The edits that this run wrote over.
@@ -474,6 +556,25 @@ impl Truth {
         self.mine.remove(name);
     }
 
+    /// Nobody asked for it. What nix-win wrote only goes away with what it belongs to, or becomes
+    /// the original again: anything else is an edit of it, whoever made it.
+    fn changes_by_itself(&mut self, fake: &FakePc, what: usize, number: usize) {
+        self.nix_win_worked(fake);
+        let before = fake.world().clone();
+        come_or_go(fake, what, number);
+        let edits = changed(&self.last, &atoms(fake))
+            .into_iter()
+            .any(|(name, _, is)| {
+                let is_original = |of: &Vec<Was>| of.contains(&is) && !is_store_app(&name);
+                let of = self.ours.get(&name);
+                of.is_some_and(|of| is.is_some() && !is_original(of))
+            });
+        *fake.world() = before;
+        if !edits {
+            self.others_work(fake, "by itself", false, || come_or_go(fake, what, number));
+        }
+    }
+
     /// Someone else does something now. With `by_hand` they mean it.
     fn others_work(&mut self, fake: &FakePc, what: &str, by_hand: bool, work: impl FnOnce()) {
         self.nix_win_worked(fake);
@@ -483,7 +584,10 @@ impl Truth {
             self.steps.push(format!("{what}: {name} is {is:?}"));
             self.written.remove(&name);
             self.may_be_unseen(&name, was.clone());
-            if by_hand {
+            // It is an edit only where nix-win has something. An entry that it made is on without a
+            // value, and that is its own too.
+            let is_ours = self.ours.contains_key(&name) || self.unseen_edits.contains_key(&name);
+            if by_hand && (is_ours || name == "pins" || name.contains("startupapproved")) {
                 self.by_hand.insert(name.clone());
             }
             // Nobody can see that they wrote what nix-win had there, so either is right.
@@ -563,6 +667,10 @@ struct Story<'a> {
     lost_the_pins: bool,
     /// Every state in which a service was left by itself.
     runs: BTreeSet<(String, Was)>,
+    /// What comes and goes by itself, in the seeds that have that.
+    comers: Option<Random>,
+    /// Nothing fails and nobody edits, so nothing may be in a switch's way.
+    is_calm: bool,
 }
 
 impl Story<'_> {
@@ -596,7 +704,9 @@ impl Story<'_> {
             if let Setting::Registry(_) = place {
                 for (name, _) in asks(&place) {
                     truth.written.remove(&name);
-                    truth.by_hand.insert(name);
+                    if name.contains("startupapproved") {
+                        truth.by_hand.insert(name);
+                    }
                 }
             }
         })
@@ -617,13 +727,60 @@ impl Story<'_> {
         let moment = *random.pick(&[Moment::Apps, Moment::NovaNix, Moment::Prompt]);
         if let Some(edit) = self.an_edit(random) {
             self.note(format!("then someone else, during {moment:?}"));
-            self.bench.meanwhile.at(moment, edit);
+            self.during(moment, edit);
         }
+    }
+
+    // The administrator's step has its records when the prompt opens, and leaves what is new to them.
+    fn during(&self, moment: Moment, work: impl FnOnce() + 'static) {
+        let (truth, fake) = (self.truth.clone(), self.bench.fake.of_windows());
+        self.bench.meanwhile.at(moment, move || {
+            let before = atoms(&fake);
+            work();
+            if moment == Moment::Prompt {
+                let new = changed(&before, &atoms(&fake)).into_iter();
+                truth.borrow_mut().too_late = new.map(|(name, ..)| name).collect();
+            }
+        });
+    }
+
+    fn come_and_go(&mut self) {
+        let Some(comers) = &mut self.comers else {
+            return;
+        };
+        let fake = self.bench.fake.of_windows();
+        for _ in 0..comers.below(4) {
+            self.edits += 1;
+            let what = comers.below(COMERS + 4);
+            let mut truth = self.truth.borrow_mut();
+            truth.unseen = self.bench.unseen.get();
+            truth.changes_by_itself(&fake, what, self.edits);
+        }
+    }
+
+    // While the next switch runs, unless someone else does something then.
+    fn will_come_or_go(&mut self) {
+        let Some(comers) = &mut self.comers else {
+            return;
+        };
+        let moment = *comers.pick(&[Moment::Apps, Moment::NovaNix, Moment::Prompt]);
+        if comers.chance() || self.bench.meanwhile.0.borrow().is_some() {
+            return;
+        }
+        self.edits += 1;
+        let (what, number) = (comers.below(COMERS + 4), self.edits);
+        self.note(format!("then by itself, during {moment:?}"));
+        let (truth, fake) = (self.truth.clone(), self.bench.fake.of_windows());
+        self.during(moment, move || {
+            let mut truth = truth.borrow_mut();
+            truth.changes_by_itself(&fake, what, number);
+        });
     }
 
     // Nobody means anything by it, and nobody is to be told.
     fn time_passes(&mut self, random: &mut Random) {
         self.bench.administrator.finish_late();
+        self.come_and_go();
         for name in ["a", "b"] {
             if random.below(3) == 0 {
                 self.others_work("by itself", false, |_| {
@@ -641,7 +798,8 @@ impl Story<'_> {
         let approved = pc.registry.get(&Key::parse(APPROVED).unwrap(), "App");
         let approved = approved.unwrap();
         let entry = pc.registry.get(&Key::parse(RUN).unwrap(), "App").unwrap();
-        if random.below(3) == 0 && (approved.is_some() || entry.is_some()) {
+        let is_moot = self.is_calm && self.truth.borrow().has_raw_approval;
+        if random.below(3) == 0 && (approved.is_some() || entry.is_some()) && !is_moot {
             let on = approved.is_none_or(|value| value.bytes[0] % 2 == 0);
             self.others_work("Windows notes a time", false, |pc| approve(pc, on, random));
             // Whoever wants its very bytes finds that someone else wrote others.
@@ -726,9 +884,40 @@ impl Story<'_> {
             || (name == "pins" && state.settings.iter().any(is_taskbar))
     }
 
+    // A run ended before it told what it did with it, so nix-win may take its own work for that of
+    // someone else, or the other way round.
+    fn is_unsure(&self, name: &str) -> bool {
+        self.lost_a_word && self.unfinished.contains(name)
+    }
+
+    // Whether someone edited one of the settings that a line names.
+    fn is_edit(&self, truth: &Truth, line: &str) -> bool {
+        let of = self.places.iter().filter(|s| line.contains(&s.target()));
+        let mut names = of.flat_map(may_ask).map(|(name, _)| name);
+        names.any(|name| truth.by_hand.contains(&name) || self.is_unsure(&name))
+    }
+
+    fn assert_no_edit_is_made_up(&self, done: &Result<Done>) {
+        let problems = done.as_ref().map_or(&[][..], |done| &done.problems);
+        for problem in problems.iter().filter(|p| p.contains(CHANGED_MEANWHILE)) {
+            let truth = self.truth.borrow();
+            let named = self.named(problem);
+            let is_late = named.iter().any(|name| truth.too_late.contains(name));
+            let is_true = is_late || self.is_edit(&truth, problem);
+            drop(truth);
+            assert!(is_true, "nobody edited it: {problem}\n{self}");
+        }
+        if self.is_calm {
+            let is_late = !self.truth.borrow().too_late.is_empty();
+            let is_done = matches!(done, Ok(done) if done.problems.is_empty() || is_late);
+            assert!(is_done, "nothing was in its way\n{self}");
+        }
+    }
+
     fn ran(&mut self, what: &str, done: &Result<Done>) {
         self.bench.meanwhile.0.take();
         self.note(format!("{what}: {done:#?}"));
+        self.assert_no_edit_is_made_up(done);
         let mut truth = self.truth.borrow_mut();
         truth.unseen = self.bench.unseen.get();
         truth.nix_win_worked(&self.bench.fake);
@@ -837,6 +1026,9 @@ impl Story<'_> {
             self.told = told;
             let truth = self.truth.borrow();
             self.unfinished.extend(truth.asked.iter().cloned());
+            let state = self.bench.state();
+            let held = state.settings.iter().flat_map(|kept| held(kept).unwrap());
+            self.unfinished.extend(held);
         }
         let may_be_back = self.may_be_back();
         {
@@ -851,7 +1043,12 @@ impl Story<'_> {
         for told in said.iter().filter(stays) {
             for name in self.named(told) {
                 let mut truth = self.truth.borrow_mut();
+                let was_gone = [&truth.at_first, &truth.last];
+                let was_gone = was_gone.iter().any(|atoms| !atoms.contains_key(&name));
+                let is_gone = self.comers.is_some() && was_gone;
                 let is_true = truth.by_hand.contains(&name)
+                    || is_gone
+                    || self.is_unsure(&name)
                     || (name == "pins" && (truth.unseen || self.lost_the_pins));
                 if !is_true {
                     drop(truth);
@@ -877,14 +1074,8 @@ impl Story<'_> {
                 let is_half_made = line.contains("task ")
                     && self.lost_a_word
                     && self.unfinished.iter().any(|name| name.ends_with(" is on"));
-                !line.contains("this read failed") && !is_half_undone && !is_half_made && {
-                    let mut of = self.places.iter().filter(|s| line.contains(&s.target()));
-                    !of.any(|s| {
-                        may_ask(s)
-                            .iter()
-                            .any(|(name, _)| truth.by_hand.contains(name))
-                    })
-                }
+                let is_read_error = line.contains("this read failed");
+                !is_read_error && !is_half_undone && !is_half_made && !self.is_edit(&truth, line)
             });
             let is_edit = refused.contains("no longer as nix-win left them");
             truth.steps.push(String::new());
@@ -916,7 +1107,11 @@ impl Story<'_> {
             truth.release(&name);
             self.is_left_on(&mut truth, &name);
         }
+        // An app that is removed stays away.
+        let is_done = |name: &String| is_store_app(name) && !self.is_held(name);
+        truth.ours.retain(|name, _| !is_done(name));
         truth.told = told;
+        truth.too_late.clear();
         truth.by_hand.retain(|name| !written.contains(name));
         truth.is_running = false;
         // What the user's part wrote is known even when the administrator's step told no end.
@@ -952,8 +1147,10 @@ impl Story<'_> {
             if self.is_held(&name) || (name == "pins" && self.bench.unseen.get()) {
                 continue;
             }
+            // What came by itself went by itself, with what nix-win had set of it.
+            let is_gone = self.comers.is_some() && !self.truth.borrow().last.contains_key(&name);
             assert!(
-                was_back || (moot.0 && name == moot.1),
+                was_back || is_gone || (moot.0 && name == moot.1),
                 "{name} was left without a word\n{self}"
             );
             self.truth.borrow_mut().release(&name);
@@ -991,8 +1188,10 @@ impl Story<'_> {
     fn assert_is_back(&self, before: &Atoms) {
         let truth = self.truth.borrow();
         for (name, was) in truth.not_back() {
+            // It went and came, so what it is now may be how it came.
+            let is_comer = self.comers.is_some() && is_a_switch(name, was.last().unwrap());
             assert!(
-                name == "pins" && truth.unseen,
+                (name == "pins" && truth.unseen) || (is_comer && self.is_unsure(name)),
                 "{name} was {was:?}, now {:?}\n{self}",
                 truth.last.get(name)
             );
@@ -1005,6 +1204,7 @@ impl Story<'_> {
             };
             assert!(
                 !name.ends_with(" runs")
+                    || name == "service c runs"
                     || self.runs.contains(&(name.clone(), is.clone()))
                     || is_hidden(),
                 "{name} was {was:?}, now {is:?}\n{self}"
@@ -1090,7 +1290,32 @@ fn run_seed(seed: u64) {
     let mut settings: BTreeMap<String, Setting> = BTreeMap::new();
     let mut last: BTreeMap<usize, Vec<Setting>> = BTreeMap::new();
     let mut plans: Vec<(String, Vec<Setting>)> = Vec::new();
+    // In half of the seeds things come and go by themselves. They have random numbers of their own,
+    // so that the other seeds stay what they were.
+    let mut comers = (seed % 4 > 1).then(|| Random::new(!seed));
+    let is_calm = comers.as_mut().is_some_and(Random::chance);
+    if comers.is_some() {
+        // An update may write there, and its key then stays.
+        let mut world = bench.fake.world();
+        world
+            .registry
+            .entry("hklm\\software\\m".into())
+            .or_default();
+    }
+    for what in 0..COMERS {
+        if comers.as_mut().is_some_and(Random::chance) {
+            come_or_go(&bench.fake, what, 0);
+        }
+    }
+    let mut last_comers: BTreeMap<usize, Setting> = BTreeMap::new();
     for number in 0..2 + random.below(3) {
+        if let Some(comers) = &mut comers {
+            last_comers.retain(|_, _| comers.below(3) > 0);
+            for _ in 0..comers.below(4) {
+                let which = comers.below(COMERS);
+                last_comers.insert(which, a_comer(comers, which));
+            }
+        }
         last.retain(|_, _| random.below(3) > 0);
         for _ in 0..random.below(6) {
             // Two numbers for one target would set it twice.
@@ -1102,7 +1327,9 @@ fn run_seed(seed: u64) {
         }
         plans.push((
             number.to_string(),
-            last.values().flatten().cloned().collect(),
+            (last.values().flatten().chain(last_comers.values()))
+                .cloned()
+                .collect(),
         ));
     }
     for (_, wanted) in &plans {
@@ -1137,9 +1364,11 @@ fn run_seed(seed: u64) {
         told: BTreeSet::new(),
         lost_the_pins: false,
         runs: runs.collect(),
+        comers,
+        is_calm,
     };
     // Half of them have nobody else, to see that none of nix-win's own work looks like it.
-    let others = random.chance();
+    let others = random.chance() && !is_calm;
 
     for (name, wanted) in plans {
         let wanted = bench.plan(&name, wanted);
@@ -1147,7 +1376,7 @@ fn run_seed(seed: u64) {
         if others {
             story.others_edit(random);
         }
-        let force = random.below(4) == 0;
+        let force = random.below(4) == 0 && !is_calm;
         let how = [
             Pretend::Agree,
             Pretend::Agree,
@@ -1169,7 +1398,14 @@ fn run_seed(seed: u64) {
         if others && random.chance() {
             story.others_will_edit(random);
         }
-        bench.seen.fail_read_after(reads);
+        story.will_come_or_go();
+        if is_calm {
+            bench.administrator.how.set(Pretend::Agree);
+            bench.administrator.outlives.set(None);
+            bench.user.fails.set(false);
+            bench.fake.refuse_none();
+        }
+        bench.seen.fail_read_after(reads.filter(|_| !is_calm));
         let (what, done) = if random.below(8) == 0 {
             let done = bench.run(|engine, open| engine.restore(open, None));
             ("restore".to_string(), done)

@@ -284,9 +284,9 @@ impl Kind for Service {
         vec![Part {
             place: self.key(),
             name: format!("the start type of {}", self.target()),
-            is_edited: Undo::of(&start_of(live), &record.part(start_of)) == Undo::ChangedByHand,
+            is_edited: undo == Undo::ChangedByHand,
             undo,
-            is_ours: record.is_ours(),
+            is_ours: record.part(start_of).is_ours(),
             is_wanted: Some(live.0.as_ref().is_none_or(is_same)),
         }]
     }
@@ -360,8 +360,7 @@ fn start_of(state: &Found<ServiceState>) -> Option<StartType> {
 }
 
 fn plan_start(live: &Found<ServiceState>, record: &Record<Found<ServiceState>>) -> Undo {
-    let record = record.part(start_of);
-    Undo::of(&start_of(live), &record).unless_untouched(&record)
+    Undo::of(&start_of(live), &record.part(start_of))
 }
 
 // One that started or stopped since is no hand edit and stays as it is. So does one that someone

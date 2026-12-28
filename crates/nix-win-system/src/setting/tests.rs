@@ -268,8 +268,6 @@ fn assert_survives_an_apply(fake: &FakePc, next: &Setting, record: &Record, foun
     let pc = fake.pc();
     let before = fake.world().clone();
     let live = next.read(&pc).unwrap();
-    let is_foreign = next.is_foreign(next, Some(found), &live, record);
-    assert!(is_foreign.unwrap(), "{next:?}");
     let refused = next.apply_since(&pc, &mut record.clone(), found);
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("stays as it is"), "{refused}");
@@ -400,8 +398,9 @@ fn an_edit_by_hand_of_any_kind_survives_an_undo_and_an_apply() {
         setting(kind, off).apply_once(&pc).unwrap();
         assert_survives_an_apply(&fake, &on, &record, &found);
         let before = fake.world().clone();
+        // nix-win never wrote it, so there is nothing to say.
         let undone = on.undo(&pc, &mut record).unwrap();
-        assert!(undone.changed_by_hand.is_some(), "{kind}");
+        assert_eq!(undone, Outcome::default(), "{kind}");
         assert_eq!(*fake.world(), before, "{kind}");
     }
 }

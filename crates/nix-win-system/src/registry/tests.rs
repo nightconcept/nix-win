@@ -158,10 +158,10 @@ fn apply_and_undo(pc: &Pc, seed: u64) {
         .set(&wanted.key, &wanted.name, &by_hand)
         .unwrap();
     let left = wanted.undo(pc, &mut record).unwrap();
-    assert!(
-        !left.changed && left.changed_by_hand.is_some(),
-        "seed {seed}"
-    );
+    // It is nobody's edit where nix-win wrote nothing.
+    let is_edit = applied.value != original.value;
+    assert_eq!(left.changed_by_hand.is_some(), is_edit, "seed {seed}");
+    assert!(!left.changed, "seed {seed}");
     assert_eq!(wanted.read(pc).unwrap().value, Some(by_hand), "seed {seed}");
 }
 

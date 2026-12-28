@@ -44,11 +44,10 @@ fn compare(what: &str, live: &[String]) -> Comparison {
 }
 
 fn plan_undo(live: &[String], record: &Record<Vec<String>>, why: impl FnOnce() -> String) -> Undo {
-    match (live.is_empty(), record.original.is_empty()) {
-        (true, false) => Undo::Impossible(why()),
-        (false, true) => Undo::ChangedByHand,
+    match live.is_empty() && !record.original.is_empty() {
+        true => Undo::Impossible(why()),
         // An app that is back may have another version, and so another full name.
-        (true, true) | (false, false) => Undo::Nothing,
+        false => Undo::Nothing,
     }
 }
 
@@ -64,7 +63,7 @@ fn part_of(
         name: app.target(),
         undo: app.plan_undo(live, record),
         is_ours: record.is_ours(),
-        is_edited: !live.is_empty() && record.applied.is_empty(),
+        is_edited: record.is_ours() && !live.is_empty() && record.applied.is_empty(),
         is_wanted: Some(live.is_empty()),
     }
 }

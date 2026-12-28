@@ -596,7 +596,7 @@ impl Hands {
             Setting::MachineVariable(variable) => value(ENVIRONMENT, &variable.name),
             Setting::File(wanted) => file(&wanted.path),
             Setting::Shortcut(shortcut) => file(&shortcut.path),
-            Setting::Service(service) if service.name != "none" => {
+            Setting::Service(service) if world().services.contains_key(&service.name) => {
                 let start = StartType::Other(100 + number as u32);
                 pc.services.set_start_type(&service.name, start).unwrap();
                 Some(json!(start))

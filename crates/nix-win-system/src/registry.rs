@@ -191,6 +191,11 @@ impl ValueState {
         }
     }
 
+    /// Whether nix-win has the value, or may have it. The keys around it don't count.
+    pub(crate) fn is_ours(record: &Record<Self>) -> bool {
+        record.part(|state| state.value.clone()).is_ours()
+    }
+
     pub(crate) fn plan_undo(&self, record: &Record<Self>) -> Undo {
         let (original, applied) = (&record.original, &record.applied);
         let ours = original != applied;
@@ -200,7 +205,7 @@ impl ValueState {
         } else if ours && (self.value == original.value || reads_as(applied)) {
             // With no value in either, there are still the empty keys that nix-win made.
             Undo::PutBack
-        } else if reads_as(original) {
+        } else if reads_as(original) || !Self::is_ours(record) {
             Undo::Nothing
         } else {
             Undo::ChangedByHand

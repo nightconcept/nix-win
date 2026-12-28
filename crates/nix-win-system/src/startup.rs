@@ -145,10 +145,7 @@ impl Startup {
     fn plan_entry(&self, live: &StartupState, record: &Record<StartupState>) -> Undo {
         let record = record.part(StartupState::run);
         match self.from {
-            StartupSource::Hkcu => live
-                .run()
-                .plan_undo(&record)
-                .unless_untouched(&record.part(|run| run.value.clone())),
+            StartupSource::Hkcu => live.run().plan_undo(&record),
             _ => Undo::Nothing,
         }
     }
@@ -187,30 +184,33 @@ impl Kind for Startup {
     }
 
     fn parts(&self, live: &StartupState, record: &Record<StartupState>) -> Vec<Part> {
+        let runs = record.part(StartupState::run);
+        let has_run = ValueState::is_ours(&runs);
+        let has_approved = ValueState::is_ours(&record.part(|state| state.approved.clone()));
+        let known = [&record.original, &record.applied].map(StartupState::is_on);
         let approved = Part {
             place: registry_place(self.from.approved_path(), &self.name),
             name: format!("the on or off of {}", self.target()),
             undo: plan_approved(live, record),
-            is_ours: record.part(|state| state.approved.value.clone()).is_ours(),
-            is_edited: Undo::of(&live.is_on(), &record.part(StartupState::is_on))
-                == Undo::ChangedByHand,
+            is_ours: has_approved,
+            // One that nix-win made is on without a value.
+            is_edited: (has_run || has_approved) && !known.contains(&live.is_on()),
             is_wanted: Some(live.is_on() == self.enable),
         };
-        let runs = record.part(StartupState::run);
         let run = Part {
             place: self.run_place(),
             name: format!("the command of {}", self.target()),
             undo: self.plan_entry(live, record),
-            is_ours: runs.part(|run| run.value.clone()).is_ours(),
+            is_ours: has_run,
             is_edited: live.run().plan_undo(&runs) == Undo::ChangedByHand,
             is_wanted: self
                 .command
                 .as_ref()
                 .map(|command| live.run().is(Data::text(command).to_raw().as_ref())),
         };
-        let has_run = self.from == StartupSource::Hkcu;
+        let is_users = self.from == StartupSource::Hkcu;
         std::iter::once(approved)
-            .chain(has_run.then_some(run))
+            .chain(is_users.then_some(run))
             .collect()
     }
 
@@ -394,11 +394,7 @@ fn plan_approved(live: &StartupState, record: &Record<StartupState>) -> Undo {
     let (original, applied) = (&record.original, &record.applied);
     let approved = record.part(|state| state.approved.clone());
     let made_by_us = original.run().value.is_none() && applied.run().value.is_some();
-    match live
-        .approved
-        .plan_undo(&approved)
-        .unless_untouched(&approved.part(|state| state.value.clone()))
-    {
+    match live.approved.plan_undo(&approved) {
         Undo::ChangedByHand if live.is_on() == original.is_on() => Undo::Nothing,
         Undo::ChangedByHand if live.is_on() == applied.is_on() => Undo::PutBack,
         // An entry of ours that the user turned off is still ours to take away.

@@ -66,13 +66,8 @@ impl FileManager {
     }
 }
 
-// Not every program has every value, and one that nix-win didn't write is that of another program.
 fn plan_values(live: &[ValueState; 7], record: &Record<[ValueState; 7]>) -> [Undo; 7] {
-    std::array::from_fn(|at| {
-        let record = record.part(|values| values[at].clone());
-        let value = record.part(|state| state.value.clone());
-        live[at].plan_undo(&record).unless_untouched(&value)
-    })
+    std::array::from_fn(|at| live[at].plan_undo(&record.part(|values| values[at].clone())))
 }
 
 impl Kind for FileManager {
@@ -98,9 +93,9 @@ impl Kind for FileManager {
             Part {
                 place: value.key(),
                 name: format!("{}, for {},", value.target(), self.target()),
+                is_edited: undo == Undo::ChangedByHand,
                 undo,
-                is_ours: one.part(|state| state.value.clone()).is_ours(),
-                is_edited: live[at].plan_undo(&one) == Undo::ChangedByHand,
+                is_ours: ValueState::is_ours(&one),
                 is_wanted: wanted
                     .next()
                     .map(|wanted| wanted.compare(&live[at]) == Comparison::Same),

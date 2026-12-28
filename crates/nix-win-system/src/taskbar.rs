@@ -175,7 +175,7 @@ fn plan_files(live: &FileMap, record: &Record<FileMap>) -> BTreeMap<PathBuf, Und
     let paths: BTreeSet<&PathBuf> = paths.collect();
     let plan = |path: &PathBuf| {
         let record = record.part(|files| files.get(path).cloned());
-        Undo::of(&live.get(path).cloned(), &record).unless_untouched(&record)
+        Undo::of(&live.get(path).cloned(), &record)
     };
     let plans = paths.into_iter().map(|path| (path.clone(), plan(path)));
     plans.collect()

@@ -105,8 +105,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
    An apply first puts back the parts that the setting no longer asks for. A place that step 5 left to someone else isn't
    written, also by another setting or nova-nix, and the switch ends as partial.
 8. The administrator's step, with at most one prompt: undo what was dropped, the last one first, apply the rest, then run
-   `system.activationScripts`. **S** before it, with all of these as begun, and with every record it gives back. If it
-   did nothing (declined or refused), the records are those from before.
+   `system.activationScripts`. **S** before it, with all of these as begun, in records made just then, and with every record
+   it gives back. If it did nothing (declined or refused), the records are those from before.
 9. Undo a dropped taskbar, once its policies are gone. **S** before and after.
 10. Restart Explorer if a change needs it and no folder window is open. Else it stays due for the next switch. **S** before and after.
 11. Run `windows.activation`. **S** before and after each.
@@ -141,13 +141,19 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   with them, so a kill leaves no writer behind. nova-nix takes back what a stopped run did at its next start. A program
   that an activation script started goes on: nix-win doesn't know what it is for.
 - **An edit by someone else** is told from the records and the PC alone, however the last run ended, and for each part
-  by itself: it is not what nix-win last wrote, not the original and not what is wanted now, and the last config didn't
-  ask for just that. When the last config asked for nothing there, it counts if the part is nix-win's in the record. A switch
-  then refuses before it changes anything, and an undo leaves it and names it. What someone else writes after step 2,
-  such as while the prompt is open, stays too, and the switch ends as partial; `--force` replaces only what step 2
-  found. For a service only the start type
+  by itself: nix-win has the part, and it is not what nix-win last wrote, not the original and not what is wanted now, and
+  the last config didn't ask for just that. A switch
+  then refuses before it changes anything, and an undo leaves it and names it. What someone else writes there after step 2
+  stays too, and the switch ends as partial; `--force` replaces only what step 2 found.
+- **What nix-win never wrote is nobody's edit:** a service, task, feature, value or Store app that wasn't here and comes, or one
+  that was as wanted already and that an app or Windows sets to something else. What is there then is the original, so the
+  setting replaces it and lists the change, and an undo brings it back. Only what comes while the prompt is open stays for
+  that once, and the switch ends as partial: the records of the step are saved by then, and a kill would lose it. The next
+  switch goes on.
+- **What counts as an edit in some kinds.** For a service only the start type
   counts, since services start and stop by themselves; whether it runs is no reason to keep or to lose the start type.
-  Turning a task or a startup entry on or off counts too, but an undo still takes away one that nix-win made. A Store app
+  Turning a task or a startup entry that nix-win made on or off counts too, but an undo still takes it away. Windows writes
+  that into the task's XML, so it is left out where two are compared. A Store app
   that is back after nix-win removed it counts. The
   taskbar's layout is nix-win's own file: it is written again, and a copy of the edited one is kept.
 - **A file with something of its own.** A file or shortcut that is a symbolic link is refused before anything changes, also
@@ -185,8 +191,11 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **A service that someone disabled** isn't started again by an undo. One that runs or not as an earlier config asked stays so
   when the next one no longer says whether it runs, until the service leaves the config. One that nix-win stopped, whose
   state Windows hides from win-rebuild and whose administrator's step told no end, isn't started again either.
-- **What someone writes while a switch runs** where nix-win had nothing before, or had put back the original already, isn't
-  told from what was there. It becomes the original: the setting replaces it, and an undo brings it back.
+- **An edit of what nix-win set back itself.** When a config asks for just what was there before nix-win, nix-win has
+  nothing there any more, whatever it wrote before. What someone then makes of it is replaced like anything else that
+  nix-win never wrote, and an undo brings it back.
+- **An app that comes back with another start type or state** than it had before nix-win changed that is taken for an edit
+  and needs `--force`.
 - **A file manager whose undo failed halfway** while nova-nix took one of the values already put back: going back to
   that file manager is refused as if someone else had changed the value, and needs `--force`. Nothing is lost by it.
   The same goes for a task that is to be off, when a step that made it a second time was killed before it turned it off.

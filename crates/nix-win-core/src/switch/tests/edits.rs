@@ -1,6 +1,8 @@
 //! What someone else changed is told part by part: also where the last generation asked for nothing,
 //! and also while a switch runs.
 
+use nix_win_system::FoundTask;
+
 use super::*;
 
 const LINK: &str = "D:\\data\\a.lnk";
@@ -183,35 +185,36 @@ fn an_edit_of_a_part_that_an_old_record_still_has_is_refused() {
 
 #[test]
 fn a_task_that_someone_turned_off_is_refused_until_it_is_forced() {
-    for wanted in [task(Some("a.exe")), task(None)] {
-        let bench = bench();
-        let has_program = wanted == task(Some("a.exe"));
-        if !has_program {
-            let theirs = task(Some("theirs.exe"));
-            theirs
-                .apply(
-                    &bench.fake.pc(),
-                    &mut theirs.record(&bench.fake.pc(), None).unwrap(),
-                )
-                .unwrap();
-        }
-        let plan = bench.plan("1", vec![wanted]);
-        bench.switch(&plan);
-        let turn_off = || {
-            for task in bench.fake.world().tasks.values_mut() {
-                task.enabled = false;
-            }
-        };
-        turn_off();
-        assert!(bench.try_switch(&plan, Target::Config, false).is_err());
-        let done = bench.try_switch(&plan, Target::Config, true).unwrap();
-        assert_eq!(done.problems, [""; 0]);
-        assert!(bench.fake.world().tasks.values().all(|task| task.enabled));
-        // Turned off or not, one that nix-win made goes.
-        turn_off();
-        bench.restore();
-        assert_eq!(bench.fake.world().tasks.is_empty(), has_program);
-    }
+    let bench = bench();
+    let plan = bench.plan("1", vec![task(Some("a.exe"))]);
+    bench.switch(&plan);
+    let pc = bench.fake.pc();
+    pc.tasks.set_enabled("\\x\\T", false).unwrap();
+    assert!(bench.try_switch(&plan, Target::Config, false).is_err());
+    let done = bench.try_switch(&plan, Target::Config, true).unwrap();
+    assert_eq!(done.problems, [""; 0]);
+    assert!(bench.fake.world().tasks.values().all(|task| task.enabled));
+}
+
+#[test]
+fn a_startup_entry_that_someone_turned_off_is_refused_until_it_is_forced() {
+    let bench = bench();
+    let plan = bench.plan("1", vec![start(Some("a.exe"))]);
+    bench.switch(&plan);
+    let pc = bench.fake.pc();
+    let off = setting("startup", json!({ "name": "App", "enable": false }));
+    let mut record = off.record(&pc, None).unwrap();
+    off.apply(&pc, &mut record).unwrap();
+    assert!(bench.try_switch(&plan, Target::Config, false).is_err());
+    assert_eq!(
+        bench
+            .try_switch(&plan, Target::Config, true)
+            .unwrap()
+            .problems,
+        [""; 0]
+    );
+    let live = off.read(&pc).unwrap();
+    assert_ne!(off.compare(&live).unwrap(), Comparison::Same);
 }
 
 #[test]
@@ -456,5 +459,107 @@ fn a_pin_that_the_user_adds_after_a_killed_restore_is_never_lost() {
         bench.restore();
         let pins = pins_of(&pc);
         assert!(pins.contains(&"Mine".into()), "after {writes}: {pins:?}");
+    }
+}
+
+type Change = fn(&FakePc);
+
+// A setting with what brings or changes it without anybody asking: an app, an update or Windows.
+fn by_themselves() -> Vec<(Setting, Change)> {
+    let service = json!({ "name": "a", "startupType": "disabled" });
+    let off = json!({ "path": "\\x\\T", "enable": false });
+    let theirs = |fake: &FakePc| {
+        let xml = "<Task><Settings></Settings></Task>".to_string();
+        let task = FoundTask { enabled: true, xml };
+        fake.world().tasks.insert("\\x\\t".into(), task);
+    };
+    let app = |fake: &FakePc| {
+        fake.world().installed.insert("App_2_x64__h".into());
+        fake.world().provisioned.insert("App_2_x64__h".into());
+    };
+    vec![
+        (setting("service", service), |fake| {
+            add_service(fake, "a", StartType::Automatic, false)
+        }),
+        (
+            setting("optionalFeature", json!({ "name": "f", "enable": false })),
+            |fake| {
+                fake.world().features.insert("f".into(), true);
+            },
+        ),
+        (setting("scheduledTask", off), theirs),
+        (setting("removeApp", json!({ "name": "App" })), app),
+        (registry(MACHINE, "V", json!("ours")), |fake| {
+            put(&fake.pc(), MACHINE, "V", "theirs")
+        }),
+        (
+            setting("machineVariable", json!({ "name": "X", "value": "ours" })),
+            |fake| put(&fake.pc(), ENVIRONMENT, "X", "theirs"),
+        ),
+        (binary("A", "01"), |fake| {
+            put(&fake.pc(), "HKCU\\Software\\N", "A", "theirs")
+        }),
+        (
+            setting("file", json!({ "path": LINK, "contents": "YQ==" })),
+            |fake| fake.pc().files.write(LINK.as_ref(), b"theirs").unwrap(),
+        ),
+    ]
+}
+
+#[test]
+fn what_nix_win_never_wrote_is_no_edit_whenever_it_comes() {
+    // `None` is between two switches.
+    for moment in [None, Some(Moment::Apps), Some(Moment::Prompt)] {
+        // Whether the PC was as wanted when nix-win first looked, or just hadn't got it.
+        for was_so in [false, true] {
+            for (wanted, change) in by_themselves() {
+                let case = format!("{moment:?}, was so {was_so}: {}", wanted.target());
+                let bench = bench();
+                let (pc, windows) = (bench.fake.pc(), bench.fake.of_windows());
+                if was_so {
+                    change(&windows);
+                    for part in wanted.clone().parts(&pc).unwrap() {
+                        let mut record = part.record(&pc, None).unwrap();
+                        part.apply(&pc, &mut record).unwrap();
+                    }
+                }
+                let live = wanted.read(&pc).unwrap();
+                let writes = matches!(wanted.compare(&live).unwrap(), Comparison::Differs(_));
+                let is_written_first = match moment {
+                    None => true,
+                    Some(Moment::Prompt) => !wanted.needs_admin(),
+                    _ => false,
+                };
+                // Then it is an edit of that.
+                if writes && is_written_first {
+                    continue;
+                }
+                // The prompt is for something else too.
+                let other = registry(MACHINE, "Z", json!(1));
+                let plan = bench.plan("1", vec![wanted.clone(), other]);
+                if let Some(moment) = moment {
+                    let windows = windows.clone();
+                    bench.meanwhile.at(moment, move || change(&windows));
+                }
+                let done = bench.switch(&plan);
+                // The administrator's step has its records by then, and leaves what they don't know.
+                let waits = moment == Some(Moment::Prompt) && !done.problems.is_empty();
+                assert!(waits || done.problems.is_empty(), "{case}: {done:?}");
+                if moment.is_none() {
+                    change(&windows);
+                }
+                let done = bench.try_switch(&plan, Target::Config, false);
+                let done = done.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert_eq!(done.problems, [""; 0], "{case}");
+                let live = wanted.read(&pc).unwrap();
+                assert_eq!(wanted.compare(&live).unwrap(), Comparison::Same, "{case}");
+                bench.restore();
+                let came = FakePc::default();
+                change(&came);
+                let came = wanted.read(&came.pc()).unwrap();
+                let is_back = wanted.read(&pc).unwrap() == came;
+                assert_eq!(is_back, wanted.reversible(), "{case}");
+            }
+        }
     }
 }
