@@ -7,6 +7,7 @@ use super::*;
 
 const LINK: &str = "D:\\data\\a.lnk";
 const MACHINE: &str = "HKLM\\SOFTWARE\\M";
+const FOLDERS: &str = "HKCU\\Software\\Classes\\Folder\\shell\\open\\command";
 
 fn start(command: Option<&str>) -> Setting {
     let mut value = json!({ "name": "App" });
@@ -151,7 +152,7 @@ fn an_edit_of_a_part_that_the_config_dropped_stays_and_is_told_and_is_never_repl
 
 // A state.json from before parts went back can still have one that no setting asks for.
 #[test]
-fn an_edit_of_a_part_that_an_old_record_still_has_is_refused() {
+fn an_edit_of_a_part_that_an_old_record_still_has_is_replaced_and_kept() {
     for (what, [with, without, again]) in with_and_without() {
         let bench = bench_with_programs();
         let pc = bench.fake.pc();
@@ -172,10 +173,7 @@ fn an_edit_of_a_part_that_an_old_record_still_has_is_refused() {
                 }
             }
         }
-        let next = bench.plan("3", vec![again]);
-        let refusal = bench.try_switch(&next, Target::Config, false).unwrap_err();
-        assert!(refusal.to_string().contains("no longer as nix-win left"));
-        let done = bench.try_switch(&next, Target::Config, true).unwrap();
+        let done = bench.switch(&bench.plan("3", vec![again]));
         assert_eq!(done.problems, [""; 0], "{what}");
         let copies = bench.replaced.borrow();
         let copy = String::from_utf8_lossy(copies.last().unwrap()).into_owned();
@@ -183,38 +181,201 @@ fn an_edit_of_a_part_that_an_old_record_still_has_is_refused() {
     }
 }
 
-#[test]
-fn a_task_that_someone_turned_off_is_refused_until_it_is_forced() {
-    let bench = bench();
-    let plan = bench.plan("1", vec![task(Some("a.exe"))]);
-    bench.switch(&plan);
+fn turn_off(pc: &Pc) {
+    let off = setting("startup", json!({ "name": "App", "enable": false }));
+    let mut record = off.record(pc, None).unwrap();
+    off.apply(pc, &mut record).unwrap();
+}
+
+// What nix-win sets, what someone else makes of it, and how the change is told.
+fn changed_by_someone() -> Vec<(Setting, Change, &'static str)> {
+    let service = json!({ "name": "a", "startupType": "disabled", "running": false });
+    let feature = json!({ "name": "f", "enable": false });
+    let variable = json!({ "name": "X", "value": "ours" });
+    vec![
+        (
+            setting("service", service),
+            |fake| add_service(fake, "a", StartType::Automatic, true),
+            "service a: automatic, running -> disabled, stopped",
+        ),
+        (
+            setting("optionalFeature", feature),
+            |fake| {
+                fake.world().features.insert("f".into(), true);
+            },
+            "feature f: on -> off",
+        ),
+        (
+            setting("hibernate", json!({ "enable": false })),
+            |fake| fake.world().hibernate = true,
+            "hibernation: on -> off",
+        ),
+        (
+            task(Some("a.exe")),
+            |fake| {
+                let turned = fake.pc().tasks.set_enabled("\\x\\T", false);
+                turned.unwrap();
+            },
+            "task \\x\\T: off -> on",
+        ),
+        (
+            task(Some("a.exe")),
+            |fake| {
+                for task in fake.world().tasks.values_mut() {
+                    task.xml = task.xml.replace("a.exe", "mine.exe");
+                }
+            },
+            "change the task \\x\\T: mine.exe -> a.exe",
+        ),
+        (
+            start(Some("a.exe")),
+            |fake| turn_off(&fake.pc()),
+            "startup entry App: off -> on",
+        ),
+        (
+            manager("arke"),
+            |fake| put(&fake.pc(), FOLDERS, "", "mine"),
+            "open folders with C:\\arke.exe: HKCU\\Software\\Classes\\Folder\\shell\\open\\command\\(default): \"mine\" -> \"\\\"C:\\\\arke.exe\\\" \\\"%1\\\"\"",
+        ),
+        (
+            registry(MACHINE, "V", json!("ours")),
+            |fake| put(&fake.pc(), MACHINE, "V", "mine"),
+            "HKLM\\SOFTWARE\\M\\V: \"mine\" -> \"ours\"",
+        ),
+        (
+            binary("A", "01"),
+            |fake| put(&fake.pc(), "HKCU\\Software\\N", "A", "mine"),
+            "HKCU\\Software\\N\\A: \"mine\" -> REG_BINARY 01",
+        ),
+        (
+            setting("machineVariable", variable),
+            |fake| put(&fake.pc(), ENVIRONMENT, "X", "mine"),
+            "machine variable X: \"mine\" -> \"ours\"",
+        ),
+        (
+            setting("machinePathEntry", json!({ "entry": "C:\\New" })),
+            |fake| put(&fake.pc(), ENVIRONMENT, "Path", "C:\\Windows"),
+            "add C:\\New to the machine Path",
+        ),
+        (
+            setting("removeApp", json!({ "name": "App" })),
+            |fake| {
+                fake.world().installed.insert("App_2_x64__h".into());
+            },
+            "remove the Store app App (App_2_x64__h)",
+        ),
+    ]
+}
+
+fn before_nix_win() -> Bench {
+    let bench = bench_with_programs();
     let pc = bench.fake.pc();
-    pc.tasks.set_enabled("\\x\\T", false).unwrap();
-    assert!(bench.try_switch(&plan, Target::Config, false).is_err());
-    let done = bench.try_switch(&plan, Target::Config, true).unwrap();
-    assert_eq!(done.problems, [""; 0]);
-    assert!(bench.fake.world().tasks.values().all(|task| task.enabled));
+    add_service(&bench.fake, "a", StartType::Manual, true);
+    bench.fake.world().features.insert("f".into(), true);
+    bench.fake.world().hibernate = true;
+    bench.fake.world().installed.insert("App_1_x64__h".into());
+    put(&pc, ENVIRONMENT, "Path", "C:\\Windows");
+    for (key, name) in [
+        (MACHINE, "V"),
+        (ENVIRONMENT, "X"),
+        (FOLDERS, ""),
+        ("HKCU\\Software\\N", "A"),
+        (RUN, "App"),
+    ] {
+        put(&pc, key, name, "theirs");
+    }
+    turn_off(&pc);
+    bench
 }
 
 #[test]
-fn a_startup_entry_that_someone_turned_off_is_refused_until_it_is_forced() {
-    let bench = bench();
-    let plan = bench.plan("1", vec![start(Some("a.exe"))]);
-    bench.switch(&plan);
-    let pc = bench.fake.pc();
-    let off = setting("startup", json!({ "name": "App", "enable": false }));
-    let mut record = off.record(&pc, None).unwrap();
-    off.apply(&pc, &mut record).unwrap();
-    assert!(bench.try_switch(&plan, Target::Config, false).is_err());
-    assert_eq!(
-        bench
-            .try_switch(&plan, Target::Config, true)
-            .unwrap()
-            .problems,
-        [""; 0]
-    );
-    let live = off.read(&pc).unwrap();
-    assert_ne!(off.compare(&live).unwrap(), Comparison::Same);
+fn a_setting_that_someone_changed_is_set_again_and_told() {
+    for (wanted, change, told) in changed_by_someone() {
+        for back in [false, true] {
+            let bench = before_nix_win();
+            let pc = bench.fake.pc();
+            let first = seen_of(&pc, &wanted);
+            let other = registry(MACHINE, "Z", json!(1));
+            let plan = bench.plan("1", vec![wanted.clone()]);
+            bench.switch(&plan);
+            if back {
+                bench.switch(&bench.plan("2", vec![wanted.clone(), other]));
+            }
+            assert_eq!(bench.changed(), [""; 0], "{told}");
+            change(&bench.fake.of_windows());
+            let done = match back {
+                false => bench.switch(&plan),
+                true => bench.rollback(&plan, 1),
+            };
+            assert_eq!((done.problems, done.left), (vec![], vec![]), "{told}");
+            assert!(is_so(&wanted, &pc), "{told}");
+            let line = format!("  {told}");
+            let changed = bench.changed();
+            assert!(changed[0].starts_with(&line), "{told}: {changed:?}");
+            assert_eq!(changed.len(), 1, "{changed:?}");
+            assert_eq!(bench.restore().left, [""; 0], "{told}");
+            if wanted.reversible() {
+                assert_eq!(seen_of(&pc, &wanted), first, "{told}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_setting_that_someone_changed_and_the_config_drops_is_left_and_named() {
+    for (wanted, change, told) in changed_by_someone() {
+        let bench = before_nix_win();
+        let pc = bench.fake.pc();
+        let first = seen_of(&pc, &wanted);
+        bench.switch(&bench.plan("1", vec![wanted.clone()]));
+        change(&bench.fake.of_windows());
+        let theirs = seen_of(&pc, &wanted);
+        let next = bench.plan("2", vec![registry(MACHINE, "Z", json!(1))]);
+        let done = bench.switch(&next);
+        assert_eq!(done.problems, [""; 0], "{told}");
+        assert_eq!(bench.state().settings.len(), 1, "{told}");
+        // It is what it was before, or goes with what nix-win made.
+        let is_back = matches!(
+            wanted,
+            Setting::OptionalFeature(_) | Setting::Hibernate(_) | Setting::MachinePathEntry(_)
+        );
+        let goes = told.starts_with("task") || told.starts_with("startup");
+        if wanted.reversible() && !is_back && !goes {
+            assert_eq!(done.left.len(), 1, "{told}: {done:?}");
+        }
+        if !goes && !matches!(wanted, Setting::FileManager(_)) {
+            assert_eq!(seen_of(&pc, &wanted), theirs, "{told}");
+        } else if goes && told.starts_with("task") {
+            assert_eq!(seen_of(&pc, &wanted), first, "{told}");
+        }
+    }
+}
+
+#[test]
+fn a_place_that_another_setting_takes_keeps_its_first_original_whoever_changed_it() {
+    for next in [json!("two"), json!({ "type": "binary", "value": "02" })] {
+        // As the last config left it, and while the switch runs.
+        for moment in [None, Some(Moment::Apps)] {
+            let bench = before_nix_win();
+            let theirs = value_of(&bench, RUN, "App");
+            bench.switch(&bench.plan("1", vec![start(Some("a.exe"))]));
+            let fake = bench.fake.of_windows();
+            let change = move || put(&fake.pc(), RUN, "App", "mine");
+            match moment {
+                None => change(),
+                Some(moment) => bench.meanwhile.at(moment, change),
+            }
+            let next = registry(RUN, "App", next.clone());
+            let done = bench.switch(&bench.plan("2", vec![next.clone()]));
+            assert_eq!((done.problems, done.left), (vec![], vec![]));
+            assert!(is_so(&next, &bench.fake.pc()));
+            assert_eq!(bench.changed().len(), usize::from(moment.is_none()));
+            let kept = String::from_utf8_lossy(&bench.replaced.borrow()[0]).into_owned();
+            assert!(kept.contains("startup entry App"), "{kept}");
+            assert_eq!(bench.restore().left, [""; 0]);
+            assert_eq!(value_of(&bench, RUN, "App"), theirs);
+        }
+    }
 }
 
 #[test]
@@ -283,21 +444,18 @@ fn a_place_waits_for_every_setting_that_still_has_it() {
 }
 
 #[test]
-fn force_is_not_stopped_by_what_nix_win_puts_back_itself() {
+fn a_switch_is_not_stopped_by_what_nix_win_puts_back_itself() {
     let bench = bench_with_programs();
     let (class, name) = arke_class();
     let raw = registry(&class, &name, json!({ "type": "binary", "value": "0102" }));
     bench.switch(&bench.plan("1", vec![manager("other"), raw]));
-    let folders = "HKCU\\Software\\Classes\\Folder\\shell\\open\\command";
-    put(&bench.fake.pc(), folders, "", "mine");
-    let next = bench.plan("2", vec![manager("arke")]);
-    assert!(bench.try_switch(&next, Target::Config, false).is_err());
-    let done = bench.try_switch(&next, Target::Config, true).unwrap();
+    put(&bench.fake.pc(), FOLDERS, "", "mine");
+    let done = bench.switch(&bench.plan("2", vec![manager("arke")]));
     assert_eq!((done.problems, done.left), (vec![], vec![]));
 }
 
 #[test]
-fn force_works_for_a_service_whose_state_windows_hides() {
+fn a_service_whose_state_windows_hides_is_set_again() {
     let bench = bench();
     add_service(&bench.fake, "a", StartType::Automatic, true);
     bench.fake.world().hidden_services.insert("a".into());
@@ -307,9 +465,7 @@ fn force_works_for_a_service_whose_state_windows_hides() {
     pc.services
         .set_start_type("a", StartType::Other(9))
         .unwrap();
-    let next = bench.plan("2", vec![service("disabled")]);
-    assert!(bench.try_switch(&next, Target::Config, false).is_err());
-    let done = bench.try_switch(&next, Target::Config, true).unwrap();
+    let done = bench.switch(&bench.plan("2", vec![service("disabled")]));
     assert_eq!(done.problems, [""; 0]);
     bench.restore();
     let now = pc.services.start_type("a").unwrap();
@@ -317,7 +473,7 @@ fn force_works_for_a_service_whose_state_windows_hides() {
 }
 
 #[test]
-fn what_someone_writes_while_a_switch_runs_stays_also_when_another_setting_gets_its_place() {
+fn what_someone_writes_while_a_switch_runs_is_never_lost_and_a_file_stays() {
     let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
     let link = || {
         setting(
@@ -357,16 +513,23 @@ fn what_someone_writes_while_a_switch_runs_stays_also_when_another_setting_gets_
             let Some(edit) = edited.take() else {
                 continue;
             };
+            assert!(bench.has(&edit), "{case}");
             // The place was free by then, so it is what the new setting found there.
             if first.key() != next.key() && moment != Moment::Apps {
-                assert!(bench.has(&edit), "{case}");
                 continue;
             }
+            // Written before the switch came to it, a file is in its way. The administrator's step
+            // leaves what came while its prompt was open.
+            let is_machine = what == "a machine value";
+            let is_late = moment == Moment::Prompt && !is_machine;
+            let is_in_the_way = match file_of(&first) {
+                Some(_) => !is_late,
+                None => moment == Moment::Prompt && is_machine,
+            };
+            assert_eq!(!done.problems.is_empty(), is_in_the_way, "{case}: {done:?}");
             let live = edit.setting.read(&bench.fake.pc()).unwrap();
-            assert!(holds(&live, &edit.wrote), "{case}: {live}");
-            // Written before the switch came to it, it is in its way.
-            let is_late = moment == Moment::Prompt && what != "a machine value";
-            assert_eq!(done.problems.is_empty(), is_late, "{case}: {done:?}");
+            let stays = is_in_the_way || is_late;
+            assert_eq!(holds(&live, &edit.wrote), stays, "{case}: {live}");
         }
     }
 }

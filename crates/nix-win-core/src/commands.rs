@@ -15,7 +15,7 @@ use crate::packages::{self, Goal, Packages, Updated};
 use crate::plan::{Built, Plan, User};
 use crate::run_lock::{Held, RunLock};
 use crate::state::{Ended, Generation, Open, State, Store};
-use crate::switch::{Administrator, Apps, Changes, Done, Engine, Target};
+use crate::switch::{Administrator, Apps, CHANGED, Changes, Done, Engine, Target};
 use crate::wanted::Wanted;
 
 /// Names another cache folder, for tests and development. What nix-win did to the PC is then
@@ -256,6 +256,7 @@ impl<'a> Session<'a> {
         if let Some(why) = changes.refused_by_nova_nix {
             bail!("{why}");
         }
+        changes.say_changed(self.say);
         self.say_package_problems(&path)?;
         Ok(path)
     }
@@ -353,6 +354,9 @@ impl<'a> Session<'a> {
             "\nEverything else, by win-rebuild:",
             &changes.lines().join("\n"),
         );
+        if !changes.changed().is_empty() {
+            part(&format!("\n{CHANGED}"), &changes.changed().join("\n"));
+        }
         if !wanted.not_applied.is_empty() {
             part(&format!("\n{NOT_APPLIED}"), &wanted.not_applied.join("\n"));
         }

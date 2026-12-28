@@ -331,6 +331,12 @@ impl TaskDefinition {
         )
     }
 
+    /// What it runs, in one line.
+    pub fn command(&self) -> String {
+        let arguments = self.arguments.iter().map(|text| format!(" {text}"));
+        format!("{}{}", self.program, arguments.collect::<String>())
+    }
+
     /// The definition in a task that nix-win made, or `None` when it was changed to something else.
     pub fn from_xml(xml: &str) -> Option<Self> {
         let text = |xml: &str, name: &str| element(xml, name).map(unescape);

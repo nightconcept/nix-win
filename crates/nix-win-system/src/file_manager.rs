@@ -167,19 +167,19 @@ impl Kind for FileManager {
     }
 
     fn compare(&self, live: &Self::State) -> Comparison {
-        let same = || -> Result<bool> {
-            let places = Self::values_of_any()?;
-            Ok(self.values()?.iter().all(|value| {
-                let mut found = places.iter().zip(live);
-                found.any(|(place, live)| {
-                    place.target() == value.target() && value.compare(live) == Comparison::Same
-                })
-            }))
-        };
-        if same().unwrap_or(false) {
-            return Comparison::Same;
+        let places = Self::values_of_any().unwrap_or_default();
+        let wanted = self.values().unwrap_or_default();
+        let mut compared = wanted.iter().filter_map(|value| {
+            let mut found = places.iter().zip(live);
+            let (_, live) = found.find(|(place, _)| place.target() == value.target())?;
+            Some(value.compare(live))
+        });
+        match compared.find(|compared| *compared != Comparison::Same) {
+            Some(Comparison::Differs(text)) => {
+                Comparison::Differs(format!("open folders with {}: {text}", self.program()))
+            }
+            _ => Comparison::Same,
         }
-        Comparison::Differs(format!("open folders with {}", self.program()))
     }
 
     fn write(&self, pc: &Pc, _: &Self::State) -> Result<Outcome> {

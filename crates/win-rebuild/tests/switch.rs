@@ -114,7 +114,7 @@ impl Bench {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_win-rebuild"));
         command.args(args);
-        if ["switch", "dry-activate"].contains(&args[0]) {
+        if ["switch", "dry-activate", "check"].contains(&args[0]) {
             let flake = format!("{}#pc", self.dir.path().display());
             command.args(["--flake", &flake]);
         }
@@ -332,6 +332,28 @@ fn a_hand_edit_is_shown_and_only_replaced_by_force() {
     let said = bench.works(&["switch"]);
     assert!(said.contains("so it stays as it is"), "{said}");
     assert_eq!(read(&bench.at("f")), "mine again");
+}
+
+#[test]
+fn a_changed_setting_is_listed_by_each_command_and_set_again() {
+    let bench = bench();
+    bench.config(json!([bench.binary("A", "01"), bench.binary("B", "02")]));
+    bench.works(&["switch"]);
+    let ours = bench.value("A");
+    bench.put("A", "mine");
+    let line = format!("{}\\A: \"mine\" -> REG_BINARY 01 (registry A)", bench.key);
+    for command in ["check", "dry-activate", "switch"] {
+        let said = bench.works(&[command]);
+        let (_, after) = said.split_once("Changed since nix-win set it").unwrap();
+        assert!(after.contains(&line), "{command}: {said}");
+        assert_eq!(said.matches(&line).count(), 1, "{command}: {said}");
+        assert!(!said.contains("wouldn't start"), "{command}: {said}");
+    }
+    assert_eq!(bench.value("A"), ours);
+    let kept = std::fs::read_dir(bench.at("cache/state/replaced")).unwrap();
+    assert_eq!(kept.count(), 1);
+    assert!(!bench.works(&["switch"]).contains("Changed since"));
+    bench.works(&["restore"]);
 }
 
 #[test]

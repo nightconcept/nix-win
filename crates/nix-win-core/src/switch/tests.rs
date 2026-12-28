@@ -496,6 +496,15 @@ impl Bench {
     }
 }
 
+impl Bench {
+    /// What was said to have changed since nix-win set it.
+    fn changed(&self) -> Vec<String> {
+        let said = self.said.take().into_iter();
+        let after = said.skip_while(|text| text != CHANGED).skip(1);
+        after.take_while(|text| text.starts_with("  ")).collect()
+    }
+}
+
 fn setting(kind: &str, value: Value) -> Setting {
     serde_json::from_value(json!({ "kind": kind, "value": value })).unwrap()
 }
@@ -693,7 +702,7 @@ fn live(bench: &Bench, setting: &Setting) -> Value {
 }
 
 #[test]
-fn a_hand_edit_stops_the_switch_until_it_is_forced() {
+fn an_edited_file_stops_the_switch_until_it_is_forced() {
     let bench = bench();
     let file = setting("file", json!({ "path": "D:\\data\\f", "contents": "YQ==" }));
     let newer = setting("file", json!({ "path": "D:\\data\\f", "contents": "YmI=" }));
@@ -740,7 +749,7 @@ fn two_generations(bench: &Bench) -> [Wanted; 2] {
 }
 
 #[test]
-fn an_edit_after_a_switch_that_did_not_finish_is_refused_or_kept() {
+fn an_edit_after_a_switch_that_did_not_finish_is_never_lost() {
     type Prepare = fn(&Bench);
     let ways: [(&str, Prepare); 5] = [
         ("declined", |bench| {
@@ -770,14 +779,15 @@ fn an_edit_after_a_switch_that_did_not_finish_is_refused_or_kept() {
 
         for (number, want) in two.settings.iter().enumerate() {
             let edit = bench.edit(&want.setting, number).unwrap();
-            for wanted in [&one, &two] {
+            let is_file = file_of(&want.setting).is_some();
+            for wanted in [&one, &two].into_iter().filter(|_| is_file) {
                 let before = bench.fake.world().clone();
                 let refusal = bench.try_switch(wanted, Target::Config, false);
                 let refusal = refusal.unwrap_err().to_string();
                 assert!(refusal.contains(&want.setting.target()), "{way}: {refusal}");
                 assert_eq!(*bench.fake.world(), before, "{way}");
             }
-            let done = bench.try_switch(&two, Target::Config, true).unwrap();
+            let done = bench.try_switch(&two, Target::Config, is_file).unwrap();
             assert_eq!(done.problems, Vec::<String>::new(), "{way}");
             assert_eq!(bench.replaced.borrow().len(), number + 1, "{way}");
             assert!(bench.has(&edit), "{way}");
@@ -901,17 +911,18 @@ fn an_edit_that_the_config_took_over_can_be_changed_by_the_config() {
 }
 
 #[test]
-fn an_edited_value_that_goes_to_nova_nix_is_refused_too() {
+fn an_edited_value_that_goes_to_nova_nix_gets_its_first_original_back() {
     let bench = bench();
     put(&bench.fake.pc(), "HKCU\\Software\\N", "A", "theirs");
     let theirs = live(&bench, &binary("A", "01"));
     bench.switch(&bench.plan("1", vec![binary("A", "01")]));
     let edit = bench.edit(&binary("A", "01"), 1).unwrap();
     let next = bench.plan("2", vec![registry("HKCU\\Software\\N", "A", json!("two"))]);
-    assert!(bench.try_switch(&next, Target::Config, false).is_err());
-    let done = bench.try_switch(&next, Target::Config, true).unwrap();
+    let done = bench.switch(&next);
     assert_eq!((done.problems.len(), done.left.len()), (0, 0));
     assert!(bench.has(&edit));
+    let line = "  HKCU\\Software\\N\\A: \"mine 1\" -> \"two\" (";
+    assert!(bench.changed().iter().any(|said| said.starts_with(line)));
     bench.restore();
     assert_eq!(live(&bench, &binary("A", "01")), theirs);
 }

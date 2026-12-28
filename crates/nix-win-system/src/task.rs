@@ -335,8 +335,15 @@ impl Kind for ScheduledTask {
                     "create the task {path}, but one that nix-win didn't make is there"
                 ));
             };
-            if TaskDefinition::from_xml(xml).as_ref() != Some(wanted) {
-                return Comparison::Differs(format!("change the task {path}"));
+            let found = TaskDefinition::from_xml(xml);
+            if found.as_ref() != Some(wanted) {
+                let (is, will) = (found.map(|found| found.command()), wanted.command());
+                let how = match is {
+                    Some(is) if is != will => format!(": {is} -> {will}"),
+                    Some(_) => format!(", which runs {will}"),
+                    None => format!(", so that it runs {will}"),
+                };
+                return Comparison::Differs(format!("change the task {path}{how}"));
             }
         }
         if found.enabled == self.enable {

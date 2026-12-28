@@ -12,8 +12,6 @@ use super::*;
 
 const TARGETS: usize = 24;
 
-const FILE_MANAGER: &str = "the program that opens folders";
-
 const APPROVED: &str =
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
@@ -207,6 +205,10 @@ fn come_or_go(fake: &FakePc, what: usize, number: usize) {
         }
         _ => {}
     }
+}
+
+fn is_a_file(name: &str) -> bool {
+    name.starts_with("the file ")
 }
 
 fn is_store_app(name: &str) -> bool {
@@ -657,8 +659,6 @@ struct Story<'a> {
     edits: usize,
     /// A run ended before it knew what became of all it began.
     lost_a_word: bool,
-    /// A run ended before all that the file manager had was put back.
-    lost_folders: bool,
     /// What such runs asked for.
     unfinished: BTreeSet<String>,
     /// nix-win said that it replaces the "on" or "off" of a startup entry.
@@ -836,7 +836,9 @@ impl Story<'_> {
         longest.map(|(name, _)| name.clone()).collect()
     }
 
-    fn is_original(&self, shown: &str) -> bool {
+    // A record can also have what another setting writes, such as the command of a startup entry
+    // that is only turned on.
+    fn is_original(&self, name: &str, shown: &str) -> bool {
         let text = shown.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
         let wrote = match text {
             Some(text) => json!(RawValue::text(text)),
@@ -844,9 +846,10 @@ impl Story<'_> {
         };
         let state = self.bench.state();
         let book = self.bench.user.book.borrow();
-        let records = state.settings.iter().map(|kept| &kept.record);
-        let mut records = records.chain(book.iter().map(|(_, record)| record));
-        records.any(|record| {
+        let own = state.settings.iter().map(|k| (&k.setting, &k.record));
+        let held = own.chain(book.iter().map(|(setting, record)| (setting, record)));
+        let mut of_it = held.filter(|(of, _)| asks(of).iter().any(|(atom, _)| atom == name));
+        of_it.any(|(_, record)| {
             let original = &json!(record)["original"];
             let start = serde_json::from_value::<StartType>(original["startupType"].clone());
             holds(original, &wrote) || start.is_ok_and(|start| format!("{start:?}") == shown)
@@ -906,15 +909,18 @@ impl Story<'_> {
         names.any(|name| truth.by_hand.contains(&name) || self.is_unsure(&name))
     }
 
+    // Only an edited file is in the way of a switch, and what became another while the prompt was
+    // open.
     fn assert_no_edit_is_made_up(&self, done: &Result<Done>) {
         let problems = done.as_ref().map_or(&[][..], |done| &done.problems);
         for problem in problems.iter().filter(|p| p.contains(CHANGED_MEANWHILE)) {
             let truth = self.truth.borrow();
             let named = self.named(problem);
             let is_late = named.iter().any(|name| truth.too_late.contains(name));
-            let is_true = is_late || self.is_edit(&truth, problem);
+            let is_file = named.iter().all(|name| is_a_file(name));
+            let is_true = is_late || (is_file && self.is_edit(&truth, problem));
             drop(truth);
-            assert!(is_true, "nobody edited it: {problem}\n{self}");
+            assert!(is_true, "it was in the way: {problem}\n{self}");
         }
         if self.is_calm {
             let is_late = !self.truth.borrow().too_late.is_empty();
@@ -976,7 +982,7 @@ impl Story<'_> {
                     && mine
                         .left
                         .as_deref()
-                        .is_some_and(|left| self.is_original(left))
+                        .is_some_and(|left| self.is_original(name, left))
             {
                 let left = vec![mine.left.clone()];
                 self.truth.borrow_mut().ours.insert(name.clone(), left);
@@ -985,7 +991,9 @@ impl Story<'_> {
             // It is on for a moment when it is made, also where they had turned it off just before.
             let is_same = name.ends_with(" is on")
                 && mine.left == self.truth.borrow().task_on.map(|on| on.to_string());
-            assert!(is_same || (mine.is_old && is_known), "{why}\n{self}");
+            // What came after nix-win looked is replaced too, if it isn't a file.
+            let is_seen = mine.is_old || !is_a_file(name);
+            assert!(is_same || (is_seen && is_known), "{why}\n{self}");
             if mine.was_back
                 && let Some(of) = self.truth.borrow_mut().ours.get_mut(name)
             {
@@ -1028,10 +1036,6 @@ impl Story<'_> {
         };
         self.lost_a_word |= lost_a_word;
         let is_finished = matches!(done, Ok(done) if done.problems.is_empty());
-        self.lost_folders |= match done {
-            Ok(done) => done.problems.iter().any(|why| why.contains(FILE_MANAGER)),
-            Err(error) => !error.to_string().contains("nothing was changed"),
-        };
         if !is_finished {
             self.told = told;
             let truth = self.truth.borrow();
@@ -1078,22 +1082,19 @@ impl Story<'_> {
             let listed = refused.lines().filter(|line| line.contains("(option of "));
             let mut edited: Vec<&str> = listed.collect();
             edited.retain(|line| {
-                // nova-nix may have taken one of its places that an undo had freed before it failed.
-                let is_half_undone = line.contains(FILE_MANAGER) && self.lost_folders;
-                // Nor does nix-win know that it made a task a second time, and not yet turned it off.
-                let is_half_made = line.contains("task ")
-                    && self.lost_a_word
-                    && self.unfinished.iter().any(|name| name.ends_with(" is on"));
+                let is_file = self.named(line).iter().any(|name| is_a_file(name));
                 let is_read_error = line.contains("this read failed");
-                !is_read_error && !is_half_undone && !is_half_made && !self.is_edit(&truth, line)
+                !is_read_error && !(is_file && self.is_edit(&truth, line))
             });
             let is_edit = refused.contains("no longer as nix-win left them");
+            let is_untouched = truth.at_first == truth.last;
             truth.steps.push(String::new());
             drop(truth);
             assert!(
                 !is_edit || edited.is_empty(),
-                "nobody edited {edited:?}\n{self}"
+                "no edited file, but in the way: {edited:?}\n{self}"
             );
+            assert!(!is_edit || is_untouched, "refused halfway\n{self}");
         }
         let mut truth = self.truth.borrow_mut();
         if is_finished {
@@ -1381,7 +1382,6 @@ fn run_seed(seed: u64) {
         edits: 0,
         lost_a_word: false,
         unfinished: BTreeSet::new(),
-        lost_folders: false,
         replaced_approval: false,
         told: BTreeSet::new(),
         lost_the_pins: false,

@@ -82,12 +82,17 @@ pub struct Changes {
     pub refused_by_nova_nix: Option<String>,
     apps: Option<Box<dyn AppChanges>>,
     lines: Vec<Line>,
+    /// What isn't as nix-win set it any more, and is set again.
+    changed: Vec<Line>,
+    changed_places: BTreeSet<String>,
     /// What the PC has for each wanted setting, in their order.
     found: Vec<Value>,
     edited: Vec<Edited>,
     /// The keys of the settings that are put back: those that nothing wants, and those that have
     /// what another setting writes from now on.
     leaving: BTreeSet<String>,
+    /// The places of those that another setting or nova-nix takes.
+    taken: BTreeMap<String, Vec<String>>,
     /// What nix-win never does, and what this PC doesn't let it do.
     refused: Vec<String>,
     /// The user's part has something that Explorer reads when it starts.
@@ -96,8 +101,8 @@ pub struct Changes {
     pub restarts_explorer: bool,
 }
 
-/// Something that the plan wants to change, and that has neither what nix-win last left there nor
-/// the original.
+/// A file that the plan wants to change, and that has neither what nix-win last left there nor the
+/// original. Only `--force` replaces it.
 struct Edited {
     option: String,
     setting: Setting,
@@ -139,9 +144,24 @@ impl Changes {
         self.lines.iter().map(Line::to_string).collect()
     }
 
+    /// What isn't as nix-win set it any more, and is set again. `lines` leaves it out.
+    pub fn changed(&self) -> Vec<String> {
+        self.changed.iter().map(Line::to_string).collect()
+    }
+
+    pub fn say_changed(&self, say: &dyn Fn(&str)) {
+        if !self.changed.is_empty() {
+            say(CHANGED);
+            self.changed()
+                .iter()
+                .for_each(|line| say(&format!("  {line}")));
+        }
+    }
+
     /// The lines of what isn't as the plan wants it.
     pub fn differences(&self) -> Vec<String> {
         let differences = self.lines.iter().filter(|line| !line.runs);
+        let differences = differences.chain(&self.changed);
         differences.map(Line::to_string).collect()
     }
 
@@ -151,11 +171,8 @@ impl Changes {
 
     /// Why a switch wouldn't start.
     pub fn refusal(&self, target: Target, force: bool) -> Option<String> {
-        let refused = self
-            .edited
-            .iter()
-            .filter(|edited| !edited.is_nix_wins_own());
-        let edited: Vec<String> = refused
+        let edited = self.edited.iter();
+        let edited: Vec<String> = edited
             .map(|edited| format!("{} ({})", edited.setting.target(), edited.option))
             .collect();
         let list = |items: &[String]| format!("\n  - {}", items.join("\n  - "));
@@ -180,29 +197,14 @@ impl Changes {
     }
 }
 
-impl Edited {
-    // The layout of the taskbar says itself that nix-win writes it again. A copy is enough.
-    fn is_nix_wins_own(&self) -> bool {
-        matches!(self.setting, Setting::Taskbar(_))
-    }
+/// The title of [`Changes::changed`].
+pub const CHANGED: &str = "Changed since nix-win set it, and set again:";
 
-    /// The name and the contents of the copy to keep before it is replaced.
-    fn copy(&self, pc: &Pc) -> Result<(String, Vec<u8>)> {
-        let path = match &self.setting {
-            Setting::File(file) => Some(&file.path),
-            Setting::Shortcut(shortcut) => Some(&shortcut.path),
-            _ => None,
-        };
-        if let Some(path) = path
-            && let Some(name) = path.file_name()
-            && let Some(contents) = pc.files.read(path)?
-        {
-            return Ok((name.to_string_lossy().into_owned(), contents));
-        }
-        let target = self.setting.target();
-        let copy = json!({ "target": target, "found": self.found });
-        let copy = serde_json::to_vec_pretty(&copy)?;
-        Ok((format!("{target}.json"), copy))
+fn file_of(setting: &Setting) -> Option<&Path> {
+    match setting {
+        Setting::File(file) => Some(&file.path),
+        Setting::Shortcut(shortcut) => Some(&shortcut.path),
+        _ => None,
     }
 }
 
@@ -285,9 +287,12 @@ impl Engine<'_> {
             refused_by_nova_nix,
             apps: apps.transpose()?,
             lines: Vec::new(),
+            changed: Vec::new(),
+            changed_places: BTreeSet::new(),
             found: Vec::new(),
             edited: Vec::new(),
             leaving: BTreeSet::new(),
+            taken: BTreeMap::new(),
             refused: Vec::new(),
             explorer,
             restarts_explorer: explorer || state.explorer,
@@ -394,21 +399,35 @@ impl Engine<'_> {
         let target = setting.target();
         let live = setting.read(self.pc)?;
         let mut record = kept.record.clone();
-        // Whoever has it from now on would take the edit for the original.
-        let parts = setting.parts_of(&live, &record)?.into_iter();
-        let edited = parts.filter(|part| part.undo == Undo::ChangedByHand);
-        let edited = edited.map(|part| part.place);
-        let edited: Vec<String> = edited
-            .filter(|place| taken.contains(place) && !self.is_so_at(place, wanted))
-            .collect();
+        let is_file = file_of(setting).is_some();
+        let mut edited = edited_at(setting, &live, &record, &taken)?;
+        edited.retain(|place| !is_file || !self.is_so_at(place, wanted));
         if !edited.is_empty() {
             setting.adopt(&live, &mut record, &edited)?;
+            let by_nova_nix = wanted.user_registry.iter();
+            for value in by_nova_nix.filter(|value| edited.contains(&place(value))) {
+                let value = Setting::Registry(value.clone());
+                if let Comparison::Differs(text) = value.compare(&value.read(self.pc)?)? {
+                    changes.changed.push(Line {
+                        text,
+                        option: kept.option.clone(),
+                        admin: false,
+                        runs: false,
+                    });
+                }
+            }
+            changes.changed_places.extend(edited.iter().cloned());
+        }
+        if is_file && !edited.is_empty() {
             changes.edited.push(Edited {
                 option: kept.option.clone(),
                 setting: setting.clone(),
                 found: live.clone(),
                 taken: edited,
             });
+        }
+        if !taken.is_empty() {
+            changes.taken.insert(setting.key(), taken);
         }
         let undo = setting.plan_undo(&live, &record)?;
         let puts_back = undo == Undo::PutBack;
@@ -459,8 +478,12 @@ impl Engine<'_> {
         } else if let Err(error) = setting.check_write(self.pc) {
             changes.refused.push(format!("{error:#} ({option})"));
         }
+        let mut places = setting.places().into_iter();
+        let mut is_changed = places.any(|place| changes.changed_places.contains(&place));
         if let Some(kept) = kept {
-            if setting.is_foreign(&kept.setting, None, &live, &kept.record)? {
+            let is_foreign = setting.is_foreign(&kept.setting, None, &live, &kept.record)?;
+            is_changed |= is_foreign || setting.sets_again(&live, &kept.record)?;
+            if is_foreign && file_of(setting).is_some() {
                 changes.edited.push(Edited {
                     option: option.to_string(),
                     setting: setting.clone(),
@@ -486,7 +509,11 @@ impl Engine<'_> {
             matches!(comparison, Comparison::Differs(_)) && restarts_explorer(setting);
         let runs = matches!(comparison, Comparison::Runs(_));
         if let Comparison::Differs(text) | Comparison::Runs(text) = comparison {
-            changes.lines.push(Line {
+            let lines = match is_changed {
+                true => &mut changes.changed,
+                false => &mut changes.lines,
+            };
+            lines.push(Line {
                 text,
                 option: option.to_string(),
                 admin: setting.needs_admin(),
@@ -532,6 +559,7 @@ impl Engine<'_> {
         for line in changes.lines() {
             (self.say)(&line);
         }
+        changes.say_changed(self.say);
         let generation = self.begin(open, wanted, target, &changes)?;
         let mut work = Work {
             engine: self,
@@ -542,6 +570,7 @@ impl Engine<'_> {
             },
             taskbar_due: false,
             found: BTreeMap::new(),
+            taken: changes.taken,
             adopted: BTreeMap::new(),
             left: BTreeSet::new(),
         };
@@ -570,13 +599,7 @@ impl Engine<'_> {
         let plan = folder.context("the plan has no folder")?;
         let plan = plan.to_string_lossy().into_owned();
         for edited in &changes.edited {
-            let (name, contents) = edited.copy(self.pc)?;
-            let copy = open.keep_replaced(&name, &contents)?;
-            (self.say)(&format!(
-                "{} is replaced; what was there is in {}",
-                edited.setting.target(),
-                copy.display()
-            ));
+            self.keep_copy(open, &edited.setting, &edited.found)?;
         }
         let state = &mut open.state;
         let back = matches!(target, Target::Generation(number)
@@ -613,6 +636,26 @@ impl Engine<'_> {
         Ok(number)
     }
 
+    // Of something that someone else wrote and that is about to be replaced.
+    fn keep_copy(&self, open: &Open, setting: &Setting, found: &Value) -> Result<()> {
+        let target = setting.target();
+        let path = file_of(setting);
+        let contents = path.map(|path| self.pc.files.read(path)).transpose()?;
+        let (name, contents) = match (path.and_then(Path::file_name), contents.flatten()) {
+            (Some(name), Some(contents)) => (name.to_string_lossy().into_owned(), contents),
+            _ => {
+                let copy = json!({ "target": target, "found": found });
+                (format!("{target}.json"), serde_json::to_vec_pretty(&copy)?)
+            }
+        };
+        let copy = open.keep_replaced(&name, &contents)?;
+        let copy = copy.display();
+        (self.say)(&format!(
+            "{target} is replaced; what was there is in {copy}"
+        ));
+        Ok(())
+    }
+
     /// Put back every setting to what it was before nix-win first set it. Apps stay. `previous` is as
     /// in [`Engine::compare`].
     pub fn restore(&self, open: &mut Open, previous: Option<&Path>) -> Result<Done> {
@@ -627,6 +670,7 @@ impl Engine<'_> {
             done: Done::default(),
             taskbar_due: false,
             found: BTreeMap::new(),
+            taken: BTreeMap::new(),
             adopted: BTreeMap::new(),
             left: BTreeSet::new(),
         };
@@ -660,11 +704,13 @@ struct Work<'a, 'e> {
     open: &'a mut Open,
     done: Done,
     taskbar_due: bool,
-    /// What the PC had for each wanted setting when the changes were listed, by its key. Of what
-    /// nix-win has, only that may be replaced.
+    /// What the PC had for each wanted setting when the changes were listed, by its key. Of a file
+    /// that nix-win has, only that may be replaced.
     found: BTreeMap<String, Value>,
-    /// The edits that `--force` replaces with the original, since another setting takes their
-    /// places.
+    /// The places of a setting that another one or nova-nix takes, by its key.
+    taken: BTreeMap<String, Vec<String>>,
+    /// The edited files that `--force` replaces with the original, since another setting takes
+    /// their places.
     adopted: BTreeMap<String, (Value, Vec<String>)>,
     /// The places where an undo of this run left what someone else wrote.
     left: BTreeSet<String>,
@@ -788,15 +834,37 @@ impl Work<'_, '_> {
         before
     }
 
+    // Whoever has the places from now on would take what someone else wrote there for the original.
+    fn adopt(&mut self, key: &str) -> Result<()> {
+        let at = self.at(key)?;
+        let kept = &self.open.state.settings[at];
+        let setting = kept.setting.clone();
+        let (found, places) = match (self.adopted.remove(key), self.taken.get(key)) {
+            (Some(adopted), _) => adopted,
+            (None, Some(taken)) if file_of(&setting).is_none() => {
+                let live = setting.read(self.engine.pc)?;
+                let edited = edited_at(&setting, &live, &kept.record, taken)?;
+                if !edited.is_empty() {
+                    self.engine.keep_copy(self.open, &setting, &live)?;
+                }
+                (live, edited)
+            }
+            _ => return Ok(()),
+        };
+        setting.adopt(&found, &mut self.open.state.settings[at].record, &places)
+    }
+
     fn undo(&mut self, key: &str) -> Result<()> {
         let at = self.at(key)?;
+        if let Err(error) = self.adopt(key) {
+            let target = kept_target(&self.open.state, at);
+            self.failed(&target, &error);
+            return Ok(());
+        }
         let reads = reads_at_start(&self.open.state.settings[at].setting);
         let before = self.expect_explorer(reads);
         let kept = &mut self.open.state.settings[at];
         let target = kept.setting.target();
-        if let Some((found, places)) = self.adopted.remove(key) {
-            kept.setting.adopt(&found, &mut kept.record, &places)?;
-        }
         kept.record.begin_undo();
         self.open.save()?;
         let kept = &mut self.open.state.settings[at];
@@ -864,22 +932,27 @@ impl Work<'_, '_> {
     }
 
     // The record is made right before the write, with what the PC has then: the apps, nova-nix and
-    // the undos change that. An error when someone else edited it since the changes were listed.
+    // the undos change that. An error when someone else edited a file since the changes were listed.
     fn prepare(&self, want: &Want) -> Result<(Record, Value)> {
         let (setting, pc) = (&want.setting, self.engine.pc);
         let key = setting.key();
         let kept = self.open.state.kept(&key);
         let live = setting.read(pc)?;
         let record = self.engine.record(&self.open.state, setting)?;
-        let found = Some(self.found.get(&key).context("not compared")?);
+        let is_file = file_of(setting).is_some();
+        let found = is_file.then(|| self.found.get(&key).context("not compared"));
+        let found = found.transpose()?;
         let is_foreign = match kept {
             Some(kept) => setting.is_foreign(&kept.setting, found, &live, &kept.record)?,
             None => false,
         };
         let mut parts = setting.parts_of(&live, &record)?.into_iter();
         let is_left = |part: Part| part.is_wanted == Some(false) && self.left.contains(&part.place);
-        if is_foreign || parts.any(is_left) {
+        if (is_foreign && is_file) || parts.any(is_left) {
             bail!(CHANGED_MEANWHILE);
+        }
+        if is_foreign {
+            self.engine.keep_copy(self.open, setting, &live)?;
         }
         Ok((record, live))
     }
@@ -1120,6 +1193,19 @@ impl Work<'_, '_> {
         self.open.save()?;
         Ok(self.done)
     }
+}
+
+// Those of these places where someone else changed what nix-win left.
+fn edited_at(
+    setting: &Setting,
+    live: &Value,
+    record: &Record,
+    places: &[String],
+) -> Result<Vec<String>> {
+    let parts = setting.parts_of(live, record)?.into_iter();
+    let edited = parts.filter(|part| part.undo == Undo::ChangedByHand);
+    let edited = edited.map(|part| part.place);
+    Ok(edited.filter(|place| places.contains(place)).collect())
 }
 
 // Whether an apply writes anything.

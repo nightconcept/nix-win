@@ -357,6 +357,21 @@ pub trait Kind: Serialize + DeserializeOwned {
         })
     }
 
+    /// Whether applying sets something again that nix-win had set: it is an edit, or what was there
+    /// before nix-win is back.
+    fn sets_again(&self, live: &Self::State, record: &Record<Self::State>) -> bool {
+        let is_as = |state: &Self::State, part: &Part| {
+            let mut with_it = live.clone();
+            self.copy_parts(state, &mut with_it, std::slice::from_ref(&part.place));
+            with_it == *live
+        };
+        let parts = self.parts(live, record).into_iter();
+        let mut unwanted = parts.filter(|part| part.is_ours && part.is_wanted == Some(false));
+        unwanted.any(|part| {
+            part.is_edited || is_as(&record.original, &part) && !is_as(&record.applied, &part)
+        })
+    }
+
     /// What `undo` leaves, since it is no longer as nix-win left it.
     fn changed_by_hand(&self, live: &Self::State, record: &Record<Self::State>) -> Option<String> {
         let parts = self.parts(live, record).into_iter();
@@ -721,6 +736,14 @@ macro_rules! settings {
                     })+
                     _ => bail!("{} isn't {}", self.target(), last.target()),
                 }
+            }
+
+            /// Whether applying this would set again what nix-win had set and what isn't so any
+            /// more, by whomever.
+            pub fn sets_again(&self, live: &Value, record: &Record) -> Result<bool> {
+                match self { $(Self::$variant(k) => {
+                    Ok(k.sets_again(&state::<$kind>(live)?, &record.typed()?))
+                })+ }
             }
 
             /// What `undo` would do to a PC of which `read` gives `live`.
