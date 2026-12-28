@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use nix_win_system::elevate::{self, Elevated, Operation, OperationResult, Turn};
 use nix_win_system::{
     Comparison, Data, Key, Outcome, Pc, RawValue, Record, RegistryValue, Restart, Setting, Undo,
-    explorer_reads_at_start, left_as_it_is, restart_explorer,
+    explorer_reads_at_start, file_place, left_as_it_is, restart_explorer,
 };
 use serde_json::{Value, json};
 
@@ -139,6 +139,8 @@ pub struct Changes {
     edited: Vec<Edited>,
     /// The same of nova-nix's part.
     edited_by_nova_nix: Vec<String>,
+    /// Those of them that the plan no longer has.
+    dropped_by_nova_nix: Vec<String>,
     /// The keys of the settings that are put back: those that nothing wants, and those that have
     /// what another setting writes from now on.
     leaving: BTreeSet<String>,
@@ -228,9 +230,11 @@ impl Changes {
     pub fn refusal(&self, target: Target, force: bool) -> Option<String> {
         let edited = self.edited.iter();
         let own = edited.map(|edited| format!("{} ({})", edited.setting.target(), edited.option));
+        let of_user = |item: &String| format!("{item} ({BY_NOVA_NIX})");
         let users = self.edited_by_nova_nix.iter();
-        let users = users.map(|item| format!("{item} ({BY_NOVA_NIX})"));
-        let edited: Vec<String> = own.chain(users).collect();
+        let users = users.filter(|item| !self.dropped_by_nova_nix.contains(item));
+        let edited: Vec<String> = own.chain(users.map(of_user)).collect();
+        let dropped: Vec<String> = self.dropped_by_nova_nix.iter().map(of_user).collect();
         let list = |items: &[String]| format!("\n  - {}", items.join("\n  - "));
         let mut why: Vec<String> = self.refused_by_nova_nix.clone().into_iter().collect();
         if !self.refused.is_empty() {
@@ -249,8 +253,32 @@ impl Changes {
                 list(&edited)
             ));
         }
+        if !force && !dropped.is_empty() {
+            let command = match target {
+                Target::Config => "win-rebuild switch".to_string(),
+                Target::Generation(number) => format!("win-rebuild --switch-generation {number}"),
+            };
+            why.push(format!(
+                "these are no longer as nix-win left them, and the config no longer has them, so \
+                 they would be deleted, or become what was there before nix-win:{}\n\
+                 To keep yours, copy it to another place, run {command} --force, and put it back; \
+                 nova-nix keeps a copy too, and says where",
+                list(&dropped)
+            ));
+        }
         (!why.is_empty()).then(|| why.join("\n"))
     }
+}
+
+// nova-nix names a file by its path below the user's folder.
+fn dropped_files(edited: &[String], wanted: &Wanted) -> Vec<String> {
+    let home = wanted.user.as_ref().map_or("", |user| user.home.as_str());
+    let is_dropped = |item: &&String| {
+        let path = item.strip_prefix("the file ");
+        let place = path.map(|path| file_place(&Path::new(home).join(path)));
+        place.is_some_and(|place| !wanted.user_places.contains(&place))
+    };
+    edited.iter().filter(is_dropped).cloned().collect()
 }
 
 /// The title of [`Changes::changed`].
@@ -350,6 +378,7 @@ impl Engine<'_> {
             changed_places: BTreeSet::new(),
             found: Vec::new(),
             edited: Vec::new(),
+            dropped_by_nova_nix: dropped_files(&user.edited_files, wanted),
             edited_by_nova_nix: user.edited_files,
             leaving: BTreeSet::new(),
             taken: BTreeMap::new(),
@@ -392,7 +421,10 @@ impl Engine<'_> {
         let files = changes.edited_by_nova_nix.iter();
         let files = files.map(|item| Line {
             needs_force: true,
-            ..line(format!("replace {item}"))
+            ..line(match changes.dropped_by_nova_nix.contains(item) {
+                true => format!("put back {item}"),
+                false => format!("replace {item}"),
+            })
         });
         let mut lines: Vec<Line> = files.collect();
         for edit in edited {

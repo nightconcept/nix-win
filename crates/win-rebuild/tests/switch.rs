@@ -435,6 +435,37 @@ fn nova_nix_finds_what_it_wrote_last_where_someone_changed_a_setting_but_not_a_f
 }
 
 #[test]
+fn an_edited_file_that_the_config_dropped_is_named_with_how_to_keep_it() {
+    let bench = bench();
+    let file = bench.file("home/.config/App/a.txt", "ours");
+    let line = "the file .config\\app\\A.txt";
+    let by_hand = "somebody changed it after nova-nix set it";
+    let refuses = format!("a switch is refused because of:\r\n  {line}: {by_hand}\r\n");
+    let how = "To keep yours, copy it to another place, run win-rebuild switch --force, and put it \
+               back; nova-nix keeps a copy too, and says where";
+    for is_wanted in [true, false] {
+        bench.config(match is_wanted {
+            true => json!([file]),
+            false => json!([bench.binary("A", "01")]),
+        });
+        // nova-nix has something of ours only after a switch.
+        bench.works(&["switch"]);
+        std::fs::write(bench.at("edited"), &refuses).unwrap();
+        for said in [
+            bench.fails(&["check"]),
+            bench.works(&["dry-activate"]),
+            bench.fails(&["switch"]),
+        ] {
+            assert!(said.contains(&format!("- {line} (your settings")), "{said}");
+            assert_eq!(said.contains(how), !is_wanted, "{said}");
+            assert_eq!(said.contains("Put them in the config"), is_wanted, "{said}");
+        }
+        std::fs::remove_file(bench.at("edited")).unwrap();
+    }
+    bench.works(&["restore"]);
+}
+
+#[test]
 fn a_command_that_only_looks_says_when_another_run_is_at_work() {
     let bench = bench();
     let says = |bench: &Bench| bench.works(&["status"]).contains("Another win-rebuild");
