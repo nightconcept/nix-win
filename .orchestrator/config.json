@@ -35,5 +35,10 @@
       "owner": true
     }
   },
-  "subagents": 2
+  "subagents": 2,
+  "gate_env": {
+    "CARGO_TARGET_DIR": "D:/git/nix-win-build/gate",
+    "TMP": "D:\\git\\nix-win-build\\tmp",
+    "TEMP": "D:\\git\\nix-win-build\\tmp"
+  }
 }
