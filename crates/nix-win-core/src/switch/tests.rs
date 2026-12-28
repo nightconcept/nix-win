@@ -1296,3 +1296,23 @@ fn a_machine_value_changes_its_kind_in_two_switches() {
     bench.restore();
     assert_eq!(*bench.fake.world(), before);
 }
+
+#[test]
+fn a_kill_while_a_value_of_explorer_goes_back_does_not_forget_the_restart() {
+    let advanced = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    for writes in 0.. {
+        let bench = bench();
+        bench.fake.world().shell.taskbar_process = 1;
+        let value = json!({ "type": "binary", "value": "01" });
+        bench.switch(&bench.plan("1", vec![registry(advanced, "V", value)]));
+        let starts = bench.starts();
+        let next = bench.plan("2", vec![]);
+        bench.fake.refuse_after(writes, true);
+        let _ = bench.try_switch(&next, Target::Config, false);
+        if !bench.fake.refuse_none() {
+            break;
+        }
+        bench.switch(&next);
+        assert!(bench.starts() > starts, "killed after {writes} writes");
+    }
+}
