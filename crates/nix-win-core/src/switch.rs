@@ -813,11 +813,11 @@ impl Work<'_, '_> {
         if done.is_ok() {
             self.open.state.explorer = before;
         }
-        self.undone(at, &target, done)?;
+        self.undone(at, &target, done);
         self.open.save()
     }
 
-    fn undone(&mut self, at: usize, target: &str, done: Result<Outcome>) -> Result<()> {
+    fn undone(&mut self, at: usize, target: &str, done: Result<Outcome>) {
         match done {
             Ok(outcome) => {
                 if outcome.changed_by_hand.is_some() {
@@ -844,12 +844,11 @@ impl Work<'_, '_> {
             Err(error) => {
                 self.failed(target, &error);
                 // Another setting or nova-nix may take its places now.
-                if held(&self.open.state.settings[at])?.is_empty() {
+                if !self.open.state.settings[at].record.is_ours() {
                     self.open.state.settings.remove(at);
                 }
             }
         }
-        Ok(())
     }
 
     fn failed(&mut self, target: &str, error: &anyhow::Error) {
@@ -1065,7 +1064,7 @@ impl Work<'_, '_> {
             match undo {
                 true => {
                     let target = kept_target(&self.open.state, at);
-                    self.undone(at, &target, done)?;
+                    self.undone(at, &target, done);
                 }
                 false => self.applied(at, done),
             }

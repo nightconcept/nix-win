@@ -1051,7 +1051,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         }
         // The last ones found something that none of the first did.
         Err(_) => (0..300)
-            .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188])
+            .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188, 4_030_129])
             .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds

@@ -98,7 +98,7 @@ impl<S: Clone> Record<S> {
 
 impl<S: PartialEq> Record<S> {
     /// Whether nix-win has this, or may have it.
-    pub(crate) fn is_ours(&self) -> bool {
+    pub fn is_ours(&self) -> bool {
         self.original != self.applied || self.in_doubt()
     }
 }
