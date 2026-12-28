@@ -414,3 +414,25 @@ fn a_task_of_a_step_without_results_is_still_told_when_the_config_no_longer_make
     assert_eq!(done.left.len(), 1, "{done:?}");
     assert!(done.left[0].contains("stays as it is"), "{done:?}");
 }
+
+#[test]
+fn a_pin_that_the_user_adds_after_a_killed_restore_is_never_lost() {
+    for writes in 0.. {
+        let bench = bench();
+        let pc = bench.fake.pc();
+        bench.fake.world().shell.taskbar_process = 1;
+        set_pins(&pc, &["Firefox".into()]);
+        let plan = bench.plan("1", vec![setting("taskbar", json!({ "pins": ["MSEdge"] }))]);
+        bench.switch(&plan);
+        bench.fake.refuse_after(writes, true);
+        bench.run(|engine, open| drop(engine.restore(open, None)));
+        if !bench.fake.refuse_none() {
+            break;
+        }
+        set_pins(&pc, &[pins_of(&pc), vec!["Mine".into()]].concat());
+        bench.switch(&plan);
+        bench.restore();
+        let pins = pins_of(&pc);
+        assert!(pins.contains(&"Mine".into()), "after {writes}: {pins:?}");
+    }
+}

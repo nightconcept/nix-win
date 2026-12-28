@@ -751,6 +751,17 @@ impl Kind for Taskbar {
             && matches!(is_read(pc, &live.taskband), Ok(false))
             && let Ok(shell) = pc.explorer.shell()
         {
+            // It put back the pins with that mark, so what differs from them now is the user's.
+            let is_marked_as =
+                |of: &TaskbarState| read_time(&live.taskband) == read_time(&of.taskband);
+            let (original, applied) = (&record.original, &record.applied);
+            if is_marked_as(original)
+                && !is_marked_as(applied)
+                && !live.is_between(original, applied)
+            {
+                record.original.set_pins(live);
+                record.applied.set_pins(live);
+            }
             record.applied.layout = LayoutRead::WaitsFor(shell.taskbar_process);
             // One that an earlier record left there. The next Explorer would read it, so it isn't
             // what to go back to.
