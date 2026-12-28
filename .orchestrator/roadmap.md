@@ -26,8 +26,4 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
 
 ## Blocked
 
-- **packages**: Wire `nix-win-packages` into the plan and commands: options, bucket pins from flake.lock, versions.json, `update-versions`.
-  - merge: allowed
-  - needs: core, packages-lib
-  - blocked: 2026-12-27 The owner allowed one round and it is used: Windows' own lists decide. Both reviewers see one rare gap left (a second entry with another name and no folder). He chooses: a small fix, or land with it as a known limit.
-  - resume: D:\git\nix-win.packages (packages)
+_None._
