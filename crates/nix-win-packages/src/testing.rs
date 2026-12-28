@@ -64,7 +64,8 @@ pub fn listed(id: &str, name: &str, folder: &str) -> Entry {
         id: entry_id(id).expect("a local identifier of winget"),
         name: name.into(),
         folder: folder.into(),
-        commands: String::new(),
+        uninstall: Vec::new(),
+        icon: String::new(),
     }
 }
 

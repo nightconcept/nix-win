@@ -167,7 +167,8 @@ impl Winget<'_> {
         let scoop = ScoopApps::read(&self.scoop_apps);
         let mut entries = self.windows.read()?;
         entries.retain(|entry| {
-            scoop.are_named_in(&entry.folder) || scoop.are_named_in(&entry.commands)
+            let mut texts = entry.uninstall.iter().chain([&entry.folder, &entry.icon]);
+            texts.any(|text| scoop.are_named_in(text))
         });
         let is_scoops = |package: &Listed| {
             let entry = package.entry();
@@ -198,7 +199,6 @@ mod tests {
 
     use super::*;
     use crate::testing::{Fake, Lists, exit, listed, ok};
-    use crate::winget::Entry;
 
     const DETAILS: &str = "\r   - \r(1/6) AutoHotkey (user) [AutoHotkey.AutoHotkey]\r\n\
         Version: 2.0.35\r\n\
@@ -215,7 +215,7 @@ mod tests {
         Lokale ID: ARP\\User\\X64\\Two\r\n\
         (6/6) Two [A.Two]\r\n\
         Lokale ID: ARP\\Machine\\X64\\Two_Old\r\n";
-    /// Each with its folder and its command.
+    /// Each with its folder and its uninstall command or icon.
     const ENTRIES: [(&str, &str, &str); 5] = [
         (r"ARP\User\X64\AutoHotkey", r"C:\AutoHotkey", ""),
         (
@@ -262,9 +262,13 @@ mod tests {
                 _ => ok(details),
             });
             let windows = Lists::new(move || {
-                let entry = |(id, folder, commands): (&str, &str, &str)| Entry {
-                    commands: commands.into(),
-                    ..listed(id, "", folder)
+                let entry = |(id, folder, text): (&str, &str, &str)| {
+                    let mut entry = listed(id, "", folder);
+                    match text.ends_with(",0") {
+                        true => entry.icon = text.into(),
+                        false => entry.uninstall = vec![text.into()],
+                    }
+                    entry
                 };
                 anyhow::ensure!(can_read, "access denied");
                 Ok(ENTRIES.map(entry).into())

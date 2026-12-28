@@ -263,7 +263,7 @@ impl Runner for Pc {
             }
             "powershell.exe" => answer(
                 0,
-                "ARP\\User\\X64\\App\tApp\tC:\\App\t\nMSIX\\App_1_x64__a\tApp\t\t\n".into(),
+                "ARP\\User\\X64\\App\tApp\tC:\\App\t\t\t\nMSIX\\App_1_x64__a\tApp\t\t\t\t\n".into(),
             ),
             "winget.exe" if line.starts_with("list") && !self.winget.is_empty() => {
                 answer(0x8A15_0014_u32 as i32, String::new())

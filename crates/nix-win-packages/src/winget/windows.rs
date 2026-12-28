@@ -18,8 +18,9 @@ pub struct Entry {
     pub id: String,
     pub name: String,
     pub folder: String,
-    /// The commands that uninstall it, and its icon.
-    pub commands: String,
+    /// The commands that uninstall it, with and without questions.
+    pub uninstall: Vec<String>,
+    pub icon: String,
 }
 
 /// Reads the lists. Tests replace it.
@@ -37,8 +38,8 @@ pub struct SystemApps<'a> {
 const LISTS: &str = r"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-function Write-App($id, $name, $folder, $commands) {
-    ($id, $name, $folder, $commands | ForEach-Object { ([string]$_) -replace '\s+', ' ' }) -join [char]9
+function Write-App($id, $name, $folder, $uninstall, $quiet, $icon) {
+    ($id, $name, $folder, $uninstall, $quiet, $icon | ForEach-Object { ([string]$_) -replace '\s+', ' ' }) -join [char]9
 }
 $roots = [ordered]@{
     'ARP\Machine\X64' = 'HKLM:\SOFTWARE'; 'ARP\Machine\X86' = 'HKLM:\SOFTWARE\WOW6432Node'
@@ -48,13 +49,15 @@ foreach ($id in $roots.Keys) {
     $list = Join-Path $roots[$id] 'Microsoft\Windows\CurrentVersion\Uninstall'
     if (-not (Test-Path $list)) { continue }
     foreach ($app in Get-ChildItem $list) {
-        $commands = foreach ($name in 'UninstallString', 'QuietUninstallString', 'DisplayIcon') { $app.GetValue($name) }
-        Write-App ($id + '\' + $app.PSChildName) $app.GetValue('DisplayName') $app.GetValue('InstallLocation') ($commands -join ' ')
+        $values = foreach ($name in 'DisplayName', 'InstallLocation', 'UninstallString', 'QuietUninstallString', 'DisplayIcon') {
+            [string]$app.GetValue($name)
+        }
+        Write-App ($id + '\' + $app.PSChildName) @values
     }
 }
 $packages = [Windows.Management.Deployment.PackageManager, Windows.Management.Deployment, ContentType = WindowsRuntime]::new()
 foreach ($package in $packages.FindPackagesForUser('')) {
-    Write-App ('MSIX\' + $package.Id.FullName) $package.Id.Name '' ''
+    Write-App ('MSIX\' + $package.Id.FullName) $package.Id.Name
 }";
 
 impl WindowsApps for SystemApps<'_> {
@@ -75,7 +78,8 @@ fn parse(text: &str) -> Result<Vec<Entry>> {
             id: id?,
             name: parts.next()?,
             folder: parts.next()?,
-            commands: parts.next()?,
+            uninstall: [parts.next()?, parts.next()?].into(),
+            icon: parts.next()?,
         })
     };
     let entries = lines.map(|line| {
@@ -226,18 +230,18 @@ mod tests {
             let runner = Fake::new(move |_| exit(code, text));
             SystemApps { runner: &runner }.read()
         };
-        let whole =
-            "ARP\\User\\X64\\One\tOne\tC:\\One\tC:\\One\\x.exe \r\nMSIX\\A_1_x64__b\tA\t\t\r\n";
+        let whole = "ARP\\User\\X64\\One\tOne\tC:\\One\tC:\\One\\x.exe /S \t\tx.ico\r\nMSIX\\A_1_x64__b\tA\t\t\t\t\r\n";
         let entries = read(0, whole).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].commands, "C:\\One\\x.exe");
+        assert_eq!(entries[0].uninstall, ["C:\\One\\x.exe /S", ""]);
+        assert_eq!(entries[0].icon, "x.ico");
         assert_eq!(entries[1].id, "msix\\a_b");
         assert!(read(1, whole).is_err());
         for text in [
             "",
-            "ARP\\User\\X64\\One\tOne\t\t\n",
-            "MSIX\\A_1_x64__b\tA\t\t\n",
-            "ARP\\User\\X64\\One\tOne\nMSIX\\A_1_x64__b\tA\t\t\n",
+            "ARP\\User\\X64\\One\tOne\t\t\t\t\n",
+            "MSIX\\A_1_x64__b\tA\t\t\t\t\n",
+            "ARP\\User\\X64\\One\tOne\nMSIX\\A_1_x64__b\tA\t\t\t\t\n",
         ] {
             assert!(read(0, text).is_err(), "{text}");
         }
