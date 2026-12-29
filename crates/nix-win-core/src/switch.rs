@@ -685,8 +685,8 @@ impl Engine<'_> {
         {
             let line = Line {
                 text: format!(
-                    "{program} isn't there; unless an app of the config brings it, folders open in \
-                     what opened them before nix-win"
+                    "{program} isn't there; unless an app of the config brings it, folders don't \
+                     open in it"
                 ),
                 option: option.to_string(),
                 admin: false,

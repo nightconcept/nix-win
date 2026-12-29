@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use nix_win_system::elevate::{self, Operation};
-use nix_win_system::{Comparison, Pc, Pin, Setting, Taskbar};
+use nix_win_system::{Comparison, FileManager, Pc, Pin, Setting, Taskbar};
 use serde_json::{Value, json};
 
 const CV: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion";
@@ -323,6 +323,17 @@ fn this_pc_already_has_what_yuki_applied() {
         println!("differs: {target}: {how}");
     }
     assert!(unreadable.is_empty(), "{unreadable:#?}");
+}
+
+#[test]
+#[ignore = "reads the settings of this PC; run it with `just smoke`"]
+fn folders_of_this_pc_open_in_a_program_that_is_there() {
+    let manager = FileManager {
+        program: "C:\\nix-win-none.exe".into(),
+    };
+    let pc = Pc::live().unwrap();
+    assert!(!manager.opens_nothing(&pc).unwrap());
+    assert!(manager.missing_program(&pc).unwrap().is_some());
 }
 
 #[test]
