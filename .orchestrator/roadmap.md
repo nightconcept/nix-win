@@ -8,9 +8,6 @@ _None._
 
 ## Up Next
 
-- **apps-in-switch**: Connect the app lists (Scoop, winget, Store, npm) to `switch`, rollback, restore, status and the dry run, through the `Apps` trait.
-  - merge: allowed
-  - needs: system, packages
 - **home-desktop**: Scoop name map, VS Code extensions, startup entries (HKLM ones too), folder handler, taskbar pins, shortcuts, Explorer restart.
   - merge: allowed
   - needs: system, home-programs, apps-in-switch
