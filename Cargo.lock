@@ -570,6 +570,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "md-5",
+ "nix-win-system",
  "serde",
  "serde_json",
  "sha1",

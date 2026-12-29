@@ -1,6 +1,6 @@
 //! Programs that nix-win waits for, and that must not go on changing the PC without it.
 
-use std::io::Result;
+use std::io::{Result, Write};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
@@ -17,13 +17,31 @@ use crate::win::Handle;
 /// Run a program that Windows ends when this process ends, however that happens. What the program
 /// itself starts goes on.
 pub fn output_with_us(command: &mut Command) -> Result<Output> {
-    let child = command
-        .stdin(Stdio::null())
+    output_of(command, None)
+}
+
+/// [`output_with_us`], for a program that reads `input`.
+pub fn output_with_us_for(command: &mut Command, input: &str) -> Result<Output> {
+    output_of(command, Some(input))
+}
+
+fn output_of(command: &mut Command, input: Option<&str>) -> Result<Output> {
+    let mut child = command
+        .stdin(input.map_or_else(Stdio::null, |_| Stdio::piped()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let _job = end_with_us(&child);
-    child.wait_with_output()
+    let Some((mut stdin, text)) = child.stdin.take().zip(input) else {
+        return child.wait_with_output();
+    };
+    // Written from a thread: a child that fills its output pipe stops reading its input.
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(text.as_bytes()));
+        let output = child.wait_with_output()?;
+        writer.join().expect("the stdin writer does not panic")?;
+        Ok(output)
+    })
 }
 
 /// [`output_with_us`], for a program that already has a place for its output.

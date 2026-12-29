@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+nix-win-system.workspace = true
 anyhow.workspace = true
 md-5.workspace = true
 serde.workspace = true

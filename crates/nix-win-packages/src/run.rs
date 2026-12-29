@@ -1,8 +1,9 @@
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use nix_win_system::{output_with_us, output_with_us_for};
 
 use crate::redact;
 
@@ -126,16 +127,14 @@ pub trait Runner {
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
 }
 
-/// Runs commands for real, with no window input and all output captured.
+/// Runs commands for real, with no window input and all output captured. Windows ends them together with
+/// this process; what they start themselves goes on.
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
         let mut command = Command::new(&cmd.program);
-        command
-            .args(&cmd.args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(&cmd.args);
         for (name, value) in &cmd.env {
             match value {
                 Some(value) => command.env(name, value),
@@ -143,17 +142,8 @@ impl Runner for SystemRunner {
             };
         }
         let output = match &cmd.stdin {
-            None => command.stdin(Stdio::null()).output()?,
-            Some(text) => {
-                let mut child = command.stdin(Stdio::piped()).spawn()?;
-                let mut stdin = child.stdin.take().expect("stdin was piped");
-                let text = text.clone();
-                // Written from a thread: a child that fills its output pipe stops reading its input.
-                let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
-                let output = child.wait_with_output()?;
-                writer.join().expect("the stdin writer does not panic")?;
-                output
-            }
+            None => output_with_us(&mut command)?,
+            Some(text) => output_with_us_for(&mut command, text)?,
         };
         Ok(Output {
             code: output.status.code().unwrap_or(-1),

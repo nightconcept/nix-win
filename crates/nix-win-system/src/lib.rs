@@ -48,7 +48,7 @@ pub mod pc;
 pub mod testing;
 
 pub use app::{Apps, DeprovisionApp, LiveApps, RemoveApp};
-pub use child::output_with_us;
+pub use child::{output_with_us, output_with_us_for};
 pub use environment::{Announcer, LiveAnnouncer, MachinePathEntry, MachineVariable, PathState};
 pub use explorer::{Explorer, LiveExplorer, NoExplorer, Restart, Shell, restart_explorer};
 pub use feature::{Features, LiveFeatures, OptionalFeature};
