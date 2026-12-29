@@ -335,12 +335,12 @@ impl Pc {
         };
         pc.write("scoop/apps/scoop/current/bin/scoop.ps1", "");
         for (name, version) in installed {
-            let folder = format!("scoop/apps/{name}/current");
-            pc.write(&format!("{folder}/scoop-install.json"), "{}");
+            // As an older Scoop names them.
             let manifest = json!({ "version": version }).to_string();
             for version in [version, "current"] {
-                let file = format!("scoop/apps/{name}/{version}/manifest.json");
-                pc.write(&file, &manifest);
+                let folder = format!("scoop/apps/{name}/{version}");
+                pc.write(&format!("{folder}/install.json"), "{}");
+                pc.write(&format!("{folder}/manifest.json"), &manifest);
             }
         }
         for name in ["one", "nodejs", "nodejs24"] {
@@ -688,13 +688,16 @@ fn a_dry_run_reports_what_a_stopped_run_left_and_apply_undoes_it() {
 
 #[test]
 fn an_older_version_does_not_tell_what_a_damaged_app_needs() {
-    let pc = Pc::new(&[("one", "2.0"), ("old", "1.0"), ("theirs", "1.0")]);
-    pc.write("scoop/apps/one/current/manifest.json", "{");
-    let changes = pc.compare(&pc.scoop("zap", &["main/one"]), Goal::Switch);
-    let lines = changes.lines().join("\n");
-    assert!(!lines.contains("uninstall"), "{lines}");
-    let told = problems(&changes).join("\n");
-    assert!(told.contains("unknown what one needs"), "{told}");
+    // With the record of a newer Scoop, `manifest.json` is a file of the app itself.
+    for (file, text) in [("manifest.json", "{"), ("scoop-install.json", "{}")] {
+        let pc = Pc::new(&[("one", "2.0"), ("old", "1.0"), ("theirs", "1.0")]);
+        pc.write(&format!("scoop/apps/one/current/{file}"), text);
+        let changes = pc.compare(&pc.scoop("zap", &["main/one"]), Goal::Switch);
+        let lines = changes.lines().join("\n");
+        assert!(!lines.contains("uninstall"), "{lines}");
+        let told = problems(&changes).join("\n");
+        assert!(told.contains("unknown what one needs"), "{told}");
+    }
 }
 
 /// What a trial says it doesn't change, once it was told to do everything.

@@ -342,6 +342,8 @@ their entries into a plan.
   before each removal: an app that another one needs by then stays with its data and is named, also when that can't be read.
   What counts is the version that is linked. An older one tells what an app needs only when nothing is linked, or when the
   plan found an unfinished update there and it still is one. An install that never ended needs nothing.
+  A `manifest.json` counts as Scoop's only beside an `install.json` and without a `scoop-install.json`, as an older Scoop
+  left them. Else it is a file of the app itself.
 - **Only what was listed goes.** An app that is to go and is found only during the run stays and is named, and the next
   switch lists and removes it. That is so for cleanup, `winget.absent` and a rollback, when npm comes with the switch, when
   winget's terms are accepted in it, or when an app came since the list. Declared apps that are found late are installed and

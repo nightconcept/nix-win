@@ -276,9 +276,14 @@ impl Manifest {
     /// The one Scoop keeps in the folder of an installed version.
     pub(super) fn installed(folder: &Path) -> Option<Self> {
         let read = |file| std::fs::read(folder.join(file));
-        // The other name is from an older Scoop, or a file of the app itself.
+        // The other name is from an older Scoop, or a file of the app itself. That Scoop wrote its install
+        // record beside it, also under the older name.
+        let is_there = |file| folder.join(file).try_exists().unwrap_or(true);
+        let is_older = || is_there("install.json") && !is_there("scoop-install.json");
         let bytes = match read("scoop-manifest.json") {
-            Err(error) if error.kind() == ErrorKind::NotFound => read("manifest.json"),
+            Err(error) if error.kind() == ErrorKind::NotFound && is_older() => {
+                read("manifest.json")
+            }
             found => found,
         };
         Self::parse(&bytes.ok()?)

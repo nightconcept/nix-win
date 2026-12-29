@@ -994,8 +994,14 @@ mod tests {
         let own = ("current/manifest.json", r#"{"version":"1"}"#);
         let some = ("current/app.exe", "");
         let record = ("current/scoop-install.json", "{}");
+        let old_record = ("current/install.json", "{}");
         for (seen, now, goes) in [
-            (Whole, &[damaged, record][..], false),
+            (Whole, &[own, old_record][..], true),
+            (Whole, &[own, record], false),
+            (Whole, &[own, old_record, record], false),
+            (Whole, &[own], false),
+            (Missing, &[own, record], false),
+            (Whole, &[damaged, record], false),
             // A file of the app itself that has the name from an older Scoop.
             (Whole, &[damaged, own, record], false),
             (Whole, &[record], false),
@@ -1037,9 +1043,11 @@ mod tests {
             let put = {
                 let now = now.to_vec();
                 move || {
-                    for (file, text) in
-                        [&[("2.0/manifest.json", r#"{"version":"2.0"}"#)], &now[..]].concat()
-                    {
+                    let older = [
+                        ("2.0/manifest.json", r#"{"version":"2.0"}"#),
+                        ("2.0/install.json", "{}"),
+                    ];
+                    for (file, text) in [&older, &now[..]].concat() {
                         let file = folder.join(file);
                         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                         std::fs::write(file, text).unwrap();
