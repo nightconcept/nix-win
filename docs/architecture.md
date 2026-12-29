@@ -364,9 +364,9 @@ their entries into a plan.
 - **Each npm runs with its own Node first in the Path,** whatever the terminal has there, because the install scripts of a
   package run the first `node` in it. npm 12 blocks those scripts unless the user's npm settings allow them (`allow-scripts`),
   and then says that the install worked. nix-win doesn't change that setting: it names the app as a problem once, with the
-  command that runs the scripts for that global folder, in PowerShell or cmd. It asks for a new terminal, since the scripts need Node in the
-  Path. The app counts as installed, so the next run doesn't repeat it. The names of the packages come from npm's own line
-  below its warning; if they can't be read, the problem says so.
+  command that runs the scripts for that global folder, in PowerShell or cmd. It asks for a new terminal, since the scripts
+  need Node in the Path. The app counts as installed, so the next run doesn't repeat it. The names of the packages come from
+  npm's own line below its warning; if they can't be read, the problem says so.
 - **A failure** doesn't stop the other apps or the settings. The switch ends as partial and names the app, and the next one
   tries again. Until a run did all that a generation asks of the apps, `State::apps_since` keeps the records from before it
   for the next rollback, so an app that couldn't be uninstalled isn't forgotten.
