@@ -504,7 +504,8 @@ impl AppRecord {
         } in all.into_values()
         {
             if matches!(first, Fate::Removed | Fate::MaybeRemoved) {
-                if last == Fate::Removed {
+                // A later install of it can have failed.
+                if matches!(last, Fate::Removed | Fate::Absent) {
                     since.gone.push(name.clone());
                 }
                 continue;
@@ -628,6 +629,7 @@ mod tests {
                 ("unread", Added),
                 ("failed", Added),
                 ("lost", Absent),
+                ("gone", Absent),
                 ("was-there-too", Removed),
             ]),
             record(&[("more", Added), ("beside", AddedBeside)]),
