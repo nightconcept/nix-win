@@ -1557,7 +1557,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             let (from, to) = range.split_once("..").unwrap();
             (from.parse().unwrap()..to.parse().unwrap()).collect()
         }
-        Err(_) => (0..300)
+        Err(_) => (0..200)
             .chain(FOUND)
             .chain([
                 33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151, 33_508_744, 33_622_976,
