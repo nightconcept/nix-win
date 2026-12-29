@@ -161,6 +161,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
     how to keep it: copy it to another place, switch with `--force`, and put it back. That `--force` deletes the file or
     puts back what was there before. nova-nix first sets the edited one aside and says where, and from then on it holds
     nothing at that path, so what is put back there stays.
+  - **An edit that the config then asks for** is nix-win's from that switch on. The original stays the first one, so an undo
+    puts back what was there before nix-win, and not the edit. When the config asks for the same as before, what someone
+    added to it that no setting names, such as a hotkey of a shortcut, stays theirs: an undo leaves that shortcut and names it.
 - **Edits of what nova-nix set.** nova-nix refuses all of its part for one edit, with exit code 0 in a dry run, and its
   `--force` would replace files too. So win-rebuild reads the refused items from the dry run and what they were last
   from nova-nix's record, `%LOCALAPPDATA%\nova-nix\pc\state.json`. It writes that back (`core/src/nova/edits.rs`), and
@@ -223,8 +226,6 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **An edit of what nix-win set back itself.** When a config asks for just what was there before nix-win, nix-win has
   nothing there any more, whatever it wrote before. What someone then makes of it is replaced like anything else that
   nix-win never wrote, and an undo brings it back. Not so for a file or a shortcut, which stops the switch.
-- **A file that was edited and edited back,** with a switch in between whose config asked for the edit: the record still
-  has what nix-win wrote first, so a later config replaces that without a word. Nothing is lost but what nix-win wrote.
 - **A feature that waits for a restart of Windows** to go off may read as absent until then. A `restore` before that restart
   leaves it off and says so.
 - **A kill while nova-nix works,** in the moment between its write and win-rebuild's, leaves the original at a value that the

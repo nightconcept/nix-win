@@ -681,7 +681,8 @@ struct Written {
     before: Option<String>,
     left: Option<String>,
     by: usize,
-    // Turned off and on again, a startup entry may have one more value than before.
+    // Turned off and on again, a startup entry may have one more value than before. What someone
+    // else left there may also stay.
     returned: bool,
 }
 
@@ -771,10 +772,20 @@ fn undoing_never_touches_the_changes_of_others_and_brings_back_everything_else()
                 );
             }
             for (target, setting) in wanted {
-                let mut record = kept.remove(&target).and_then(|(_, record)| record);
+                let last = kept.remove(&target);
+                let is_new = last.as_ref().is_some_and(|(last, _)| *last != setting);
+                let mut record = last.and_then(|(_, record)| record);
                 let before = atoms(&fake);
                 let done = try_switch(&pc, &setting, &mut record);
                 let after = atoms(&fake);
+                // An edit is nix-win's once another setting asks for just that. Whether it did is
+                // for the test of each kind.
+                for (name, ours) in written.iter_mut().filter(|(_, ours)| ours.by == target) {
+                    if is_new && done.is_ok() && ours.left.as_ref() != after.get(name) {
+                        ours.left = after.get(name).cloned();
+                        ours.returned = true;
+                    }
+                }
                 steps.push(format!("apply {setting:?} {done:?}"));
                 for name in changed(&before, &after) {
                     let left = after.get(&name).cloned();

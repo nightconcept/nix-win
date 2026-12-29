@@ -1000,16 +1000,72 @@ fn a_file_that_a_restore_put_back_but_could_not_read_again_is_no_edit() {
 #[test]
 fn a_file_that_someone_changed_to_what_the_config_asks_for_is_in_nobodys_way() {
     let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
-    let bench = bench();
-    let pc = bench.fake.pc();
-    pc.files.write(LINK.as_ref(), b"a").unwrap();
-    bench.switch(&bench.plan("1", vec![file("YQ==")]));
-    pc.files.write(LINK.as_ref(), b"bb").unwrap();
-    let next = bench.plan("2", vec![file("YmI=")]);
-    assert_eq!(bench.switch(&next).problems, [""; 0]);
-    // What nix-win found it as now is what counts from here on.
-    pc.files.write(LINK.as_ref(), b"a").unwrap();
-    assert!(bench.try_switch(&next, Target::Config, false).is_err());
+    for before in [b"a", b"b"] {
+        let bench = bench();
+        let pc = bench.fake.pc();
+        pc.files.write(LINK.as_ref(), before).unwrap();
+        bench.switch(&bench.plan("1", vec![file("YQ==")]));
+        pc.files.write(LINK.as_ref(), b"bb").unwrap();
+        let next = bench.plan("2", vec![file("YmI=")]);
+        assert_eq!(bench.switch(&next).problems, [""; 0]);
+        // What nix-win found it as now is what counts from here on.
+        pc.files.write(LINK.as_ref(), b"a").unwrap();
+        assert!(bench.try_switch(&next, Target::Config, false).is_err());
+    }
+}
+
+// What the first config asks for, and what someone makes of it before the second asks for just that.
+fn taken_over_by_the_config() -> Vec<[Setting; 2]> {
+    let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
+    let shortcut = |target: &str| {
+        let target = format!("C:\\{target}.exe");
+        setting(
+            "shortcut",
+            json!({ "path": LINK, "link": { "target": target } }),
+        )
+    };
+    let variable = |value: &str| setting("machineVariable", json!({ "name": "X", "value": value }));
+    let service = |start: &str| setting("service", json!({ "name": "a", "startupType": start }));
+    vec![
+        [file("YQ=="), file("YmI=")],
+        [shortcut("x"), shortcut("y")],
+        [
+            registry(MACHINE, "V", json!("ours")),
+            registry(MACHINE, "V", json!("mine")),
+        ],
+        [variable("ours"), variable("mine")],
+        [service("disabled"), service("automatic")],
+        [start(Some("a.exe")), start(Some("b.exe"))],
+        [task(Some("a.exe")), task(Some("b.exe"))],
+        [manager("arke"), manager("other")],
+        [binary("A", "01"), binary("A", "02")],
+    ]
+}
+
+#[test]
+fn an_edit_that_the_config_took_over_goes_back_to_what_was_there_before_nix_win() {
+    for [ours, mine] in taken_over_by_the_config() {
+        for is_dropped in [false, true] {
+            let case = format!("{}, dropped {is_dropped}", ours.target());
+            let bench = before_nix_win();
+            let pc = bench.fake.pc();
+            pc.files.write(LINK.as_ref(), b"original").unwrap();
+            let first = seen_of(&pc, &ours);
+            bench.switch(&bench.plan("1", vec![ours.clone()]));
+            // The user writes it.
+            let mut record = mine.record(&pc, None).unwrap();
+            mine.apply(&pc, &mut record).unwrap();
+            let second = bench.plan("2", vec![mine.clone()]);
+            assert_eq!(bench.switch(&second).problems, [""; 0], "{case}");
+            let done = if is_dropped {
+                bench.switch(&bench.plan("3", vec![registry(MACHINE, "Z", json!(1))]))
+            } else {
+                bench.restore()
+            };
+            assert_eq!((done.problems.len(), done.left.len()), (0, 0), "{case}");
+            assert_eq!(seen_of(&pc, &ours), first, "{case}");
+        }
+    }
 }
 
 #[test]

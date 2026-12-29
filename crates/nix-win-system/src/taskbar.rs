@@ -865,6 +865,9 @@ impl Kind for Taskbar {
         })
     }
 
+    // An edit here is a pin that the user made, and no config asks for that.
+    fn take_over(&self, _: &TaskbarState, _: &mut Record<TaskbarState>) {}
+
     fn plan_undo(&self, live: &TaskbarState, record: &Record<TaskbarState>) -> Undo {
         // The user's pins may start what nix-win keeps in its folder.
         match live.plan_pins(record) {
