@@ -48,11 +48,17 @@ for nix-win. The lines below that name each one and say why it stays. Where the 
 reason and run `win-rebuild restore` again. Changes stay however often you run it. To give those up:
 
 1. Copy each file in that list that you want to keep to another place, and write down the values.
-2. Let nova-nix put back what was there before. The folder has the version of nova-nix in it; take the highest:
+2. Look at what nova-nix would put back. The folder has the version of nova-nix in it; take the highest, or that of your
+   `win-rebuild` if you went back to an older one:
 
    ```powershell
    $nova = "$env:LOCALAPPDATA\nix-win\nova-nix\<version>\nova-nix-windows-x64\bin\nova-nix.exe"
-   & $nova pc remove --force --dry-run   # lists what it would do
+   & $nova pc remove --force --dry-run
+   ```
+
+   This is all that nova-nix has set for you, also what you set with a `nova-nix pc` command of your own. If the list is right:
+
+   ```powershell
    & $nova pc remove --force
    ```
 
