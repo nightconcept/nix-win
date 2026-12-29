@@ -14,7 +14,7 @@ pub fn opens_folders(pc: &Pc) -> [Option<String>; 3] {
     let get = |key: &str, name: &str| {
         let key = Key::parse(&format!("{CLASSES}\\{key}")).unwrap();
         let value = pc.registry.get(&key, name).unwrap();
-        value.map(|value: RawValue| value.as_text().unwrap())
+        value.map(|value: RawValue| value.as_text().unwrap_or(value.to_string()))
     };
     let win_e = "CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow\\command";
     [
@@ -27,9 +27,13 @@ pub fn opens_folders(pc: &Pc) -> [Option<String>; 3] {
             None => return Some("explorer".into()),
             Some("") => get(key, "")?,
             Some(ARKE) => get(&format!("CLSID\\{ARKE}\\LocalServer32"), "")?,
-            Some(other) => panic!("no such class: {other}"),
+            Some(other) => return Some(other.into()),
         };
-        let program = command.split('"').nth(1).unwrap().to_string();
+        // What a test wrote there as someone else has no quotes.
+        let Some(program) = command.split('"').nth(1) else {
+            return Some(command);
+        };
+        let program = program.to_string();
         let is_there = pc.files.is_file(program.as_ref()).unwrap();
         is_there.then_some(program)
     })

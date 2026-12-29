@@ -7,6 +7,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nix_win_system::FoundTask;
+use nix_win_system::testing::opens_folders;
 
 use super::apps_story::{AppsStory, Ran};
 use super::*;
@@ -179,6 +180,8 @@ fn a_comer(random: &mut Random, number: usize) -> Setting {
     }
 }
 
+const PROGRAMS: [&str; 2] = ["C:\\arke.exe", "C:\\other.exe"];
+
 /// The number in `come_or_go` of what happens to the startup entry of another program.
 const LATE: usize = 100;
 
@@ -299,7 +302,7 @@ fn random_pc(random: &mut Random) -> Bench {
     fake.world().hibernate = random.chance();
     fake.world().shell.taskbar_process = u32::from(random.below(4) > 0);
     let pc = fake.pc();
-    for program in ["C:\\arke.exe", "C:\\other.exe"] {
+    for program in PROGRAMS {
         pc.files.write(program.as_ref(), b"").unwrap();
     }
     put(&pc, ENVIRONMENT, "Path", "C:\\Windows");
@@ -495,9 +498,27 @@ struct Doubted {
     wanted: Option<Was>,
 }
 
+/// What nix-win has to be able to give back of the pins, whatever became of them since.
+#[derive(Debug)]
+struct FirstPins {
+    /// The pins from before an Explorer read a layout of nix-win.
+    all: BTreeSet<Vec<String>>,
+    /// The mark of the layout that Explorer had read by then.
+    mark: Option<RawValue>,
+    /// How many copies of pins there were.
+    copies: usize,
+}
+
+fn mark_of_the_pins(pc: &Pc) -> Option<RawValue> {
+    let key = Key::parse(TASKBAND).unwrap();
+    pc.registry.get(&key, "LayoutXMLLastModified").unwrap()
+}
+
 /// Who left each thing on the PC as it is.
 #[derive(Debug, Default)]
 struct Truth {
+    /// `None` while nix-win has nothing to do with them.
+    first_pins: Option<FirstPins>,
     last: Atoms,
     /// What nix-win has, with what was there before it. More than one when it was told to replace
     /// what may have been an edit of its own.
@@ -689,6 +710,7 @@ impl Truth {
     fn others_work(&mut self, fake: &FakePc, what: &str, by_hand: bool, work: impl FnOnce()) {
         self.nix_win_worked(fake);
         work();
+        self.look_at_the_pins(fake);
         let now = atoms(fake);
         for (name, was, is) in changed(&self.last, &now) {
             self.steps.push(format!("{what}: {name} is {is:?}"));
@@ -754,6 +776,15 @@ impl Truth {
         self.last = now;
     }
 
+    fn look_at_the_pins(&mut self, fake: &FakePc) {
+        let pc = fake.pc();
+        if let Some(first) = &mut self.first_pins
+            && first.mark == mark_of_the_pins(&pc)
+        {
+            first.all.insert(pins_of(&pc));
+        }
+    }
+
     fn asks(&mut self, wanted: &Wanted) {
         self.asked = asked(wanted);
         let settings = wanted.settings.iter();
@@ -809,6 +840,8 @@ struct Story<'a> {
     apps: Option<AppsStory>,
     /// How many runs got as far as the apps.
     runs_of_apps: usize,
+    /// In the seeds where the programs of the file managers go and come back.
+    programs: Option<Random>,
 }
 
 impl Story<'_> {
@@ -954,6 +987,83 @@ impl Story<'_> {
             let mut truth = self.truth.borrow_mut();
             truth.unseen = self.bench.unseen.get();
             truth.changes_by_itself(&fake, what, self.edits);
+        }
+    }
+
+    // The pins from before nix-win are there, or in a copy, once its record of them is gone.
+    fn assert_the_first_pins_are_known(&self) {
+        let state = self.bench.state();
+        if state.settings.iter().any(|kept| is_taskbar(&kept.setting)) {
+            return;
+        }
+        let pc = self.bench.fake.pc();
+        let folders = self.bench.folders.borrow();
+        let first = FirstPins {
+            all: BTreeSet::from([pins_of(&pc)]),
+            mark: mark_of_the_pins(&pc),
+            copies: folders.len(),
+        };
+        let Some(first) = self.truth.borrow_mut().first_pins.replace(first) else {
+            return;
+        };
+        let copied = folders[first.copies..].iter().map(|files| {
+            let links = files.keys();
+            let links = links.filter_map(|path| path.strip_prefix("User Pinned\\TaskBar").ok());
+            links.map(|link| link.display().to_string()).collect()
+        });
+        let copied: Vec<BTreeSet<String>> = copied.collect();
+        let has_copy = |pins: &Vec<String>| {
+            let links = pins.iter();
+            let links = links.map(|pin| format!("{}.lnk", pin.replace(['\\', ':'], "_")));
+            let links = links.collect();
+            pins.is_empty() || copied.contains(&links)
+        };
+        let is_known = first.all.contains(&pins_of(&pc)) || first.all.iter().any(has_copy);
+        assert!(
+            is_known,
+            "the pins from before are lost: {first:?}, copies {copied:?}\n{self}"
+        );
+    }
+
+    fn assert_folders_open(&self) {
+        let ways = opens_folders(&self.bench.fake.pc());
+        let is_open = ways.iter().all(Option::is_some);
+        assert!(is_open, "folders open in {ways:?}\n{self}");
+    }
+
+    fn programs_come_and_go(&mut self) {
+        let Some(random) = &mut self.programs else {
+            return;
+        };
+        let are_there = PROGRAMS.map(|_| random.chance());
+        let (goes, with_an_app) = (*random.pick(&PROGRAMS), random.chance());
+        for (program, is_there) in PROGRAMS.into_iter().zip(are_there) {
+            self.program_is(program, is_there);
+        }
+        if with_an_app && self.bench.meanwhile.0.borrow().is_none() {
+            self.note(format!("then {goes} goes with its app"));
+            let (truth, fake) = (self.truth.clone(), self.bench.fake.of_windows());
+            self.during(Moment::Apps, move || {
+                let mut truth = truth.borrow_mut();
+                truth.others_work(&fake, "an app", false, || {
+                    fake.pc().files.remove(goes.as_ref()).unwrap()
+                });
+            });
+        }
+    }
+
+    fn program_is(&mut self, program: &str, is_there: bool) {
+        self.others_work("an app", false, |pc| match is_there {
+            true => pc.files.write(program.as_ref(), b"").unwrap(),
+            false => pc.files.remove(program.as_ref()).unwrap(),
+        });
+    }
+
+    fn programs_are_back(&mut self) {
+        if self.programs.is_some() {
+            for program in PROGRAMS {
+                self.program_is(program, true);
+            }
         }
     }
 
@@ -1239,6 +1349,15 @@ impl Story<'_> {
         self.note(format!("{what}: {done:#?}"));
         self.the_apps_ran(done);
         self.assert_no_edit_is_made_up(done);
+        self.assert_the_first_pins_are_known();
+        // Unless something that nix-win tried was refused, which it names.
+        let is_through = done.as_ref().is_ok_and(|done| {
+            let mut problems = done.problems.iter();
+            !problems.any(|why| why.contains("refused") || why.contains("failed"))
+        });
+        if is_through {
+            self.assert_folders_open();
+        }
         let mut truth = self.truth.borrow_mut();
         truth.unseen = self.bench.unseen.get();
         truth.nix_win_worked(&self.bench.fake);
@@ -1756,7 +1875,9 @@ fn run_seed(seed: u64) {
         desktop,
         apps,
         runs_of_apps: 0,
+        programs: (seed / 5 % 2 == 1 && !is_known && !is_calm).then(|| Random::new(seed ^ 0xa23e)),
     };
+    story.assert_the_first_pins_are_known();
     // Half of them have nobody else, to see that none of nix-win's own work looks like it.
     let others = random.chance() && !is_calm;
 
@@ -1769,6 +1890,7 @@ fn run_seed(seed: u64) {
         if others {
             story.others_edit(random);
         }
+        story.programs_come_and_go();
         let force = random.below(4) == 0 && !is_calm;
         let how = [
             Pretend::Agree,
@@ -1837,6 +1959,7 @@ fn run_seed(seed: u64) {
     }
 
     bench.administrator.how.set(Pretend::Agree);
+    story.programs_are_back();
     for at in [generations.len() - 1, random.below(generations.len())] {
         story.time_passes(random);
         if others {
@@ -1863,6 +1986,7 @@ fn run_seed(seed: u64) {
         story.others_edit(random);
     }
     bench.fake.world().shell.folder_windows = 0;
+    story.programs_come_and_go();
 
     story.truth.borrow_mut().begin(&bench.fake);
     story.the_apps_begin(wanted, Ran::Restore);
