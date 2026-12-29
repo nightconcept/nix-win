@@ -35,14 +35,8 @@ foreach ($private in $profileFolder, $cargo, $rustup, $repo) {
     if ($text.Contains($private, 'OrdinalIgnoreCase')) { throw "win-rebuild.exe has the path $private in it." }
 }
 
-# The same pin that win-rebuild has.
-$nova = Get-Content -Raw crates/nix-win-core/src/nova.rs
-$pin = @{}
-foreach ($name in 'VERSION', 'URL', 'SHA256') {
-    if ($nova -notmatch "const ${name}: &str =\s*`"([^`"]+)`"") { throw "nova.rs has no $name." }
-    $pin[$name] = $Matches[1]
-}
-$zip = Join-Path $folder "nova-nix-$($pin.VERSION)-windows-x64.zip"
+$pin = & "$PSScriptRoot/nova-nix-pin.ps1"
+$zip = Join-Path $folder $pin.Zip
 Invoke-WebRequest $pin.URL -OutFile $zip
 $found = (Get-FileHash $zip).Hash.ToLower()
 if ($found -ne $pin.SHA256) { throw "The nova-nix download isn't the pinned one: $found, not $($pin.SHA256)." }

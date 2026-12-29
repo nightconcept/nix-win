@@ -17,14 +17,22 @@ $ErrorActionPreference = 'Stop'
 $releases = "$Server/api/v1/repos/$Repository/releases"
 $headers = @{ Authorization = "token $env:FORGE_TOKEN" }
 
-$files = Get-ChildItem $Folder -File | Sort-Object Name
-$sums = @{}
-foreach ($line in Get-Content (Join-Path $Folder 'SHA256SUMS')) {
-    $hash, $name = $line -split '  ', 2
-    $sums[$name] = $hash
+function Assert-Complete([string[]]$Names, [string]$Where) {
+    $wrong = Compare-Object $wanted $Names -CaseSensitive | ForEach-Object {
+        "$($_.InputObject) $(if ($_.SideIndicator -eq '<=') { 'is missing' } else { 'is one too many' })"
+    }
+    if ($wrong) { throw "$Where doesn't have exactly the files of a release: $($wrong -join ', ')." }
 }
-foreach ($file in $files | Where-Object Name -NE SHA256SUMS) {
-    if ((Get-FileHash $file).Hash -ne $sums[$file.Name]) { throw "$($file.Name) doesn't have the hash in SHA256SUMS." }
+
+$wanted = 'install.ps1', 'win-rebuild.exe', (& "$PSScriptRoot/nova-nix-pin.ps1").Zip
+$lines = @(Get-Content (Join-Path $Folder 'SHA256SUMS') | ForEach-Object { , ($_ -split '  ', 2) })
+Assert-Complete ($lines | ForEach-Object { $_[-1] }) 'SHA256SUMS'
+$files = Get-ChildItem $Folder -Force | Sort-Object Name
+Assert-Complete ($files.Name -cne 'SHA256SUMS') $Folder
+$sums = @{}
+foreach ($line in $lines) { $sums[$line[1]] = $line[0] }
+foreach ($name in $wanted) {
+    if ((Get-FileHash (Join-Path $Folder $name)).Hash -ne $sums[$name]) { throw "$name doesn't have the hash in SHA256SUMS." }
 }
 
 $page = 1

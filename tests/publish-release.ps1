@@ -1,13 +1,17 @@
-# Tests scripts/publish-release.ps1 against a stand-in for the forge on this PC.
 #requires -Version 7
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path ([IO.Path]::GetTempPath()) "nix-win-publish-$(Get-Random)"
 $null = New-Item -ItemType Directory $folder
+$zip = (& "$PSScriptRoot\..\scripts\nova-nix-pin.ps1").Zip
 [IO.File]::WriteAllText("$folder\win-rebuild.exe", 'program')
 [IO.File]::WriteAllText("$folder\install.ps1", 'script')
-$sums = 'install.ps1', 'win-rebuild.exe' | ForEach-Object { "$((Get-FileHash "$folder\$_").Hash.ToLower())  $_`n" }
-[IO.File]::WriteAllText("$folder\SHA256SUMS", -join $sums)
+[IO.File]::WriteAllText("$folder\$zip", 'nova-nix')
+function Write-Sums([string[]]$Names) {
+    $sums = $Names | ForEach-Object { "$((Get-FileHash "$folder\$_").Hash.ToLower())  $_`n" }
+    [IO.File]::WriteAllText("$folder\SHA256SUMS", -join $sums)
+}
+Write-Sums install.ps1, $zip, win-rebuild.exe
 
 $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $probe.Start()
@@ -70,7 +74,7 @@ try {
     'test: a release is published with every file, and the draft of a failed run goes'
     $said = Publish @($others + @{ id = 3; tag_name = 'v1.0.0'; draft = $true })
     Assert-That ($said -eq '') "it works, not '$said'"
-    Assert-That (($forge.Uploads.Keys | Sort-Object) -join ' ' -eq 'install.ps1 SHA256SUMS win-rebuild.exe') 'every file is uploaded'
+    Assert-That (($forge.Uploads.Keys | Sort-Object) -join ' ' -eq "install.ps1 $zip SHA256SUMS win-rebuild.exe") 'every file is uploaded'
     Assert-That ($forge.Uploads['win-rebuild.exe'] -match "(?m)^program\r?$") 'with its contents'
     Assert-That ($forge.Requests[-1] -eq 'PATCH /7') 'it is published last'
     $mine = @($forge.Releases | Where-Object tag_name -EQ v1.0.0)
@@ -86,6 +90,26 @@ try {
     $said = Publish @() 'POST /7/assets?name=win-rebuild.exe'
     Assert-That ($said -ne '') 'it fails'
     Assert-That ($forge.Releases.Count -eq 0) 'the draft is gone'
+
+    'test: a release without exactly its files is not published'
+    $refused = {
+        param([string]$Says)
+        $said = Publish @()
+        Assert-That ($said -like "*$Says*") "it says '$Says', not '$said'"
+        Assert-That ($forge.Requests.Count -eq 0) 'the forge is not asked'
+    }
+    Write-Sums install.ps1, win-rebuild.exe
+    & $refused "SHA256SUMS doesn't have exactly the files of a release: $zip is missing"
+    Move-Item "$folder\$zip" "$folder.zip"
+    & $refused "$zip is missing"
+    Move-Item "$folder.zip" "$folder\$zip"
+    Write-Sums install.ps1, $zip, win-rebuild.exe
+    Move-Item "$folder\win-rebuild.exe" "$folder.exe"
+    & $refused "$folder doesn't have exactly the files of a release: win-rebuild.exe is missing"
+    Move-Item "$folder.exe" "$folder\win-rebuild.exe"
+    [IO.File]::WriteAllText("$folder\notes.txt", 'mine')
+    & $refused 'notes.txt is one too many'
+    Remove-Item "$folder\notes.txt"
 
     'test: a changed file is not published'
     Add-Content "$folder\win-rebuild.exe" 'more'
