@@ -49,6 +49,10 @@ impl Runner for FakeNpm {
                 let apps: BTreeMap<_, _> = apps.collect();
                 answer(0, json!({ "dependencies": apps }).to_string())
             }
+            ["prefix", ..] => {
+                let folder = cmd.program.parent().unwrap();
+                answer(0, folder.display().to_string())
+            }
             ["view", ..] => answer(0, "\"1.0.0\"".into()),
             [what, "-g", package, ..] => {
                 self.fake.wrote().map_err(std::io::Error::other)?;

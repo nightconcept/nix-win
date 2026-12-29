@@ -15,6 +15,8 @@ pub struct Wanted {
     pub(super) winget: Option<winget::Desired>,
     pub(super) npm: Option<npm::Desired>,
     pub(super) private_hosts: Vec<PrivateHost>,
+    /// The global folders of npm in which nix-win installed what a rollback removes.
+    pub(super) npm_folders: BTreeMap<String, BTreeSet<String>>,
     /// What a rollback can't bring back, since the older generation doesn't declare it.
     pub(super) gone: Vec<(Manager, String)>,
 }
@@ -351,6 +353,7 @@ impl Wanted {
             let desired = self.npm.get_or_insert_default();
             desired.cleanup = npm::Cleanup::None;
             (desired.retired, desired.left) = (since.ours, since.left);
+            self.npm_folders = since.folders;
         }
         self.gone = gone;
         self

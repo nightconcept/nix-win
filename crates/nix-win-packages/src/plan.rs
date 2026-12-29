@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use anyhow::{Result, bail};
@@ -255,14 +256,23 @@ enum Fate {
     New,
     /// Its install changed nothing in Windows' own lists.
     Unchanged,
+    /// Another npm took over, and nix-win installed it there. It is whose it was before.
+    Moved,
 }
 
 /// Which apps one `apply` brought to the PC and which it took away, what they needed included.
 ///
 /// What was only planned is kept apart from what was seen on the PC afterwards.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AppRecord(BTreeMap<Manager, BTreeMap<String, Fate>>);
+#[serde(rename_all = "camelCase")]
+pub struct AppRecord {
+    #[serde(flatten)]
+    apps: BTreeMap<Manager, BTreeMap<String, Fate>>,
+    /// The global folder of npm in which a package came or went. Each Node can have one of its own, so
+    /// the name alone doesn't tell which copy is nix-win's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    npm_folders: BTreeMap<String, String>,
+}
 
 /// The same for every way to write one app.
 fn key(manager: Manager, name: &str) -> String {
@@ -277,18 +287,61 @@ fn key(manager: Manager, name: &str) -> String {
 pub struct Since {
     /// Not on the PC before, and nix-win put them there last.
     pub ours: Vec<String>,
+    /// The global folders of npm that have those of `ours`. One without a folder isn't in here.
+    pub folders: BTreeMap<String, BTreeSet<String>>,
     /// To be left, each with the reason, since it isn't certain that nix-win put them there.
     pub left: BTreeMap<String, String>,
     /// On the PC before, and nix-win took them away last.
     pub gone: Vec<String>,
 }
 
+/// What the records said so far about one app.
+struct Seen<'a> {
+    name: &'a String,
+    first: Fate,
+    last: Fate,
+    /// The last of each global folder of npm. Without a folder for any other manager.
+    copies: BTreeMap<Option<&'a str>, Fate>,
+}
+
+impl<'a> Seen<'a> {
+    fn then(&mut self, name: &'a String, fate: Fate, folder: Option<&'a str>) {
+        self.name = name;
+        if fate == Fate::Moved {
+            self.copies.insert(folder, self.last);
+            return;
+        }
+        self.last = fate;
+        if folder.is_none() {
+            // It can have been any of them.
+            self.copies.values_mut().for_each(|copy| *copy = fate);
+        }
+        self.copies.insert(folder, fate);
+    }
+}
+
 impl AppRecord {
     /// Keeps the name as it is written here, because winget only finds an id in its own case.
     fn set(&mut self, manager: Manager, name: &str, fate: Fate) {
-        let apps = self.0.entry(manager).or_default();
-        apps.retain(|other, _| key(manager, other) != key(manager, name));
+        self.forget(manager, name);
+        let apps = self.apps.entry(manager).or_default();
         apps.insert(name.into(), fate);
+    }
+
+    fn forget(&mut self, manager: Manager, name: &str) {
+        if let Some(apps) = self.apps.get_mut(&manager) {
+            apps.retain(|other, _| key(manager, other) != key(manager, name));
+        }
+        if manager == Manager::Npm {
+            self.npm_folders.remove(name);
+        }
+    }
+
+    /// Say which global folder of npm this record is about.
+    pub fn note_npm_folder(&mut self, folder: &str) {
+        let packages = self.apps.get(&Manager::Npm).into_iter().flatten();
+        let folders = packages.map(|(name, _)| (name.clone(), folder.into()));
+        self.npm_folders = folders.collect();
     }
 
     /// What is declared of a manager that can only be read during `apply`.
@@ -301,7 +354,7 @@ impl AppRecord {
     }
 
     fn get(&self, manager: Manager, name: &str) -> Option<Fate> {
-        let mut apps = self.0.get(&manager)?.iter();
+        let mut apps = self.apps.get(&manager)?.iter();
         let (_, fate) = apps.find(|(other, _)| key(manager, other) == key(manager, name))?;
         Some(*fate)
     }
@@ -314,10 +367,14 @@ impl AppRecord {
     /// told. Another Node that takes over has it installed as new, though it was there all along. `None`
     /// when it isn't known if it is there now.
     pub fn note_was_there(&mut self, manager: Manager, name: &str, is_there: Option<bool>) {
-        if let Some(apps) = self.0.get_mut(&manager) {
-            apps.retain(|other, _| key(manager, other) != key(manager, name));
-        }
+        let is_installed = self.get(manager, name) == Some(Fate::Added);
+        let folder = self.npm_folders.get(name).cloned();
+        self.forget(manager, name);
         self.note_changed(manager, name, is_there);
+        if let (true, Some(true), Some(folder)) = (is_installed, is_there, folder) {
+            self.set(manager, name, Fate::Moved);
+            self.npm_folders.insert(name.into(), folder);
+        }
     }
 
     /// An app that turned up without a change of its own. What its own change did counts for more.
@@ -387,9 +444,14 @@ impl AppRecord {
     }
 
     pub fn merge(&mut self, other: Self) {
-        for (manager, apps) in other.0 {
+        for (manager, apps) in other.apps {
             for (name, fate) in apps {
+                let is_both = manager == Manager::Npm && self.get(manager, &name) == Some(fate);
                 self.set(manager, &name, fate);
+                // The same became of it in two folders. A record without one counts for all.
+                if let (false, Some(folder)) = (is_both, other.npm_folders.get(&name)) {
+                    self.npm_folders.insert(name, folder.clone());
+                }
             }
         }
     }
@@ -405,34 +467,67 @@ impl AppRecord {
         const UNSURE: &str = "a run that was to change it was stopped, or didn't see it come new or stay, \
                               so it is unknown if nix-win installed it";
         const BESIDE: &str = "it was installed beside another app, and others may need it by now";
-        let mut first_and_last: BTreeMap<String, (&String, Fate, Fate)> = BTreeMap::new();
-        for (name, fate) in records.iter().filter_map(|r| r.0.get(&manager)).flatten() {
-            let fate = match fate {
-                Fate::Added | Fate::MaybeAdded | Fate::Absent if manager == Manager::Winget => {
-                    &Fate::Unread
+        let mut all: BTreeMap<String, Seen> = BTreeMap::new();
+        for record in records {
+            for (name, fate) in record.apps.get(&manager).into_iter().flatten() {
+                let fate = match fate {
+                    Fate::Added | Fate::MaybeAdded | Fate::Absent if manager == Manager::Winget => {
+                        Fate::Unread
+                    }
+                    fate => *fate,
+                };
+                let folder = match manager {
+                    Manager::Npm => record.npm_folders.get(name).map(String::as_str),
+                    _ => None,
+                };
+                match all.entry(key(manager, name)) {
+                    // It was there before all this.
+                    Entry::Vacant(_) if fate == Fate::Moved => {}
+                    Entry::Vacant(new) => {
+                        new.insert(Seen {
+                            name,
+                            first: fate,
+                            last: fate,
+                            copies: BTreeMap::from([(folder, fate)]),
+                        });
+                    }
+                    Entry::Occupied(mut seen) => seen.get_mut().then(name, fate, folder),
                 }
-                fate => fate,
-            };
-            let seen = first_and_last.entry(key(manager, name));
-            let seen = seen.or_insert((name, *fate, *fate));
-            (seen.0, seen.2) = (name, *fate);
+            }
         }
         let mut since = Since::default();
-        for (name, first, last) in first_and_last.into_values() {
-            match (first, last) {
-                (Fate::Removed | Fate::MaybeRemoved, Fate::Removed) => {
-                    since.gone.push(name.clone())
+        for Seen {
+            name,
+            first,
+            last,
+            copies,
+        } in all.into_values()
+        {
+            if matches!(first, Fate::Removed | Fate::MaybeRemoved) {
+                if last == Fate::Removed {
+                    since.gone.push(name.clone());
                 }
-                (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed | Fate::Absent) => {}
-                (Fate::Unread, _)
-                | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread | Fate::Unchanged) => {
-                    since.left.insert(name.clone(), UNSURE.into());
-                }
-                (_, Fate::AddedBeside) => {
-                    since.left.insert(name.clone(), BESIDE.into());
-                }
-                (_, Fate::Added | Fate::New) => since.ours.push(name.clone()),
+                continue;
             }
+            let mut there = copies;
+            there.retain(|_, fate| !matches!(fate, Fate::Removed | Fate::Absent));
+            let is_ours = |fate: &Fate| matches!(fate, Fate::Added | Fate::New);
+            if there.is_empty() {
+                continue;
+            }
+            if first != Fate::Unread && there.values().any(is_ours) {
+                since.ours.push(name.clone());
+                let ours = there.iter().filter(|(_, fate)| is_ours(fate));
+                let folders: BTreeSet<_> = ours.filter_map(|(folder, _)| *folder).collect();
+                if !folders.is_empty() {
+                    let folders = folders.into_iter().map(Into::into).collect();
+                    since.folders.insert(name.clone(), folders);
+                }
+                continue;
+            }
+            let is_beside = first != Fate::Unread && last == Fate::AddedBeside;
+            let why = if is_beside { BESIDE } else { UNSURE };
+            since.left.insert(name.clone(), why.into());
         }
         since
     }
@@ -505,7 +600,10 @@ mod tests {
         use Fate::*;
         let record = |apps: &[(&str, Fate)]| {
             let apps = apps.iter().map(|(name, fate)| (name.to_string(), *fate));
-            AppRecord(BTreeMap::from([(Manager::Npm, apps.collect())]))
+            AppRecord {
+                apps: BTreeMap::from([(Manager::Npm, apps.collect())]),
+                ..AppRecord::default()
+            }
         };
         let records = [
             record(&[
@@ -554,9 +652,12 @@ mod tests {
             ]),
             record(&[("then", New), ("tried", New), ("last", Unchanged)]),
         ];
-        let records = records.map(|AppRecord(apps)| {
-            let apps = apps.into_values().map(|apps| (Manager::Winget, apps));
-            AppRecord(apps.collect())
+        let records = records.map(|record| {
+            let apps = record.apps.into_values();
+            AppRecord {
+                apps: apps.map(|apps| (Manager::Winget, apps)).collect(),
+                ..AppRecord::default()
+            }
         });
         let since = AppRecord::since(&records, Manager::Winget);
         assert_eq!(since.ours, ["new", "tried"]);
@@ -564,5 +665,66 @@ mod tests {
         let none = Since::default();
         assert_eq!(AppRecord::since(&records, Manager::Scoop), none);
         assert_eq!(AppRecord::since(&[], Manager::Npm), none);
+    }
+
+    #[test]
+    fn a_package_is_ours_only_in_the_global_folder_where_nix_win_installed_it() {
+        use Fate::*;
+        let at = |apps: &[(&str, Fate)], folder: &str| {
+            let mut record = AppRecord::default();
+            for (name, fate) in apps {
+                record.set(Manager::Npm, name, *fate);
+            }
+            if !folder.is_empty() {
+                record.note_npm_folder(folder);
+            }
+            record
+        };
+        let records = [
+            at(
+                &[
+                    ("both", Added),
+                    ("left", Added),
+                    ("moved", Added),
+                    ("doubt", Added),
+                ],
+                "A",
+            ),
+            at(
+                &[("old", Added), ("tried", MaybeAdded), ("theirs", Removed)],
+                "",
+            ),
+            at(
+                &[
+                    ("both", Added),
+                    ("left", Added),
+                    ("moved", Moved),
+                    ("was-there", Moved),
+                ],
+                "B",
+            ),
+            at(
+                &[("left", Removed), ("tried", Added), ("theirs", Added)],
+                "B",
+            ),
+            at(&[("doubt", MaybeRemoved)], ""),
+        ];
+        let kept = serde_json::to_string(&records).unwrap();
+        assert!(kept.contains(r#"{"npm":{"both":"added","#), "{kept}");
+        assert!(kept.contains(r#""npmFolders":{"both":"A""#), "{kept}");
+        let records: Vec<AppRecord> = serde_json::from_str(&kept).unwrap();
+        let since = AppRecord::since(&records, Manager::Npm);
+        assert_eq!(since.ours, ["both", "left", "moved", "old", "tried"]);
+        let folders = |name: &str| {
+            let folders = since.folders.get(name).into_iter().flatten();
+            folders.map(String::as_str).collect::<Vec<_>>()
+        };
+        assert_eq!(folders("both"), ["A", "B"]);
+        assert_eq!(folders("left"), ["A"]);
+        assert_eq!(folders("moved"), ["A", "B"]);
+        assert_eq!(folders("old"), [""; 0]);
+        assert_eq!(folders("tried"), ["B"]);
+        assert!(since.left.keys().eq(["doubt"]), "{since:?}");
+        assert_eq!(since.gone, [""; 0]);
     }
 }

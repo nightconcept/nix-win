@@ -303,7 +303,12 @@ impl Runner for Pc {
                 answer(0, json!({ "dependencies": packages }).to_string())
             }
             "npm.cmd" if line.starts_with("prefix") => {
-                answer(0, self.path("global").display().to_string())
+                if self.path("no prefix").exists() {
+                    return Ok(answer(1, String::new()));
+                }
+                let set = std::fs::read_to_string(self.path("prefix"));
+                let folder = self.path(set.as_deref().unwrap_or("global"));
+                answer(0, folder.display().to_string())
             }
             "npm.cmd" if line.contains("tagged") => answer(0, "\"next\"".into()),
             "npm.cmd" if line.starts_with("view") => answer(0, "\"2.0.0\"".into()),
@@ -543,6 +548,13 @@ impl Pc {
             }
             _ => None,
         }
+    }
+
+    /// The same record, of an npm with this global folder.
+    fn npm_in(&self, folder: &str, mut record: AppRecord) -> AppRecord {
+        let folder = self.with(|packages| packages.known_again(&self.path(folder)));
+        record.note_npm_folder(&folder);
+        record
     }
 
     /// What a switch or a rollback says and then does: its lines, its record, and its problems.
@@ -851,6 +863,7 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
         ]),
         record(&[("winget", "a.beside", "addedBeside")]),
     ];
+    let since = since.map(|record| pc.npm_in("global", record));
     let goal = Goal::Rollback { since: &since };
     let gone = [
         "scoop: uninstall need",
@@ -933,7 +946,7 @@ fn npm_packages_go_before_the_node_that_brought_npm() {
     for file in ["npm.cmd", "node.exe"] {
         pc.write(&format!("scoop/apps/nodejs/current/{file}"), "");
     }
-    let since = [added(&[("scoop", "nodejs"), ("npm", "since")])];
+    let since = [pc.npm_in("global", added(&[("scoop", "nodejs"), ("npm", "since")]))];
     let changes = pc.compare(&[], Goal::Rollback { since: &since });
     let said = RefCell::new(Vec::new());
     let say = |step: &str| said.borrow_mut().push(step.to_string());
@@ -1141,7 +1154,8 @@ fn a_node_beside_another_gets_the_declared_packages_too() {
 #[test]
 fn a_rollback_puts_the_packages_back_into_the_node_that_comes_back() {
     let pc = Pc::with_nodes(&[("nodejs24", &["t3", "vim", "since"])]);
-    let since = [added(&[("scoop", "nodejs24"), ("npm", "vim")])];
+    let since = added(&[("scoop", "nodejs24"), ("npm", "vim")]);
+    let since = [pc.npm_in("scoop/persist/nodejs24/bin", since)];
     let goal = Goal::Rollback { since: &since };
     let (told, _, failed) = pc.run_all(&with_node(&pc, "zap", &["nodejs"]), goal);
     assert_eq!(failed, [""; 0]);
@@ -1163,16 +1177,199 @@ fn a_rollback_puts_the_packages_back_into_the_node_that_comes_back() {
 fn what_nix_win_may_not_have_put_into_another_node_stays_there() {
     let mut pc = Pc::with_nodes(&[("nodejs", &["vim"]), ("nodejs24", &["vim"])]);
     pc.vars = vec![("PATH", pc.path("scoop/apps/nodejs24/current"))];
-    let since = [added(&[("scoop", "nodejs24"), ("npm", "vim")])];
+    let since = added(&[("scoop", "nodejs24"), ("npm", "vim")]);
+    let since = [pc.npm_in("scoop/persist/nodejs24/bin", since)];
     let back = pc.scoop("none", &["main/nodejs"]);
     let changes = pc.compare(&back, Goal::Rollback { since: &since });
     let lines = changes.lines();
     assert!(lines.contains(&"npm: uninstall vim".into()), "{lines:?}");
-    let left = "npm: leave vim: another Node has it too";
-    assert!(lines.iter().any(|line| line.starts_with(left)), "{lines:?}");
+    let left = "npm: leave vim: nix-win installed it in ";
+    let left = lines.iter().find(|line| line.starts_with(left));
+    assert!(
+        left.unwrap().ends_with("nodejs24\\bin, and not here"),
+        "{lines:?}"
+    );
     pc.with(|packages| packages.apply(&changes, &|_| {}));
     assert_eq!(pc.packages_of("nodejs"), ["vim 1.0.0", "npm 12.0.0"]);
     assert_eq!(pc.packages_of("nodejs24"), ["npm 12.0.0"]);
+}
+
+/// The Node that is first in the terminal's Path.
+fn use_node(pc: &mut Pc, node: &str) {
+    pc.vars = vec![("PATH", pc.path(&format!("scoop/apps/{node}/current")))];
+}
+
+#[test]
+fn a_rollback_does_not_take_a_package_of_another_node_for_the_one_it_installed() {
+    for is_there_before in [false, true] {
+        for keeps in [&NODES[..], &NODES[..1]] {
+            let mut pc = Pc::with_nodes(&[("nodejs", &["since"]), ("nodejs24", &[])]);
+            if is_there_before {
+                pc.put_package("nodejs", "t3", "0.9.0");
+            }
+            use_node(&mut pc, "nodejs24");
+            let (_, record, failed) = pc.run_all(&with_node(&pc, "none", &NODES), Goal::Switch);
+            assert_eq!(failed, [""; 0]);
+            let mut since = vec![record];
+            assert_eq!(pc.packages_of("nodejs24"), ["t3 1.0.0", "npm 12.0.0"]);
+            if keeps.len() == 1 {
+                since.push(added(&[("scoop", "nodejs24")]));
+            }
+            pc.put_package("nodejs", "t3", "0.9.0");
+            use_node(&mut pc, "nodejs");
+
+            let keeps: Vec<_> = keeps.iter().map(|node| format!("main/{node}")).collect();
+            let keeps: Vec<_> = keeps.iter().map(String::as_str).collect();
+            let goal = Goal::Rollback { since: &since };
+            let (told, _, failed) = pc.run_all(&pc.scoop("none", &keeps), goal);
+            assert_eq!(failed, [""; 0]);
+            assert_eq!(
+                pc.packages_of("nodejs"),
+                ["t3 0.9.0", "since 1.0.0", "npm 12.0.0"]
+            );
+            let named = "npm: leave t3: nix-win installed it in ";
+            let named = told.iter().find(|line| line.starts_with(named));
+            assert!(
+                named.is_some_and(|line| line.contains("nodejs24")),
+                "{told:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rollback_removes_only_from_the_global_folder_of_the_record() {
+    let pc = Pc::new(&[]).with_npm();
+    let since = added(&[("npm", "since")]);
+    let known = [pc.npm_in("global", since.clone())];
+    let lines = |since: &[AppRecord]| pc.compare(&[], Goal::Rollback { since }).lines();
+    assert_eq!(lines(&known), ["npm: uninstall since"]);
+    let told = lines(&[since]);
+    let why = "npm: leave since: it is unknown in which global folder nix-win installed it";
+    assert_eq!(told, [why]);
+
+    // The same npm, once someone set another folder. It is also asked again right before the change.
+    let changes = pc.compare(&[], Goal::Rollback { since: &known });
+    pc.write("prefix", "other");
+    let (_, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+    assert!(
+        failed[0]
+            .message
+            .contains("npm's global folder isn't the one"),
+        "{failed:?}"
+    );
+    assert!(!pc.ran.borrow().concat().contains("uninstall"));
+    let told = lines(&known);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].starts_with("npm: leave since: nix-win installed it in "),
+        "{told:?}"
+    );
+    assert!(told[0].ends_with("global, and not here"), "{told:?}");
+
+    pc.write("no prefix", "");
+    let told = lines(&known);
+    assert!(
+        told[0].starts_with("npm: leave since: npm can't tell its global folder"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_package_that_nix_win_installed_in_two_nodes_goes_from_both() {
+    let mut pc = Pc::with_nodes(&[("nodejs", &[]), ("nodejs24", &["vim"])]);
+    let mut since = Vec::new();
+    for node in NODES {
+        use_node(&mut pc, node);
+        let (_, record, failed) = pc.run_all(&with_node(&pc, "none", &NODES), Goal::Switch);
+        assert_eq!(failed, [""; 0]);
+        since.push(record);
+    }
+    use_node(&mut pc, "nodejs");
+    let goal = Goal::Rollback { since: &since };
+    // Only the npm in use is asked while both stay, and the other copy is named.
+    let both = pc.scoop("none", &["main/nodejs", "main/nodejs24"]);
+    let lines = pc.compare(&both, goal).lines();
+    assert_eq!(lines[0], "npm: uninstall t3");
+    let other = "npm: leave t3: nix-win installed it in ";
+    assert!(
+        lines[1].starts_with(other) && lines[1].contains("nodejs24"),
+        "{lines:?}"
+    );
+    assert_eq!(lines.len(), 2);
+
+    since.push(added(&[("scoop", "nodejs")]));
+    let goal = Goal::Rollback { since: &since };
+    let bare = pc.scoop("none", &["main/nodejs24"]);
+    let (_, record, failed) = pc.run_all(&bare, goal);
+    assert_eq!(failed, [""; 0]);
+    assert_eq!(pc.packages_of("nodejs"), ["npm 12.0.0"]);
+    assert_eq!(pc.packages_of("nodejs24"), ["vim 1.0.0", "npm 12.0.0"]);
+
+    // From then on it is the user's in either.
+    since.push(record);
+    for node in NODES {
+        pc.put_node(node);
+        pc.put_package(node, "t3", "1.0.0");
+        use_node(&mut pc, node);
+        let lines = pc.compare(&both, Goal::Rollback { since: &since }).lines();
+        assert_eq!(lines, [""; 0]);
+    }
+}
+
+#[test]
+fn a_package_that_moved_to_another_node_stays_nix_wins() {
+    let pc = Pc::with_nodes(&[("nodejs", &["since"])]);
+    let mut since = Vec::new();
+    for node in NODES {
+        let (_, record, failed) = pc.run_all(&with_node(&pc, "zap", &[node]), Goal::Switch);
+        assert_eq!(failed, [""; 0]);
+        since.push(record);
+    }
+    assert_eq!(pc.packages_of("nodejs24"), ["t3 1.0.0", "npm 12.0.0"]);
+    since.push(record(&[("scoop", "nodejs24", "removed")]));
+    let goal = Goal::Rollback { since: &since };
+    let (told, _, _) = pc.run_all(&pc.scoop("none", &["main/nodejs24"]), goal);
+    assert!(told.contains(&"npm: uninstall t3".into()), "{told:?}");
+    assert_eq!(pc.packages_of("nodejs24"), ["npm 12.0.0"]);
+}
+
+#[test]
+fn a_global_folder_is_known_again_after_an_update_of_its_node() {
+    let link = |from: PathBuf, to: PathBuf| {
+        let paths = [from, to].map(|path| path.display().to_string().replace('/', "\\"));
+        let mut mklink = Command::new("cmd");
+        mklink.args(["/d", "/c", "mklink", "/J"]).args(paths);
+        assert!(mklink.output().unwrap().status.success());
+    };
+    let pc = Pc::new(&[]);
+    let folder = |path: &str| pc.with(|packages| packages.known_again(&pc.path(path)));
+    let node = "scoop/apps/nodejs";
+    pc.write("scoop/persist/nodejs/bin/x", "");
+    let mut known = Vec::new();
+    for version in ["1.0", "2.0"] {
+        pc.write(&format!("{node}/{version}/own/x"), "");
+        let _ = std::fs::remove_dir(pc.path(&format!("{node}/current")));
+        link(
+            pc.path(&format!("{node}/current")),
+            pc.path(&format!("{node}/{version}")),
+        );
+        let bin = format!("{node}/{version}/bin");
+        link(pc.path(&bin), pc.path("scoop/persist/nodejs/bin"));
+        let persist = folder("scoop/persist/nodejs/bin");
+        assert_eq!(folder(&format!("{node}/current/bin")), persist);
+        assert_eq!(folder(&format!("{node}/current/bin/.")), persist);
+        assert_eq!(folder(&bin), persist);
+        let own = folder(&format!("{node}/current/own"));
+        assert_eq!(folder(&format!("{node}/{version}/own")), own);
+        known.push((persist, own, folder(&format!("{node}/current"))));
+    }
+    assert_eq!(known[0], known[1]);
+    let (persist, own, current) = &known[0];
+    assert!(persist.ends_with(r"scoop\persist\nodejs\bin"), "{persist}");
+    assert!(own.ends_with(r"scoop\apps\nodejs\current\own"), "{own}");
+    assert!(current.ends_with(r"scoop\apps\nodejs\current"), "{current}");
+    assert_ne!(persist, &folder("scoop/persist/nodejs24/bin"));
 }
 
 #[test]
@@ -1289,9 +1486,6 @@ fn stays_with_the_npm_that_is_there(
         .collect();
 
     // It was nix-win that brought t3 there.
-    if leaves == "older" {
-        pc.vars = vec![("PATH", pc.path(&format!("scoop/apps/{old}/current")))];
-    }
     let bare = pc.scoop("none", &[&format!("main/{old}")]);
     let changes = pc.compare(&bare, Goal::Rollback { since: &records });
     pc.with(|packages| packages.apply(&changes, &|_| {}));
@@ -1392,7 +1586,7 @@ fn an_app_that_is_only_found_during_the_run_stays_until_the_next_one_lists_it() 
     let mut settings = npm_settings(None);
     settings.value["settings"]["cleanup"] = "uninstall".into();
     let cleaned = [node.clone(), vec![settings, npm_app("t3", Some("1.0.0"))]].concat();
-    let since = [added(&[("npm", "since")])];
+    let since = [pc.npm_in("scoop/persist/nodejs/bin", added(&[("npm", "since")]))];
     for (entries, goal) in [
         (&cleaned, Goal::Switch),
         (&node, Goal::Rollback { since: &since }),

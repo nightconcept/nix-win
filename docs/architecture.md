@@ -239,8 +239,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   that someone had, a cleanup removed and a later config brought back counts as theirs and stays, without a word.
 - **A look waits for a switch:** `status`, `check` and `dry-activate` stand still while another run is at the apps.
 - **A second Node beside the first:** a terminal that was open before keeps the first one and its npm, so a run in it compares
-  with those. When the Nodes change, an npm package that nix-win installed and that both have is only removed from the
-  Node that was in use. A Node from winget or by hand keeps its packages elsewhere, and a list says nothing of those.
+  with those. An npm package that nix-win installed and that both have is only removed by a rollback from the one in use
+  while both stay; the other copy is named. A Node from winget or by hand keeps its packages elsewhere, and a list says
+  nothing of those.
 - **A folder that is a link** (a junction) and is pointed elsewhere between two runs: nix-win knows a file by its path, so an undo
   looks in the new folder. The file in the old one stays as nix-win wrote it, and if the new one has a file with the very same
   contents, that gets the original.
@@ -381,7 +382,10 @@ their entries into a plan.
 - **Rollback.** `apply` gives an `AppRecord` of the apps that came and went, to keep with the generation. A rollback
   gets the records since the older generation, and removes only what nix-win was seen to install in that time.
   For Scoop and npm that is an app that was missing right before its own install ran, by a read that would have
-  shown it, and there right after (`AppRecord::note_installed`). A rollback leaves and names an app of which
+  shown it, and there right after (`AppRecord::note_installed`). For npm the record also has the global folder
+  (`npmFolders`), with links followed and `current` in place of a Node's version. A rollback removes a package only from
+  that folder. It leaves and names a copy in another one, and one whose record has no folder. A package that a change of
+  Node installed again keeps its owner (`Fate::Moved`). A rollback leaves and names an app of which
   that isn't known, such as after a killed run or a failed read, and one that winget installed beside another.
   It also names each app that a cleanup removed since and that the older generation doesn't declare: nix-win doesn't
   install that one again. Scoop rollbacks omit the purge flag. Other uninstallers control what happens to their app data.

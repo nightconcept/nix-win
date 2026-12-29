@@ -83,6 +83,13 @@ impl Deref for Plan {
 }
 
 impl Plan {
+    /// Without the lines about what stays.
+    pub fn without_those_left(self) -> Self {
+        let Self(mut plan) = self;
+        plan.changes.retain(Change::is_change);
+        Self(plan)
+    }
+
     /// For a plan that is made during a run, when no removal can be listed any more: they all stay, and
     /// each is a problem.
     pub fn without_removals(self) -> Self {

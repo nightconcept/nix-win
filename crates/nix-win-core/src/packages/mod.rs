@@ -23,7 +23,7 @@ mod trial;
 mod versions;
 mod wanted;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -86,6 +86,10 @@ pub struct Changes {
     is_replaced: bool,
     /// The packages of the one that is used now.
     had: BTreeSet<String>,
+    /// Where nix-win installed what a rollback removes.
+    npm_folders: BTreeMap<String, BTreeSet<String>>,
+    /// The packages that nix-win installed for an npm that isn't used now, each with that global folder.
+    npm_elsewhere: Vec<(String, String)>,
     /// Managers that can't be read, so nothing of theirs is changed.
     unread: Vec<Problem>,
     gone: Vec<(Manager, String)>,
@@ -97,7 +101,24 @@ pub struct Changes {
 #[derive(Debug)]
 struct OfNpm {
     program: PathBuf,
+    /// Its global folder, as [`Packages::known_folder`] writes it. Only asked for when something changes.
+    folder: Option<String>,
     plan: npm::Plan,
+}
+
+impl OfNpm {
+    fn expected(&self) -> AppRecord {
+        let mut record = self.plan.expected();
+        if let Some(folder) = &self.folder {
+            record.note_npm_folder(folder);
+        }
+        record
+    }
+
+    fn is_in(&self, folder: &str) -> bool {
+        let own = self.folder.as_ref();
+        own.is_some_and(|own| own.eq_ignore_ascii_case(folder))
+    }
 }
 
 impl Changes {
@@ -120,8 +141,7 @@ impl Changes {
         let mut record = AppRecord::default();
         let scoop = self.scoop.as_ref().map(scoop::Plan::expected);
         let winget = self.winget.as_ref().map(|plan| plan.expected());
-        let npm =
-            [&self.npm_before, &self.npm].map(|npm| npm.as_ref().map(|npm| npm.plan.expected()));
+        let npm = [&self.npm_before, &self.npm].map(|npm| npm.as_ref().map(OfNpm::expected));
         let npm_later = self.npm_later.as_ref();
         let npm_later = npm_later.map(npm::Desired::expected_unread);
         let all = [scoop, winget].into_iter().chain(npm).chain([npm_later]);
@@ -191,6 +211,11 @@ impl Changes {
             }
             lines.push(line);
         }
+        lines.extend(self.npm_elsewhere.iter().map(|(name, folder)| {
+            format!(
+                "npm: leave {name}: nix-win installed it in {folder}, which npm doesn't use now"
+            )
+        }));
         lines.extend(self.leaks.map(Into::into));
         lines.extend(self.gone.iter().map(|(manager, name)| {
             format!(
@@ -279,6 +304,7 @@ impl<'a> Packages<'a> {
         let mut changes = Changes {
             private_hosts: wanted.private_hosts.clone(),
             gone: wanted.gone.clone(),
+            npm_folders: wanted.npm_folders.clone(),
             ..Changes::default()
         };
         if let Some(desired) = &wanted.scoop {
@@ -306,10 +332,11 @@ impl<'a> Packages<'a> {
                 .map(|plan| winget.without_unavailable(plan));
             changes.winget = kept(Manager::Winget, plan, &mut changes.unread);
         }
-        if let Some(desired) = &wanted.npm
-            && let Err(error) = self.compare_npms(desired, &mut changes)
-        {
-            changes.unread.push(unusable(Manager::Npm, &error));
+        if let Some(desired) = &wanted.npm {
+            if let Err(error) = self.compare_npms(desired, &mut changes) {
+                changes.unread.push(unusable(Manager::Npm, &error));
+            }
+            changes.npm_elsewhere = self.npm_elsewhere(desired, &changes);
         }
         changes
     }
@@ -317,8 +344,6 @@ impl<'a> Packages<'a> {
     /// Compare with the npm that is used once Scoop is done, or leave that for later when it isn't there
     /// yet. What came with the npm that is used now, when that is another, is removed there.
     fn compare_npms(&self, desired: &npm::Desired, changes: &mut Changes) -> Result<()> {
-        const TOO: &str =
-            "another Node has it too, and it is unknown if nix-win installed it there";
         // What an install that failed before left of a Node that comes is no npm to use.
         let now = self.find_npm(&|node| changes.nodes.comes(node));
         // A new Node of Scoop's goes before its others in the Path of a new terminal.
@@ -338,22 +363,27 @@ impl<'a> Packages<'a> {
             let observed = npm.read()?;
             changes.had = observed.packages.iter().map(|p| p.name.clone()).collect();
             let node = self.node_of(&now).unwrap_or_default();
-            let left = match changes.nodes.leaving(&node) {
-                Some(_) => Default::default(),
-                None => desired.left.clone(),
+            let only_removes = npm::Desired {
+                packages: Vec::new(),
+                cleanup: npm::Cleanup::None,
+                ..desired.clone()
+            };
+            let folders = &changes.npm_folders;
+            let mut before = self.compare_npm(&only_removes, folders, now, &observed)?;
+            if changes.nodes.leaving(&node).is_some() {
+                // What goes with it has a line of its own.
+                before.plan = before.plan.without_those_left();
+            }
+            // What was only installed for this one isn't looked for in the next.
+            let in_others = |name: &String| {
+                let mut folders = folders.get(name).into_iter().flatten();
+                folders.any(|folder| !before.is_in(folder))
             };
             let retired = std::mem::take(&mut desired.retired);
-            let too = retired.iter().map(|name| (name.clone(), TOO.into()));
-            desired.left.extend(too);
-            let only_removes = npm::Desired {
-                retired,
-                left,
-                ..npm::Desired::default()
-            };
-            changes.npm_before = Some(OfNpm {
-                plan: npm::compare(&only_removes, &observed)?,
-                program: now,
-            });
+            let (retired, only_here) = retired.into_iter().partition(in_others);
+            desired.retired = retired;
+            leave_those(&mut desired, only_here, folders);
+            changes.npm_before = Some(before);
             if next.is_none() && !is_later {
                 if !desired.packages.is_empty() {
                     bail!(
@@ -371,10 +401,39 @@ impl<'a> Packages<'a> {
             changes.npm_later = Some(desired);
         } else if next.is_some() || !only_leaves {
             let program = next.map_or_else(|| self.npm().map(|npm| npm.program), Ok)?;
-            let plan = self.compare_npm(&desired, &program)?;
-            changes.npm = Some(OfNpm { program, plan });
+            let npm = self.npm_at(program.clone());
+            let observed = npm.read()?;
+            let mut next = self.compare_npm(&desired, &changes.npm_folders, program, &observed)?;
+            next.plan = npm.without_unavailable(next.plan);
+            changes.npm = Some(next);
         }
         Ok(())
+    }
+
+    /// Where else nix-win installed what a rollback should remove, and the package still is. Those that a
+    /// line of their own names aren't told twice.
+    fn npm_elsewhere(&self, desired: &npm::Desired, changes: &Changes) -> Vec<(String, String)> {
+        let used: Vec<_> = [&changes.npm_before, &changes.npm]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut elsewhere = Vec::new();
+        for name in &desired.retired {
+            let is_named = |npm: &&OfNpm| {
+                let mut plan = npm.plan.changes.iter();
+                plan.any(|change| change.name == *name && !change.is_change())
+            };
+            for folder in changes.npm_folders.get(name).into_iter().flatten() {
+                let node = self.node_of(Path::new(folder)).unwrap_or_default();
+                let is_told = used.iter().any(|npm| npm.is_in(folder) || is_named(npm))
+                    || changes.nodes.leaving(&node).is_some()
+                    || changes.nodes.comes(&node);
+                if !is_told && Path::new(folder).join("node_modules").join(name).is_dir() {
+                    elsewhere.push((name.clone(), folder.clone()));
+                }
+            }
+        }
+        elsewhere
     }
 
     /// Carry out the changes, and `say` each step before it starts. What fails doesn't stop the rest, and
@@ -408,8 +467,7 @@ impl<'a> Packages<'a> {
             });
         }
         let later = changes.npm_later.as_ref();
-        let later =
-            later.map(|desired| self.compare_later(desired, &changes.nodes, &report.done, say));
+        let later = later.map(|desired| self.compare_later(desired, changes, &report.done, say));
         match later.transpose() {
             Ok(later) => {
                 let npm = later.as_ref().or(changes.npm.as_ref());
@@ -442,9 +500,19 @@ impl<'a> Packages<'a> {
         }
     }
 
-    fn apply_npm(&self, npm: &OfNpm, say: &dyn Fn(&str)) -> Report {
-        let OfNpm { program, plan } = npm;
+    fn apply_npm(&self, of_npm: &OfNpm, say: &dyn Fn(&str)) -> Report {
+        let OfNpm {
+            program,
+            folder: listed_in,
+            plan,
+        } = of_npm;
         let mut npm = self.npm_at(program.clone());
+        let is_same = || self.known_folder(&npm).is_ok_and(|now| of_npm.is_in(&now));
+        if listed_in.is_some() && !is_same() {
+            let why =
+                anyhow!("npm's global folder isn't the one from when the changes were listed");
+            return not_changed(Manager::Npm, plan, &why);
+        }
         if self.only_in.is_some() && plan.has_changes() {
             let folder = match npm.global_folder() {
                 Ok(folder) => folder,
@@ -457,7 +525,11 @@ impl<'a> Packages<'a> {
             let folder = folder.display().to_string();
             npm.env.push(("npm_config_prefix".into(), folder));
         }
-        npm.apply(plan, say)
+        let mut report = npm.apply(plan, say);
+        if let Some(folder) = listed_in {
+            report.apps.note_npm_folder(folder);
+        }
+        report
     }
 
     /// The npm that Scoop has just brought, by what it reported in `done`, or the one that is there when it
@@ -465,7 +537,7 @@ impl<'a> Packages<'a> {
     fn compare_later(
         &self,
         desired: &npm::Desired,
-        nodes: &Nodes,
+        changes: &Changes,
         done: &[Change],
         say: &dyn Fn(&str),
     ) -> Result<OfNpm> {
@@ -477,6 +549,7 @@ impl<'a> Packages<'a> {
                     && change.name.eq_ignore_ascii_case(node)
             })
         };
+        let nodes = &changes.nodes;
         let mut come = nodes.coming.iter().rev().filter(|node| has_come(node));
         let program = match (come.next(), nodes.coming.last()) {
             (Some(node), _) => self.npm_of_node(node)?,
@@ -485,16 +558,52 @@ impl<'a> Packages<'a> {
                 format!("{node} couldn't be installed, and there is no other npm")
             })?,
         };
-        let plan = self.compare_npm(desired, &program)?.without_removals();
-        let left = plan.changes.iter().filter(|change| !change.is_change());
+        let npm = self.npm_at(program.clone());
+        let mut later = self.compare_npm(desired, &changes.npm_folders, program, &npm.read()?)?;
+        later.plan = npm.without_unavailable(later.plan.without_removals());
+        let left = later.plan.changes.iter();
+        let left = left.filter(|change| !change.is_change());
         left.for_each(|change| say(&change.to_string()));
-        Ok(OfNpm { program, plan })
+        Ok(later)
     }
 
-    fn compare_npm(&self, desired: &npm::Desired, program: &Path) -> Result<npm::Plan> {
-        let npm = self.npm_at(program.into());
-        let plan = npm::compare(desired, &npm.read()?)?;
-        Ok(npm.without_unavailable(plan))
+    /// Compare with one npm. Of what a rollback removes, that is only what nix-win installed in its global
+    /// folder, by `folders`.
+    fn compare_npm(
+        &self,
+        desired: &npm::Desired,
+        folders: &BTreeMap<String, BTreeSet<String>>,
+        program: PathBuf,
+        observed: &npm::Observed,
+    ) -> Result<OfNpm> {
+        let mut desired = desired.clone();
+        let npm = self.npm_at(program.clone());
+        let mut of_npm = OfNpm {
+            program,
+            folder: None,
+            plan: npm::compare(&desired, observed)?,
+        };
+        if !of_npm.plan.has_changes() {
+            return Ok(of_npm);
+        }
+        of_npm.folder = self.known_folder(&npm).ok();
+        let is_ours = |name: &String| {
+            let mut folders = folders.get(name).into_iter().flatten();
+            folders.any(|folder| of_npm.is_in(folder))
+        };
+        let retired = std::mem::take(&mut desired.retired);
+        let (retired, others) = retired.into_iter().partition(is_ours);
+        desired.retired = retired;
+        if of_npm.folder.is_some() {
+            leave_those(&mut desired, others, folders);
+        } else {
+            let why =
+                "npm can't tell its global folder, so it is unknown if nix-win installed it there";
+            let others = others.into_iter().map(|name| (name, why.into()));
+            desired.left.extend(others);
+        }
+        of_npm.plan = npm::compare(&desired, observed)?;
+        Ok(of_npm)
     }
 
     fn npm_at(&self, program: PathBuf) -> Npm<'_> {
@@ -571,6 +680,27 @@ impl<'a> Packages<'a> {
             program.is_file()
                 && node.is_none_or(|node| self.is_installed(&node) && !pass_over(&node))
         })
+    }
+}
+
+/// Take these out of what a rollback removes, because this npm has another copy of them.
+fn leave_those(
+    desired: &mut npm::Desired,
+    names: Vec<String>,
+    folders: &BTreeMap<String, BTreeSet<String>>,
+) {
+    for name in names {
+        let why = match folders.get(&name) {
+            Some(folders) => {
+                let folders: Vec<_> = folders.iter().map(String::as_str).collect();
+                format!(
+                    "nix-win installed it in {}, and not here",
+                    folders.join(" and ")
+                )
+            }
+            None => "it is unknown in which global folder nix-win installed it".into(),
+        };
+        desired.left.insert(name, why);
     }
 }
 

@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use nix_win_packages::npm::{self, BUNDLED_WITH_NODE};
+use nix_win_packages::npm::{self, BUNDLED_WITH_NODE, Npm};
 use nix_win_packages::{Action, Change, scoop};
 
 use super::{Packages, trial};
@@ -165,6 +165,29 @@ impl Packages<'_> {
         let mut records = ["scoop-install.json", "install.json"].iter();
         let npm = self.npm_of_node(node);
         npm.is_ok_and(|npm| records.any(|file| npm.with_file_name(file).is_file()))
+    }
+
+    /// The global folder of an npm, written so that it is known again: with every link followed, and by way
+    /// of `current` in the folders of a Node, since the version there changes with an update.
+    pub(super) fn known_folder(&self, npm: &Npm) -> Result<String> {
+        Ok(self.known_again(&npm.global_folder()?))
+    }
+
+    pub(super) fn known_again(&self, folder: &Path) -> String {
+        let follow = |path: &Path| trial::resolved(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut folder = follow(folder);
+        let apps = self.setup().map(|setup| follow(&setup.root.join("apps")));
+        if let Ok(apps) = apps
+            && let Ok(inside) = folder.strip_prefix(&apps)
+        {
+            let mut parts = inside.iter();
+            if let (Some(app), Some(_)) = (parts.next(), parts.next()) {
+                let current = apps.join(app).join("current");
+                folder = parts.fold(current, |path, part| path.join(part));
+            }
+        }
+        let text = folder.display().to_string();
+        text.strip_prefix(r"\\?\").map_or(text.clone(), Into::into)
     }
 
     /// The folder with the `node.exe` that an npm belongs to. An npm that updated itself is in a folder of
