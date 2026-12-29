@@ -469,6 +469,8 @@ struct Truth {
     /// came, and whoever writes what it was to write not from one that did. The record has the
     /// original, and the config the other.
     doubted_files: BTreeMap<String, Doubted>,
+    /// What `--force` was given for in a run that was then stopped. It holds for the next one too.
+    forced: BTreeMap<String, Was>,
     /// The tasks of someone else that nix-win wrote over where it had none.
     lost_tasks: Vec<String>,
     is_running: bool,
@@ -1032,7 +1034,8 @@ impl Story<'_> {
             let was = truth.at_first.get(*name).cloned();
             let doubted = doubted_files.get(*name);
             let is_known = doubted.is_none_or(|of| !of.originals.contains(&was));
-            is_known && !left.contains(&was) && truth.last.get(*name) != was.as_ref()
+            let is_allowed = truth.forced.get(*name) == Some(&was);
+            is_known && !is_allowed && !left.contains(&was) && truth.last.get(*name) != was.as_ref()
         });
         let mut edited: BTreeSet<&String> = edited.map(|(name, _)| name).collect();
         edited.retain(|name| !force && truth.written.contains(*name));
@@ -1048,6 +1051,12 @@ impl Story<'_> {
             "edited files were replaced: {edited:?}\n{}",
             truth.steps.join("\n")
         );
+        if is_finished {
+            truth.forced.clear();
+        } else if force {
+            let was = |name: &String| (name.clone(), truth.at_first.get(name).cloned());
+            truth.forced = truth.files.keys().map(was).collect();
+        }
         let state = self.bench.state();
         let held = state
             .settings
@@ -1071,7 +1080,10 @@ impl Story<'_> {
         let doubted = begun.filter_map(|kept| {
             let name = file_atom(file_of(&kept.setting)?);
             let is = || vec![truth.last.get(&name).cloned()];
-            let originals = truth.ours.get(&name).cloned().unwrap_or_else(is);
+            // A run that was refused left the record as it was.
+            let earlier = doubted_files.get(&name).map(|of| of.originals.clone());
+            let known = truth.ours.get(&name).cloned().or(earlier);
+            let originals = known.unwrap_or_else(is);
             let wanted = contents_of(&kept.setting).map(|(_, contents)| Some(contents));
             Some((name, Doubted { originals, wanted }))
         });
@@ -1491,7 +1503,8 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188, 4_030_129])
             .chain([31_005_591, 31_006_956, 31_008_626, 31_017_147, 32_000_981])
             .chain([
-                33_003_000, 33_004_835, 33_005_207, 33_006_125, 33_055_200, 33_064_072, 33_086_969,
+                33_184_089, 33_186_364, 33_003_000, 33_004_835, 33_005_207, 33_006_125, 33_055_200,
+                33_064_072, 33_086_969,
             ])
             .collect::<Vec<u64>>(),
     };

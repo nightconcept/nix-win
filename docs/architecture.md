@@ -153,7 +153,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
     longer as nix-win last left or found it: also one that nix-win never wrote, since it was as wanted already, one that
     someone deleted, and one that someone set back to what it was before nix-win. Only the edit that the config asks for
     now is let through. `--force` replaces what step 2 found, and no
-    more: one that was edited later stays, and the switch ends as partial.
+    more: one that was edited later stays, and the switch ends as partial. What `--force` was given for also holds for
+    the next switch when that one was stopped; the copy is in `replaced/`.
     `check` and `dry-activate` name such a file apart from what is set again and say that a switch wouldn't start; `check`
     then fails.
   - **What the config drops** stays, whatever it is, and is named. The exception is a file
