@@ -26,7 +26,9 @@ takes the `win-rebuild.exe` beside it when that has the right hash, and download
 runner is ours. Start it by hand for a branch. The runner has no Scoop, so the tests that copy one pass there without doing
 anything. Each night, and by hand, the `e2e` job brings a Scoop and runs those tests and `just e2e`.
 
-Every step but the one that publishes first takes the job's token out of its environment, with `scripts/remove-token.ps1`.
+The runner gives the job's token, which can write to this repo, to every step. In `windows.yml` and `release.yml` two use it: the one that publishes, and
+`actions/checkout`, which doesn't start without a token. `persist-credentials: false` keeps it out of the clone's Git settings
+afterwards. Every other step takes it out of its environment before it starts anything, with `scripts/remove-token.ps1`.
 
 What the runner runs is pinned. To update one, change it here:
 

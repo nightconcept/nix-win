@@ -26,6 +26,9 @@ foreach ($workflow in $workflows) {
         if (-not $publishes) { Assert-That ($step -match 'run: (\|\s+)?\./scripts/(remove-token|ci-toolchain)\.ps1') "$name takes the token away first" }
     }
 }
+$script = [Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/ci-toolchain.ps1", [ref]$null, [ref]$null)
+$first = $script.EndBlock.Statements[0].Extent.Text
+Assert-That ($first -eq '& "$PSScriptRoot/remove-token.ps1"') "ci-toolchain.ps1 takes the token away before all else, not after '$first'"
 $names = 'GITHUB_TOKEN', 'FORGEJO_TOKEN', 'GITEA_TOKEN', 'ACTIONS_RUNTIME_TOKEN'
 foreach ($name in $names) { Set-Item "env:$name" secret }
 & scripts/remove-token.ps1

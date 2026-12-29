@@ -5,6 +5,7 @@ that .mise.toml names, and the sh that just needs. The runner keeps what it inst
 #requires -Version 7
 param([string]$Cache = 'C:\ci-cache\nix-win')
 
+& "$PSScriptRoot/remove-token.ps1"
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $buildToolsVersion = '117.14.47'
@@ -43,7 +44,6 @@ try {
         Move-Item "$folder.new" $folder
     }
 
-    & "$PSScriptRoot/remove-token.ps1"
     $set = [ordered]@{ CARGO_HOME = "$Cache\cargo"; RUSTUP_HOME = "$Cache\rustup" }
     foreach ($name in $set.Keys) { Set-Item "env:$name" $set[$name] }
     $env:MISE_DATA_DIR = "$Cache\mise-data"
