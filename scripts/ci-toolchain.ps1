@@ -7,6 +7,7 @@ param([string]$Cache = 'C:\ci-cache\nix-win')
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$buildToolsVersion = '117.14.47'
 $miseVersion = '2026.12.15'
 $miseSha256 = '4345c17c966052197a368ec7c25effeb249760c6ecf9158955a63318600303db'
 
@@ -22,7 +23,7 @@ $turn = [Threading.Mutex]::new($false, 'Global\nix-win-ci-toolchain')
 try { $null = $turn.WaitOne() } catch [Threading.AbandonedMutexException] { 'an earlier job was stopped here' }
 try {
     if (-not (Find-BuildTools)) {
-        choco install visualstudio2022buildtools -y --no-progress --execution-timeout 7000 --package-parameters '--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --locale en-US'
+        choco install visualstudio2022buildtools --version $buildToolsVersion -y --no-progress --execution-timeout 7000 --package-parameters '--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --locale en-US'
         # 3010 asks for a restart of Windows, which the compiler doesn't need.
         if ($LASTEXITCODE -notin 0, 3010 -or -not (Find-BuildTools)) { throw "choco couldn't install the build tools ($LASTEXITCODE)" }
     }
@@ -42,10 +43,7 @@ try {
         Move-Item "$folder.new" $folder
     }
 
-    # mise would send the job's token for the forge to GitHub.
-    foreach ($name in 'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_API_TOKEN', 'MISE_GITHUB_TOKEN', 'FORGEJO_TOKEN', 'GITEA_TOKEN') {
-        Remove-Item "env:$name" -ErrorAction Ignore
-    }
+    & "$PSScriptRoot/remove-token.ps1"
     $set = [ordered]@{ CARGO_HOME = "$Cache\cargo"; RUSTUP_HOME = "$Cache\rustup" }
     foreach ($name in $set.Keys) { Set-Item "env:$name" $set[$name] }
     $env:MISE_DATA_DIR = "$Cache\mise-data"

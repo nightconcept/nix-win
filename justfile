@@ -13,6 +13,7 @@ test-scripts:
     sh tests/cargo-test.sh
     env -u PSModulePath powershell -NoProfile -ExecutionPolicy Bypass -File tests/run.ps1
     pwsh -NoProfile -File tests/publish-release.ps1
+    pwsh -NoProfile -File tests/workflows.ps1
 
 fmt:
     cargo fmt --all -- --check

@@ -42,7 +42,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
-      - uses: https://data.forgejo.org/actions/checkout@v4
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -50,7 +50,9 @@ jobs:
         run: ./scripts/ci-toolchain.ps1
 
       - name: Run the gate
-        run: just check
+        run: |
+          ./scripts/remove-token.ps1
+          just check
 
   e2e:
     name: End-to-end tests with nova-nix and Scoop
@@ -58,7 +60,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
-      - uses: https://data.forgejo.org/actions/checkout@v4
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -70,6 +72,7 @@ jobs:
           # v0.6.0
           SCOOP_COMMIT: e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f
         run: |
+          ./scripts/remove-token.ps1
           $PSNativeCommandUseErrorActionPreference = $true
           $scoop = "$env:RUNNER_TEMP\scoop"
           git init --quiet "$scoop\apps\scoop\current"
@@ -78,7 +81,11 @@ jobs:
           "SCOOP=$scoop" >> $env:GITHUB_ENV
 
       - name: Run the tests that copy Scoop
-        run: just test --package nix-win-packages --test scoop_real
+        run: |
+          ./scripts/remove-token.ps1
+          just test --package nix-win-packages --test scoop_real
 
       - name: Run the end-to-end tests
-        run: just e2e
+        run: |
+          ./scripts/remove-token.ps1
+          just e2e
