@@ -276,6 +276,17 @@ pub trait Kind: Serialize + DeserializeOwned {
         Ok(())
     }
 
+    /// Refuse to begin while something that it needs isn't there. Asked before anything is written.
+    fn check_ready(&self, _pc: &Pc) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether an apply puts back what the setting no longer asks for after its writes, and not
+    /// before them.
+    fn drops_last(&self) -> bool {
+        false
+    }
+
     /// Refuse to write over what isn't nix-win's to replace, as far as the record tells.
     fn check_replaces(&self, _live: &Self::State, _record: &Record<Self::State>) -> Result<()> {
         Ok(())
@@ -318,6 +329,17 @@ pub trait Kind: Serialize + DeserializeOwned {
 
     fn plan_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Undo {
         Undo::of(live, record)
+    }
+
+    /// What an undo puts back, and a note on it. It differs from the original of the record where that
+    /// would no longer work. The record keeps the original.
+    fn goes_back_to(
+        &self,
+        _pc: &Pc,
+        _live: &Self::State,
+        record: &Record<Self::State>,
+    ) -> Result<(Self::State, Option<String>)> {
+        Ok((record.original.clone(), None))
     }
 
     /// Put back the original where `live` still has what nix-win left there.
@@ -435,7 +457,11 @@ pub trait Kind: Serialize + DeserializeOwned {
                 bail!("someone else changed it while this ran, so it stays as it is");
             }
             self.check_replaces(&live, record)?;
-            let dropped = self.put_back_dropped(pc, &live, record)?;
+            self.check_ready(pc)?;
+            let dropped = match self.drops_last() {
+                true => Outcome::default(),
+                false => self.put_back_dropped(pc, &live, record)?,
+            };
             let live = if dropped.changed {
                 self.read(pc)?
             } else {
@@ -444,12 +470,15 @@ pub trait Kind: Serialize + DeserializeOwned {
             Ok((live, dropped))
         })();
         // An error that says that nothing was written leaves no doubt about that.
-        let (live, dropped) = prepared.inspect_err(|_| record.close())?;
+        let (live, mut dropped) = prepared.inspect_err(|_| record.close())?;
         let mut outcome = match self.keep(&live, record) {
             Some(outcome) => outcome,
             None => {
                 let mut outcome = self.write_recorded(pc, &live, record)?;
                 outcome.notes.extend(self.remark(&live));
+                if self.drops_last() {
+                    dropped = self.put_back_dropped(pc, &self.read(pc)?, record)?;
+                }
                 outcome
             }
         };
@@ -598,12 +627,15 @@ pub trait Kind: Serialize + DeserializeOwned {
         self.check_record(record)?;
         let live = self.read(pc)?;
         self.catch_up(pc, &live, record);
-        if let Some(outcome) = self.nothing_to_undo(&live, record) {
+        let (original, note) = self.goes_back_to(pc, &live, record)?;
+        let mut goal = record.clone();
+        goal.original = original;
+        if let Some(outcome) = self.nothing_to_undo(&live, &goal) {
             return Ok(outcome);
         }
-        let left = self.changed_by_hand(&live, record);
+        let left = self.changed_by_hand(&live, &goal);
         let begun = record.clone();
-        let done = self.put_back(pc, &live, record);
+        let done = self.put_back(pc, &live, &goal);
         let written = self.write_down(pc, record, &live);
         if written.is_err() && begun.is_undoing() {
             // As after a kill: `settle` then knows that it was an undo.
@@ -611,6 +643,7 @@ pub trait Kind: Serialize + DeserializeOwned {
         }
         let mut outcome = done?;
         outcome.changed &= written?;
+        outcome.notes.extend(note);
         if outcome.pending.is_none() && outcome.changed_by_hand.is_none() {
             outcome.changed_by_hand = left;
         }

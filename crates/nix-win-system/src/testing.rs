@@ -22,8 +22,10 @@ use crate::shortcut::Link;
 use crate::task::{FoundTask, Tasks, without_enabled};
 
 mod explorer;
+mod folders;
 
 pub use explorer::{Fault, NextFault, Pinning, band, pins_of, restart_unseen, set_pins};
+pub use folders::opens_folders;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FakeService {

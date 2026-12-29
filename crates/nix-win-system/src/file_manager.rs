@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
@@ -7,10 +8,20 @@ use crate::Pc;
 use crate::record::Record;
 use crate::registry::{Data, RegistryValue, ValueState};
 use crate::setting::{Comparison, Kind, Outcome, Part, Undo};
+use crate::taskbar::expand;
 
 const WIN_E_CLASS: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 
 const ARKE_CLASS: &str = "{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}";
+
+/// Where a [`State`] has the program of Arke's class.
+const SERVER: usize = 0;
+
+/// Where it has the `DelegateExecute` and the command of each way to open a folder.
+const VERBS: [(usize, usize); 3] = [(1, 2), (3, 4), (6, 5)];
+
+/// The states of `values_of_any`, in their order.
+type State = [ValueState; 7];
 
 /// The program that opens folders, in place of File Explorer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,15 +75,95 @@ impl FileManager {
         };
         arke.values()
     }
+
+    /// The program, when it isn't there.
+    pub fn missing_program(&self, pc: &Pc) -> Result<Option<String>> {
+        let program = self.program();
+        let is_there = pc.files.is_file(Path::new(&program))?;
+        Ok((!is_there).then_some(program))
+    }
+
+    /// Why folders don't open in the program, when it isn't there.
+    pub fn check_program(&self, pc: &Pc) -> Result<()> {
+        match self.missing_program(pc)? {
+            Some(program) => bail!(
+                "{program} isn't there, so folders don't open in it; install its app, or change \
+                 shell.fileManager"
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether folders would open in a program that isn't there any more.
+    pub fn opens_nothing(&self, pc: &Pc) -> Result<bool> {
+        let live = self.read(pc)?;
+        VERBS
+            .iter()
+            .try_fold(false, |dead, verb| Ok(dead || is_dead(pc, &live, *verb)?))
+    }
 }
 
-fn plan_values(live: &[ValueState; 7], record: &Record<[ValueState; 7]>) -> [Undo; 7] {
+fn plan_values(live: &State, record: &Record<State>) -> [Undo; 7] {
     std::array::from_fn(|at| live[at].plan_undo(&record.part(|values| values[at].clone())))
 }
 
+fn text(state: &ValueState) -> Option<String> {
+    state.value.as_ref()?.as_text()
+}
+
+fn calls_arke(state: &State, (delegate, _): (usize, usize)) -> bool {
+    text(&state[delegate]).is_some_and(|class| class.eq_ignore_ascii_case(ARKE_CLASS))
+}
+
+// The program that a command starts, when it names it by its full path.
+fn program_of(command: &str) -> Option<PathBuf> {
+    let command = command.trim_start();
+    let program = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => {
+            let end = command.to_ascii_lowercase().find(".exe")? + ".exe".len();
+            command.get(..end)?
+        }
+    };
+    let program = PathBuf::from(expand(program).ok()?);
+    program.is_absolute().then_some(program)
+}
+
+// Whether this way to open a folder leads to nothing. Without a `DelegateExecute` of the user, that
+// of every user counts, which is File Explorer's. A class other than Arke's, or a command without
+// a full path, is taken to work.
+fn is_dead(pc: &Pc, state: &State, verb: (usize, usize)) -> Result<bool> {
+    let command = match text(&state[verb.0]) {
+        Some(_) if calls_arke(state, verb) => &state[SERVER],
+        Some(class) if class.is_empty() => &state[verb.1],
+        _ => return Ok(false),
+    };
+    let Some(command) = text(command) else {
+        return Ok(command.value.is_none());
+    };
+    match program_of(&command) {
+        Some(program) => Ok(!pc.files.is_file(&program)?),
+        None => Ok(false),
+    }
+}
+
+// The order of the writes towards `target`, in which a folder opens in something after each of them:
+// a program is there before anything leads to it, and goes after everything that did.
+fn order_towards(target: &State) -> Vec<usize> {
+    let mut order = Vec::new();
+    for (delegate, command) in VERBS {
+        order.extend(match target[delegate].value {
+            None => [delegate, command],
+            Some(_) => [command, delegate],
+        });
+    }
+    let calls_arke = VERBS.iter().any(|verb| calls_arke(target, *verb));
+    order.insert(if calls_arke { 0 } else { order.len() }, SERVER);
+    order
+}
+
 impl Kind for FileManager {
-    /// The states of `values_of_any`, in their order.
-    type State = [ValueState; 7];
+    type State = State;
 
     fn target(&self) -> String {
         "the program that opens folders".into()
@@ -182,13 +273,32 @@ impl Kind for FileManager {
         }
     }
 
-    fn write(&self, pc: &Pc, _: &Self::State) -> Result<Outcome> {
-        let program = self.program();
-        if !pc.files.is_file(Path::new(&program))? {
-            bail!("{program} isn't there, so folders keep opening as they do now");
+    // What opens folders now stays while the program isn't there.
+    fn check_ready(&self, pc: &Pc) -> Result<()> {
+        self.check_program(pc)
+    }
+
+    // The class of Arke goes only after the verbs that call it.
+    fn drops_last(&self) -> bool {
+        true
+    }
+
+    fn write(&self, pc: &Pc, live: &Self::State) -> Result<Outcome> {
+        let places = Self::values_of_any()?;
+        let values = self.values()?;
+        let wanted = |at: usize| values.iter().find(|value| value.key() == places[at].key());
+        let mut target = live.clone();
+        for (at, state) in target.iter_mut().enumerate() {
+            if let Some(value) = wanted(at) {
+                state.value = value.value.to_raw();
+            }
         }
-        for value in self.values()? {
-            value.write(pc, &value.read(pc)?)?;
+        for at in order_towards(&target) {
+            if let Some(value) = wanted(at)
+                && value.compare(&live[at]) != Comparison::Same
+            {
+                value.write(pc, &live[at])?;
+            }
         }
         Ok(Outcome::changed())
     }
@@ -214,17 +324,81 @@ impl Kind for FileManager {
         })
     }
 
+    // Each write of an undo either was made or wasn't. What it took away can be the original too,
+    // whose program was gone.
+    fn after_lost_undo(&self, live: &Self::State, record: &Record<Self::State>) -> Self::State {
+        std::array::from_fn(|at| {
+            let (is, original) = (&live[at].value, &record.original[at].value);
+            let is_ours = *original != record.applied[at].value;
+            match is_ours && (is.is_none() || is == original) {
+                true => live[at].clone(),
+                false => record.applied[at].clone(),
+            }
+        })
+    }
+
+    // Not to a program that is gone: then File Explorer opens the folders.
+    fn goes_back_to(
+        &self,
+        pc: &Pc,
+        live: &Self::State,
+        record: &Record<Self::State>,
+    ) -> Result<(Self::State, Option<String>)> {
+        let mut original = record.original.clone();
+        let mut gone = BTreeSet::new();
+        for verb in VERBS {
+            if is_dead(pc, &record.original, verb)? {
+                gone.extend([verb.0, verb.1]);
+                gone.extend(calls_arke(&record.original, verb).then_some(SERVER));
+            }
+        }
+        // What someone else wrote since isn't about the original.
+        gone.retain(|at| {
+            let live = &live[*at].value;
+            [
+                &None,
+                &record.original[*at].value,
+                &record.applied[*at].value,
+            ]
+            .contains(&live)
+        });
+        for at in &gone {
+            original[*at].value = None;
+        }
+        let note = "what opened folders before isn't there any more, so File Explorer opens them";
+        Ok((original, (!gone.is_empty()).then(|| note.to_string())))
+    }
+
     fn put_back(
         &self,
         pc: &Pc,
         live: &Self::State,
         record: &Record<Self::State>,
     ) -> Result<Outcome> {
-        let plans = plan_values(live, record);
+        let mut plans = plan_values(live, record);
+        let target = |plans: &[Undo; 7]| -> State {
+            std::array::from_fn(|at| match plans[at] {
+                Undo::PutBack => record.original[at].clone(),
+                _ => live[at].clone(),
+            })
+        };
+        // Someone else changed a part of this way, and with the rest of the original it would lead to
+        // nothing.
+        for verb in VERBS {
+            if is_dead(pc, &target(&plans), verb)? && !is_dead(pc, live, verb)? {
+                for at in [verb.0, verb.1] {
+                    plans[at] = Undo::Nothing;
+                }
+                if calls_arke(live, verb) {
+                    plans[SERVER] = Undo::Nothing;
+                }
+            }
+        }
         let places = Self::values_of_any()?;
-        for ((place, original), plan) in places.iter().zip(&record.original).zip(plans).rev() {
-            if plan == Undo::PutBack {
-                original.put_back(&*pc.registry, &place.key, &place.name)?;
+        for at in order_towards(&target(&plans)) {
+            if plans[at] == Undo::PutBack {
+                let place = &places[at];
+                record.original[at].put_back(&*pc.registry, &place.key, &place.name)?;
             }
         }
         Ok(Outcome::changed())
@@ -234,7 +408,8 @@ impl Kind for FileManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::FakePc;
+    use crate::registry::RawValue;
+    use crate::testing::{FakePc, opens_folders};
 
     fn listed(program: &str) -> Vec<(String, String, String)> {
         let manager = FileManager {
@@ -317,6 +492,126 @@ mod tests {
         assert!(!manager.apply(&pc, &mut record).unwrap().changed);
         manager.undo(&pc, &mut record).unwrap();
         assert!(fake.world().registry.is_empty());
+    }
+
+    #[test]
+    fn folders_open_in_something_after_a_kill_at_any_write() {
+        let all = [
+            "C:\\old\\arke.exe",
+            "C:\\new\\arke.exe",
+            "C:\\a.exe",
+            "C:\\b.exe",
+        ];
+        let manager = |program: &str| FileManager {
+            program: program.into(),
+        };
+        let programs = || [None].into_iter().chain(all.map(Some));
+        let mut kills = 0;
+        for (before, from) in programs().flat_map(|one| all.map(|other| (one, other))) {
+            // To another program, or back.
+            for to in programs() {
+                for writes in 0.. {
+                    let case = format!("{before:?}, {from} to {to:?} after {writes}");
+                    let fake = FakePc::default();
+                    let pc = fake.pc();
+                    for program in all {
+                        pc.files.write(program.as_ref(), b"").unwrap();
+                    }
+                    if let Some(before) = before {
+                        manager(before).apply_once(&pc).unwrap();
+                    }
+                    let registry = fake.world().registry.clone();
+                    let mut record = manager(from).record(&pc, None).unwrap();
+                    manager(from).apply(&pc, &mut record).unwrap();
+                    let run = |record: &mut Record<State>| match to {
+                        Some(to) => {
+                            *record = manager(to).record(&pc, Some(record)).unwrap();
+                            manager(to).open(&pc, record);
+                            let mut saved = record.clone();
+                            let done = manager(to).apply(&pc, record);
+                            if done.is_err() {
+                                std::mem::swap(record, &mut saved);
+                                manager(to).settle(&manager(to).read(&pc).unwrap(), record);
+                            }
+                            done.is_ok()
+                        }
+                        None => {
+                            record.begin_undo();
+                            let saved = record.clone();
+                            let done = manager(from).undo(&pc, record);
+                            if done.is_err() {
+                                *record = saved;
+                                manager(from).settle(&manager(from).read(&pc).unwrap(), record);
+                            }
+                            done.is_ok_and(|done| done.changed_by_hand.is_none())
+                        }
+                    };
+                    fake.refuse_after(writes, true);
+                    run(&mut record);
+                    let was_refused = fake.refuse_none();
+                    let ways = opens_folders(&pc);
+                    assert!(ways.iter().all(Option::is_some), "{case}: {ways:?}");
+                    assert!(run(&mut record), "{case}");
+                    let program = to.or(before).unwrap_or("explorer");
+                    assert_eq!(
+                        opens_folders(&pc),
+                        [0; 3].map(|_| Some(program.into())),
+                        "{case}"
+                    );
+                    let last = manager(to.unwrap_or(from));
+                    last.undo(&pc, &mut record).unwrap();
+                    assert_eq!(fake.world().registry, registry, "{case}");
+                    if !was_refused {
+                        break;
+                    }
+                    kills += 1;
+                }
+            }
+        }
+        assert!(kills > 500, "{kills}");
+    }
+
+    // What opens a folder is made of several values, and someone else changed one of them.
+    #[test]
+    fn an_edit_is_told_apart_from_a_program_that_is_gone() {
+        let manager = |program: &str| FileManager {
+            program: program.into(),
+        };
+        let (old, new, other) = ("C:\\old\\arke.exe", "C:\\new\\arke.exe", "C:\\a.exe");
+        // The program that opened folders before, that of nix-win, the value that someone changes and
+        // to what, and whether they changed something of nix-win.
+        for (before, from, at, text, is_ours) in [
+            (old, other, SERVER, "C:\\mine.exe", false),
+            (old, new, 2, "\"C:\\mine.exe\"", true),
+            (other, new, 2, "\"C:\\gone.exe\"", true),
+        ] {
+            let fake = FakePc::default();
+            let pc = fake.pc();
+            for program in [old, new, other, "C:\\mine.exe"] {
+                pc.files.write(program.as_ref(), b"").unwrap();
+            }
+            manager(before).apply_once(&pc).unwrap();
+            let mut record = manager(from).record(&pc, None).unwrap();
+            manager(from).apply(&pc, &mut record).unwrap();
+            let edited = &FileManager::values_of_any().unwrap()[at];
+            let value = RawValue::text(text);
+            pc.registry.set(&edited.key, &edited.name, &value).unwrap();
+            pc.files.remove(old.as_ref()).unwrap();
+
+            let undone = manager(from).undo(&pc, &mut record).unwrap();
+            assert_eq!(
+                undone.changed_by_hand.is_some(),
+                is_ours,
+                "{before}, {from}"
+            );
+            let now = pc.registry.get(&edited.key, &edited.name).unwrap();
+            assert_eq!(now, Some(value));
+            let ways = opens_folders(&pc);
+            assert!(
+                ways.iter().all(Option::is_some),
+                "{before}, {from}: {ways:?}"
+            );
+        }
     }
 
     #[test]
