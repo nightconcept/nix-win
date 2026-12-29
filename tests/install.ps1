@@ -81,11 +81,11 @@ if (Test-Path '$pc\fail-scoop-at-path') { exit 3 }
 `$old = `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
 Set-ItemProperty 'HKCU:\$registry\$Name\user' Path "`$ScoopDir\shims;`$old" -Type ExpandString
 "@
-    # Says that it is there, and ends when its slow- file is gone.
+    # Says that it is there, and ends when its slow- file is gone. Without a limit, a broken lock would hang the tests.
     Write-File "$pc\wait.ps1" @"
 param([string]`$Name)
 Set-Content "$pc\waits-`$Name" ''
-while (Test-Path "$pc\slow-`$Name") { Start-Sleep -Milliseconds 50 }
+foreach (`$try in 1..600) { if (Test-Path "$pc\slow-`$Name") { Start-Sleep -Milliseconds 50 } }
 "@
     # As Git for Windows is set up.
     Write-File "$pc\gitconfig" "[core]`n`tautocrlf = true`n"
