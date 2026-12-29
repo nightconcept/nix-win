@@ -86,7 +86,10 @@ pub trait Administrator {
 
 /// The package managers, all of them together.
 pub trait Apps {
-    fn compare(&self, plan: &Path, goal: AppsGoal) -> Result<Box<dyn AppChanges>>;
+    /// `None` when neither the plan nor the goal has to do with apps.
+    fn compare(&self, plan: &Path, goal: AppsGoal) -> Result<Option<Box<dyn AppChanges>>>;
+    /// Undo what a run that was killed at the apps left behind besides them.
+    fn clean_up(&self) -> Result<()>;
 }
 
 pub enum AppsGoal {
@@ -95,14 +98,17 @@ pub enum AppsGoal {
     Rollback(Vec<Value>),
 }
 
+/// They keep every other run away from the apps for as long as they are there.
 pub trait AppChanges {
+    /// The changes, and each app that stays as it is for a reason worth knowing.
     fn lines(&self) -> Vec<String>;
+    fn has_changes(&self) -> bool;
     /// What applying them couldn't do.
     fn problems(&self) -> Vec<String>;
     /// The record to save in case the run ends while it applies them.
     fn expected(&self) -> Value;
-    /// Does what it can. Gives the record of that also with an error.
-    fn apply(&self, say: &dyn Fn(&str)) -> (Value, Result<()>);
+    /// Does what it can. Gives the record of that, and what isn't as wanted.
+    fn apply(&self, say: &dyn Fn(&str)) -> (Value, Vec<String>);
 }
 
 /// Everything a switch works with.
@@ -372,7 +378,7 @@ impl Engine<'_> {
         let mut changes = Changes {
             user: user.text,
             refused_by_nova_nix,
-            apps: apps.transpose()?,
+            apps: apps.transpose()?.flatten(),
             lines: Vec::new(),
             changed: Vec::new(),
             changed_places: BTreeSet::new(),
@@ -700,10 +706,17 @@ impl Engine<'_> {
         if let Some(refusal) = changes.refusal(target, force) {
             bail!("nothing was changed: {refusal}");
         }
+        let apps = changes.apps().map(|apps| apps.lines()).unwrap_or_default();
+        if !apps.is_empty() {
+            (self.say)("Apps:");
+            apps.iter()
+                .for_each(|line| (self.say)(&format!("  {line}")));
+        }
         for line in changes.lines() {
             (self.say)(&line);
         }
         changes.say_changed(self.say, force);
+        let were_stopped = open.state.apps_were_stopped();
         let generation = self.begin(open, wanted, target, &changes)?;
         let mut work = Work {
             engine: self,
@@ -728,7 +741,7 @@ impl Engine<'_> {
             let key = edited.setting.key();
             work.adopted.insert(key, (edited.found, edited.taken));
         }
-        work.apps(changes.apps.as_deref())?;
+        work.apps(changes.apps, were_stopped)?;
         if work.settings(wanted, &changes.leaving)? {
             work.explorer()?;
             work.scripts(wanted)?;
@@ -833,6 +846,9 @@ impl Engine<'_> {
             left: BTreeSet::new(),
             replaces_by_nova_nix: Vec::new(),
         };
+        if work.open.state.apps_were_stopped() {
+            work.clean_up_apps();
+        }
         let kept = work.open.state.settings.iter();
         let mut all: BTreeSet<String> = kept.map(|kept| kept.setting.key()).collect();
         for (key, error) in unread {
@@ -913,18 +929,30 @@ impl Work<'_, '_> {
         Ok(None)
     }
 
-    fn apps(&mut self, changes: Option<&dyn AppChanges>) -> Result<()> {
+    // Before the settings, which can need an app: a task its program, a taskbar pin its file.
+    fn apps(&mut self, changes: Option<Box<dyn AppChanges>>, were_stopped: bool) -> Result<()> {
         if let Some(changes) = changes {
             self.last_run()?.apps = Some(changes.expected());
             self.open.save()?;
-            let (record, result) = changes.apply(self.engine.say);
-            self.last_run()?.apps = Some(record);
-            if let Err(error) = result {
-                self.done.problems.push(format!("{error:#}"));
+            let (record, problems) = changes.apply(self.engine.say);
+            let run = self.last_run()?;
+            run.apps = Some(record);
+            run.apps_done = problems.is_empty();
+            self.done.problems.extend(problems);
+        } else {
+            if were_stopped {
+                self.clean_up_apps();
             }
+            self.last_run()?.apps_done = true;
         }
-        self.last_run()?.apps_done = true;
         self.open.save()
+    }
+
+    fn clean_up_apps(&mut self) {
+        let done = self.engine.apps.map(|apps| apps.clean_up());
+        if let Some(Err(error)) = done {
+            self.done.problems.push(format!("{error:#}"));
+        }
     }
 
     fn last_run(&mut self) -> Result<&mut Run> {

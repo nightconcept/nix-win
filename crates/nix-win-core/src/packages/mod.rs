@@ -10,11 +10,14 @@
 //! 4. [`Packages::apply`] carries them out. Call it without changes too: it also cleans up what a killed
 //!    run left. Keep the [`AppRecord`] it gives in place of the expected one, also when it gives problems.
 //!
+//! `of_a_switch` does these steps for the engine.
+//!
 //! A generation can be applied more than once, and each time adds a record. A rollback needs all that were
 //! made since the older generation was the current one.
 //!
 //! [`Applier`]: crate::kinds::Applier
 
+mod of_a_switch;
 mod versions;
 mod wanted;
 
@@ -31,6 +34,7 @@ use nix_win_packages::{
 use crate::run_lock::Held;
 
 pub use nix_win_packages::AppRecord;
+pub(crate) use of_a_switch::Managers;
 pub use versions::Updated;
 pub use wanted::Wanted;
 

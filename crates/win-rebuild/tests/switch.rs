@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 struct Bench {
     dir: tempfile::TempDir,
     key: String,
+    /// The folder of a stand-in for npm.
+    npm: Option<PathBuf>,
 }
 
 impl Drop for Bench {
@@ -53,6 +55,29 @@ echo 1 change; nothing was changed
 exit /b 0
 "#;
 
+/// Keeps each package in a file of its own. It fails for one that has a file `breaks-<name>`, and waits
+/// while there is a file `hold`.
+const NPM: &str = r#"@echo off
+if "%~1"=="ls" goto ls
+if "%~1"=="view" echo "1.0.0"& exit /b 0
+for /f "tokens=1,2 delims=@" %%a in ("%~3") do set name=%%a& set version=%%b
+if not exist "%~dp0hold" goto go_on
+echo x > "%~dp0begun"
+:wait
+ping -n 1 127.0.0.1 >nul
+if exist "%~dp0hold" goto wait
+:go_on
+if exist "%~dp0breaks-%name%" echo npm error %name% is broken 1>&2& exit /b 1
+if "%~1"=="install" echo ,"%name%":{"version":"%version%"}>"%~dp0apps\%name%"
+if "%~1"=="uninstall" del "%~dp0apps\%name%"
+exit /b 0
+:ls
+echo {"dependencies":{"npm":{"version":"1.0.0"}
+type "%~dp0apps\*" 2>nul
+echo }}
+exit /b 0
+"#;
+
 fn bench() -> Bench {
     let dir = tempfile::Builder::new()
         .prefix("nix-win-test-")
@@ -60,7 +85,11 @@ fn bench() -> Bench {
         .unwrap();
     let name = dir.path().file_name().unwrap().to_string_lossy();
     let key = format!("HKCU\\Software\\{name}");
-    let bench = Bench { dir, key };
+    let bench = Bench {
+        dir,
+        key,
+        npm: None,
+    };
     let lock = json!({ "version": 7, "root": "root", "nodes": { "root": {} } });
     let declared = json!({ "inputs": {}, "arguments": [] });
     for (file, text) in [
@@ -124,7 +153,39 @@ impl Bench {
             .env("NIX_WIN_CACHE", self.at("cache"))
             .env("NIX_WIN_NOVA_NIX", self.at("nova-nix.cmd"))
             .env("USERPROFILE", self.at("home"));
+        if let Some(npm) = &self.npm {
+            // And not the one of this PC.
+            let path = format!("{};C:\\Windows\\System32", npm.display());
+            command.env("PATH", path);
+        }
         command
+    }
+
+    fn with_npm(mut self, folder: &str, installed: &[(&str, &str)]) -> Self {
+        let folder = self.at(folder);
+        std::fs::create_dir_all(folder.join("apps")).unwrap();
+        std::fs::write(folder.join("npm.cmd"), NPM.replace('\n', "\r\n")).unwrap();
+        for (name, version) in installed {
+            let line = format!(",\"{name}\":{{\"version\":\"{version}\"}}\r\n");
+            std::fs::write(folder.join("apps").join(name), line).unwrap();
+        }
+        self.npm = Some(folder);
+        self
+    }
+
+    /// The apps of npm, each as `name version`.
+    fn apps(&self) -> Vec<String> {
+        let folder = self.npm.as_ref().unwrap().join("apps");
+        let files = std::fs::read_dir(folder).unwrap();
+        let mut apps: Vec<String> = files
+            .map(|file| read(&file.unwrap().path()))
+            .map(|line| {
+                let words: Vec<&str> = line.split('"').collect();
+                format!("{} {}", words[1], words[5])
+            })
+            .collect();
+        apps.sort();
+        apps
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -211,6 +272,16 @@ impl Bench {
 
 fn entry(kind: &str, option: &str, value: Value) -> Value {
     json!({ "kind": kind, "level": "system", "option": option, "needsAdmin": false, "value": value })
+}
+
+fn npm(cleanup: &str, apps: &[(&str, &str)]) -> Vec<Value> {
+    let settings = json!({ "cleanup": cleanup, "versionsFile": null });
+    let app = |(name, version): &(&str, &str)| {
+        let app = json!({ "name": name, "version": version });
+        entry("npm", "npm.packages", json!({ "app": app }))
+    };
+    let settings = entry("npm", "npm", json!({ "settings": settings }));
+    [settings].into_iter().chain(apps.iter().map(app)).collect()
 }
 
 fn shown(output: &Output) -> String {
@@ -777,4 +848,148 @@ fn a_read_only_file_is_named_as_what_is_in_the_way() {
     bench.works(&["switch"]);
     assert_eq!(read(&bench.at("f")), "ours");
     bench.works(&["restore"]);
+}
+
+#[test]
+fn apps_come_and_go_with_the_generations_and_a_restore_leaves_them() {
+    let bench = bench().with_npm("cache/npm", &[("theirs", "1.0.0"), ("old", "3.0.0")]);
+    bench.config(json!(npm("none", &[("one", "1.0.0")])));
+    let listed = bench.works(&["dry-activate"]);
+    assert!(listed.contains("npm: install one 1.0.0"), "{listed}");
+    assert!(!listed.contains("theirs"), "{listed}");
+    assert_eq!(bench.apps(), ["old 3.0.0", "theirs 1.0.0"]);
+    let status = bench.works(&["switch"]);
+    assert!(status.contains("Generation 1 is current"), "{status}");
+    assert_eq!(bench.apps(), ["old 3.0.0", "one 1.0.0", "theirs 1.0.0"]);
+    let status = bench.works(&["status"]);
+    assert!(
+        status.contains("This PC is as the config wants it"),
+        "{status}"
+    );
+
+    // Now the config says that what it doesn't have goes.
+    let second = npm(
+        "uninstall",
+        &[("one", "2.0.0"), ("two", "1.0.0"), ("old", "3.0.0")],
+    );
+    bench.config(json!(second));
+    let changes = [
+        "npm: update one 1.0.0 -> 2.0.0",
+        "npm: install two 1.0.0",
+        "npm: uninstall theirs",
+    ];
+    for command in ["check", "dry-activate", "switch"] {
+        let listed = bench.works(&[command]);
+        for change in changes {
+            assert!(listed.contains(&format!("\n  {change}\n")), "{listed}");
+        }
+    }
+    assert_eq!(bench.apps(), ["old 3.0.0", "one 2.0.0", "two 1.0.0"]);
+
+    let said = bench.works(&["--rollback"]);
+    let lost = "npm: theirs was there, and nix-win uninstalled it since.";
+    assert!(said.contains(lost), "{said}");
+    assert_eq!(bench.apps(), ["old 3.0.0", "one 1.0.0"]);
+    let status = bench.works(&["status"]);
+    assert!(!status.contains("npm"), "{status}");
+
+    let by_hand = bench.npm.as_ref().unwrap().join("apps/one");
+    std::fs::remove_file(by_hand).unwrap();
+    let status = bench.fails(&["status"]);
+    assert!(status.contains("npm: install one 1.0.0"), "{status}");
+    bench.works(&["--switch-generation", "1"]);
+
+    assert!(
+        bench
+            .works(&["restore"])
+            .contains("The apps stay installed")
+    );
+    assert_eq!(bench.apps(), ["old 3.0.0", "one 1.0.0"]);
+
+    bench.config(json!(npm("uninstall", &[])));
+    bench.works(&["switch"]);
+    let status = bench.works(&["status"]);
+    let left =
+        "Apps that stay as they are:\n  npm: leave undeclared packages: no packages are declared";
+    assert!(status.contains(left), "{status}");
+    assert_eq!(bench.apps(), ["old 3.0.0", "one 1.0.0"]);
+}
+
+#[test]
+fn an_app_that_fails_stops_neither_the_others_nor_the_settings() {
+    let bench = bench().with_npm("cache/npm", &[]);
+    let breaks = bench.at("cache/npm/breaks-one");
+    std::fs::write(&breaks, "").unwrap();
+    let mut entries = npm("none", &[("one", "1.0.0"), ("two", "1.0.0")]);
+    entries.push(bench.file("f", "ours"));
+    bench.config(json!(entries));
+    let said = bench.fails(&["switch"]);
+    let failed = "Failed:\n  npm: one: npm install failed: npm error one is broken";
+    assert!(said.contains(failed), "{said}");
+    assert!(
+        said.contains("run win-rebuild switch to do the rest"),
+        "{said}"
+    );
+    assert_eq!(bench.apps(), ["two 1.0.0"]);
+    assert_eq!(read(&bench.at("f")), "ours");
+    let listed = bench.works(&["--list-generations"]);
+    assert!(listed.contains("in part, 1 failed"), "{listed}");
+    let status = bench.fails(&["status"]);
+    assert!(status.contains("npm: install one 1.0.0"), "{status}");
+
+    std::fs::remove_file(breaks).unwrap();
+    bench.works(&["switch"]);
+    assert_eq!(bench.apps(), ["one 1.0.0", "two 1.0.0"]);
+    bench.works(&["status"]);
+}
+
+#[test]
+fn a_run_that_is_killed_at_the_apps_forgets_none_of_them() {
+    for then in ["switch", "--rollback", "restore"] {
+        let bench = bench().with_npm("cache/npm", &[]);
+        bench.config(json!(npm("none", &[])));
+        bench.works(&["switch"]);
+        let mut entries = npm("none", &[("one", "1.0.0"), ("two", "1.0.0")]);
+        entries.push(bench.file("f", "ours"));
+        bench.config(json!(entries));
+        let at = |name: &str| bench.at("cache/npm").join(name);
+        std::fs::write(at("hold"), "").unwrap();
+        let mut child = bench.command(&["switch"]);
+        let mut child = child.stderr(Stdio::null()).spawn().unwrap();
+        while !at("begun").exists() {
+            assert_eq!(child.try_wait().unwrap(), None);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // As if npm had got that far.
+        std::fs::remove_file(at("hold")).unwrap();
+        std::fs::write(at("apps/one"), ",\"one\":{\"version\":\"1.0.0\"}\r\n").unwrap();
+        let status = bench.fails(&["status"]);
+        assert!(status.contains("ended before it was done"), "{status}");
+        assert!(status.contains("npm: install two"), "{status}");
+
+        let said = bench.works(&[then]);
+        let both = ["one 1.0.0", "two 1.0.0"];
+        assert_eq!(
+            bench.apps(),
+            both[..if then == "switch" { 2 } else { 1 }],
+            "{then}"
+        );
+        assert_eq!(bench.at("f").exists(), then == "switch");
+        let is_named = said.contains("npm: leave one: a run that was to change it was stopped");
+        assert_eq!(is_named, then == "--rollback", "{said}");
+    }
+}
+
+#[test]
+fn with_a_cache_of_its_own_a_switch_changes_no_app_of_the_pc() {
+    let bench = bench().with_npm("npm of the PC", &[]);
+    bench.config(json!(npm("none", &[("one", "1.0.0")])));
+    let said = bench.fails(&["switch"]);
+    assert!(
+        said.contains("npm: nothing is changed: NIX_WIN_CACHE is set"),
+        "{said}"
+    );
+    assert_eq!(bench.apps(), [""; 0]);
 }

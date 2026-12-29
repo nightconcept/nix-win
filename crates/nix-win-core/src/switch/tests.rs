@@ -11,11 +11,14 @@ use nix_win_system::testing::{
 use nix_win_system::{Contents, Key, RawValue, StartType, nova_nix_takes};
 use serde_json::json;
 
+use self::apps::{FakeApps, npm_entries};
 use super::*;
+use crate::packages;
 use crate::state::Disk;
 use crate::wanted::Want;
 
 mod any_failure;
+mod apps;
 mod edits;
 
 /// A PC, everything a switch works with on it, and the state that was saved last.
@@ -317,89 +320,6 @@ impl UserPart for FakeNova {
     }
 }
 
-/// A package manager that only knows names. An app called `broken` fails.
-#[derive(Clone)]
-struct FakeApps {
-    fake: FakePc,
-    meanwhile: Meanwhile,
-    plans: Rc<RefCell<BTreeMap<PathBuf, BTreeSet<String>>>>,
-    installed: Rc<RefCell<BTreeSet<String>>>,
-    since: Rc<RefCell<Vec<Value>>>,
-}
-
-struct FakeChanges {
-    apps: FakeApps,
-    install: Vec<String>,
-    remove: Vec<String>,
-}
-
-impl Apps for FakeApps {
-    fn compare(&self, plan: &Path, goal: AppsGoal) -> Result<Box<dyn AppChanges>> {
-        let wanted = self.plans.borrow().get(plan).cloned().unwrap_or_default();
-        let installed = self.installed.borrow();
-        let since = match goal {
-            AppsGoal::Switch => Vec::new(),
-            AppsGoal::Rollback(since) => since,
-        };
-        let added: BTreeSet<&str> = since
-            .iter()
-            .flat_map(|record| record["installed"].as_array().unwrap())
-            .filter_map(Value::as_str)
-            .collect();
-        let remove = installed.iter().filter(|app| added.contains(app.as_str()));
-        let remove = remove.filter(|app| !wanted.contains(*app));
-        let changes = FakeChanges {
-            apps: self.clone(),
-            remove: remove.cloned().collect(),
-            install: wanted.difference(&installed).cloned().collect(),
-        };
-        *self.since.borrow_mut() = since;
-        Ok(Box::new(changes))
-    }
-}
-
-impl AppChanges for FakeChanges {
-    fn lines(&self) -> Vec<String> {
-        self.install
-            .iter()
-            .map(|app| format!("install {app}"))
-            .collect()
-    }
-
-    fn problems(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn expected(&self) -> Value {
-        json!({ "installed": self.install, "expected": true })
-    }
-
-    fn apply(&self, _: &dyn Fn(&str)) -> (Value, Result<()>) {
-        self.apps.meanwhile.reached(Moment::Apps);
-        let mut done = Vec::new();
-        let mut failed = Vec::new();
-        for app in &self.install {
-            if app == "broken" || self.apps.fake.wrote().is_err() {
-                failed.push(app.clone());
-            } else {
-                self.apps.installed.borrow_mut().insert(app.clone());
-                done.push(app.clone());
-            }
-        }
-        for app in &self.remove {
-            match self.apps.fake.wrote() {
-                Ok(()) => drop(self.apps.installed.borrow_mut().remove(app)),
-                Err(_) => failed.push(app.clone()),
-            }
-        }
-        let result = match failed.as_slice() {
-            [] => Ok(()),
-            failed => Err(anyhow::anyhow!("these apps failed: {}", failed.join(", "))),
-        };
-        (json!({ "installed": done }), result)
-    }
-}
-
 fn bench() -> Bench {
     let temp = tempfile::tempdir().unwrap();
     let fake = FakePc::default();
@@ -432,14 +352,8 @@ fn bench() -> Bench {
             waited: Cell::default(),
             prompts: Cell::default(),
         },
+        apps: FakeApps::new(&fake, temp.path(), &meanwhile),
         temp,
-        apps: FakeApps {
-            fake: fake.clone(),
-            meanwhile: meanwhile.clone(),
-            plans: Rc::default(),
-            installed: Rc::default(),
-            since: Rc::default(),
-        },
         fake,
         seen,
         meanwhile,
@@ -478,12 +392,12 @@ impl Bench {
         }
     }
 
-    fn with_apps(&self, wanted: &Wanted, apps: &[&str]) {
-        let apps = apps.iter().map(|app| app.to_string()).collect();
-        self.apps
-            .plans
-            .borrow_mut()
-            .insert(wanted.path.clone(), apps);
+    /// Each app as `name version`.
+    fn with_apps(&self, wanted: &Wanted, cleanup: &str, apps: &[&str]) {
+        let (apps, errors) = packages::Wanted::of_entries(&npm_entries(cleanup, apps));
+        assert_eq!(errors, [""; 0]);
+        let mut plans = self.apps.plans.borrow_mut();
+        plans.insert(wanted.path.clone(), apps);
     }
 
     fn state(&self) -> State {
@@ -1054,35 +968,6 @@ fn the_same_plan_again_makes_no_generation_and_changes_nothing() {
     assert_eq!(bench.state().settings, saved.settings);
     let said = bench.said.borrow();
     assert!(!said.iter().any(|text| text.contains("administrator")));
-}
-
-#[test]
-fn a_rollback_takes_the_apps_that_came_since_and_makes_no_generation() {
-    let bench = bench();
-    let plans = [bench.plan("1", vec![]), bench.plan("2", vec![])];
-    bench.with_apps(&plans[0], &["git"]);
-    bench.with_apps(&plans[1], &["git", "vim"]);
-    for plan in &plans {
-        bench.switch(plan);
-    }
-    bench.apps.installed.borrow_mut().insert("theirs".into());
-    let done = bench.rollback(&plans[0], 1);
-    assert_eq!(done.generation, Some(1));
-    let installed: Vec<String> = bench.apps.installed.borrow().iter().cloned().collect();
-    assert_eq!(installed, ["git", "theirs"]);
-    let state = bench.state();
-    assert_eq!((state.current, state.generations.len()), (Some(1), 2));
-    assert_eq!(bench.apps.since.borrow().len(), 1);
-}
-
-#[test]
-fn an_app_that_fails_is_named_and_the_settings_are_still_applied() {
-    let bench = bench();
-    let plan = bench.plan("1", vec![binary("A", "01")]);
-    bench.with_apps(&plan, &["broken", "git"]);
-    let done = bench.switch(&plan);
-    assert_eq!(done.problems, ["these apps failed: broken"]);
-    assert_ne!(live(&bench, &binary("A", "01")), json!("absent"));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use nix_win_system::{Record, Setting};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::switch::Administrator;
+use crate::switch::{Administrator, Target};
 
 const VERSION: u64 = 1;
 
@@ -65,7 +65,7 @@ pub struct Run {
     pub generation: u64,
     /// It went back from a later generation, or goes on with a run that did.
     pub back: bool,
-    /// The package managers did what this generation asks, or said what they couldn't.
+    /// The package managers did all that this generation asks.
     pub apps_done: bool,
     pub apps: Option<Value>,
 }
@@ -118,35 +118,43 @@ impl State {
             .with_context(|| format!("there is no generation before {current}"))
     }
 
-    /// The command that goes on with what the user last asked for. A new config is always the newest
+    /// What the user last asked for, unless that was a `restore`. A new config is always the newest
     /// generation, so any other was asked for by its number.
-    pub fn command_to_go_on(&self) -> String {
+    pub fn target(&self) -> Option<Target> {
         let newest = self.generations.iter().map(|g| g.number).max();
-        match self.current {
+        self.current.map(|number| match newest == Some(number) {
+            true => Target::Config,
+            false => Target::Generation(number),
+        })
+    }
+
+    /// The command that goes on with that.
+    pub fn command_to_go_on(&self) -> String {
+        match self.target() {
             None => "win-rebuild restore".into(),
-            Some(number) if Some(number) == newest => "win-rebuild switch".into(),
-            Some(number) => format!("win-rebuild --switch-generation {number}"),
+            Some(Target::Config) => "win-rebuild switch".into(),
+            Some(Target::Generation(number)) => {
+                format!("win-rebuild --switch-generation {number}")
+            }
         }
     }
 
-    /// The records of the apps that came and went since a generation was last current. Those of a
-    /// rollback to it that didn't finish are among them.
+    /// Whether a run that was at the package managers was killed or couldn't do it all, and none did
+    /// since. A killed one can have left something behind.
+    pub fn apps_were_stopped(&self) -> bool {
+        let since = self.runs.iter().rev().take_while(|run| !run.apps_done);
+        since.filter(|run| run.apps.is_some()).count() > 0
+    }
+
+    /// The records of the apps that came and went since the apps were last as a generation asks, or
+    /// since the first try of it. Those of a rollback to it that didn't get that far are among them.
     pub fn apps_since(&self, generation: u64) -> Vec<Value> {
         let of_it = |run: &Run| run.generation == generation;
-        let tries = self.runs.iter().rev().take_while(|run| of_it(run)).count();
-        let before = &self.runs[..self.runs.len() - tries];
-        let start = match self
-            .runs
-            .iter()
-            .rposition(|run| of_it(run) && run.apps_done)
-        {
-            Some(at) => at + 1,
-            None => match before.iter().rposition(of_it) {
-                Some(at) => at + 1,
-                None => before.len(),
-            },
-        };
-        let since = self.runs[start..].iter();
+        let runs = &self.runs;
+        let last = runs.iter().rposition(|run| of_it(run) && run.apps_done);
+        let first = || runs.iter().position(of_it);
+        let start = last.or_else(first).map_or(runs.len(), |at| at + 1);
+        let since = runs[start..].iter();
         since.filter_map(|run| run.apps.clone()).collect()
     }
 
@@ -359,7 +367,18 @@ mod tests {
             // The first try of the older generation didn't finish either.
             (&[(1, false), (2, true)], 1, json!([1])),
             (&[(1, false), (2, true), (1, false)], 1, json!([1, 2])),
-            (&[(1, false)], 1, json!([0])),
+            // One that couldn't uninstall an app forgets it neither with the next config nor when
+            // something always fails there.
+            (
+                &[(1, true), (2, true), (1, false), (3, true)],
+                1,
+                json!([1, 2, 3]),
+            ),
+            (
+                &[(1, false), (2, true), (1, false), (3, true)],
+                1,
+                json!([1, 2, 3]),
+            ),
         ] {
             assert_eq!(json!(state(runs).apps_since(to)), since, "{runs:?} to {to}");
         }

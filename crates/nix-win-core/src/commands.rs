@@ -1,9 +1,9 @@
 //! What each win-rebuild command does.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
-use nix_win_packages::SystemRunner;
 use nix_win_system::elevate::{self, Elevated, Operation, Turn};
 use nix_win_system::{NoExplorer, Pc};
 use serde_json::Value;
@@ -11,22 +11,24 @@ use serde_json::Value;
 use crate::flake::{self, FlakeRef, utc_stamp};
 use crate::kinds::Appliers;
 use crate::nova::{NovaNix, OVERRIDE};
-use crate::packages::{self, Goal, Packages, Updated};
+use crate::packages::{self, Managers, Packages, Updated};
 use crate::plan::{Built, Plan, User};
-use crate::run_lock::{Held, RunLock};
+use crate::run_lock::Held;
 use crate::state::{Ended, Generation, Open, State, Store};
-use crate::switch::{Administrator, Apps, CHANGED, Changes, Done, Engine, Target};
+use crate::switch::{
+    Administrator, AppChanges, Apps, AppsGoal, CHANGED, Changes, Done, Engine, Target,
+};
 use crate::wanted::Wanted;
 
 /// Names another cache folder, for tests and development. What nix-win did to the PC is then
-/// remembered there too, every administrator step counts as declined, and Explorer is left alone.
+/// remembered there too, every administrator step counts as declined, Explorer is left alone, and only
+/// a Scoop or npm in that folder is changed.
 pub const CACHE_OVERRIDE: &str = "NIX_WIN_CACHE";
 
 /// The hidden command that carries out the administrator's step.
 pub const ELEVATED_STEP: &str = "elevated-step";
 
 const NOT_APPLIED: &str = "In the config, but not implemented yet:";
-const APPS_LATER: &str = "A switch doesn't install, update or remove apps yet";
 
 /// Where win-rebuild runs, read once at its start.
 pub struct Environment {
@@ -40,8 +42,8 @@ pub struct Environment {
     pub show_trace: bool,
     pub pc: Pc,
     pub administrator: Box<dyn Administrator>,
-    /// `None` leaves the apps alone.
-    pub apps: Option<Box<dyn Apps>>,
+    /// Change no app outside of this folder.
+    pub apps_only_in: Option<PathBuf>,
 }
 
 struct ByPrompt {
@@ -82,11 +84,13 @@ impl Environment {
     pub fn of_this_pc() -> Result<Self> {
         let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
         let mut pc = Pc::live()?;
+        let mut apps_only_in = None;
         let (cache, administrator): (PathBuf, Box<dyn Administrator>) = match var(CACHE_OVERRIDE) {
             Some(dir) => {
                 let cache = std::path::absolute(dir)?;
                 pc.keep_files_in(&cache);
                 pc.explorer = Box::new(NoExplorer);
+                apps_only_in = Some(cache.clone());
                 (cache, Box::new(Nobody))
             }
             None => {
@@ -108,7 +112,7 @@ impl Environment {
             show_trace: false,
             pc,
             administrator,
-            apps: None,
+            apps_only_in,
         })
     }
 
@@ -127,11 +131,22 @@ pub fn elevated_step(args: &[String]) -> i32 {
     elevate::serve(args)
 }
 
+impl Apps for Session<'_> {
+    fn compare(&self, plan: &Path, goal: AppsGoal) -> Result<Option<Box<dyn AppChanges>>> {
+        let wanted = packages::Wanted::of_plan(&Plan::read(plan)?)?;
+        self.managers.compare(&wanted, goal, self.say)
+    }
+
+    fn clean_up(&self) -> Result<()> {
+        self.with_packages(|packages| packages.clean_up())?
+    }
+}
+
 pub struct Session<'a> {
     pub(crate) environment: Environment,
     appliers: Appliers,
     nova: NovaNix,
-    lock: RunLock,
+    managers: Rc<Managers>,
     pub(crate) say: &'a dyn Fn(&str),
 }
 
@@ -145,8 +160,9 @@ impl<'a> Session<'a> {
         let program = environment.nova_nix.clone();
         let mut nova = NovaNix::find(cache, &pc.folders.nova_nix, program, say)?;
         nova.show_trace = environment.show_trace;
+        let only_in = environment.apps_only_in.clone();
         Ok(Self {
-            lock: RunLock::new(&environment.cache),
+            managers: Rc::new(Managers::of_this_pc(cache.clone(), only_in)),
             environment,
             appliers,
             nova,
@@ -193,38 +209,19 @@ impl<'a> Session<'a> {
 
     /// The only way a command takes the lock. One that holds it can call the others.
     pub fn hold_lock(&self) -> Result<Held> {
-        self.lock.hold(self.say)
+        self.managers.lock.hold(self.say)
     }
 
     fn with_packages<T>(&self, work: impl FnOnce(&Packages) -> T) -> Result<T> {
-        let cache = &self.environment.cache;
-        let held = self.hold_lock()?;
-        let var = |name: &str| std::env::var(name).ok();
-        Ok(work(&Packages::new(cache, &SystemRunner, &var, &held)))
+        Ok(self.managers.with(&self.hold_lock()?, work))
     }
 
-    /// The apps of a plan, or `None` when it has none. A switch doesn't apply them yet.
-    fn packages_of(plan: &Path) -> Result<Option<packages::Wanted>> {
+    // The apps of a plan, as text for a dry run.
+    fn apps(plan: &Path, changes: &Changes) -> Result<String> {
         let wanted = packages::Wanted::of_plan(&Plan::read(plan)?)?;
-        Ok((!wanted.counts().is_empty()).then_some(wanted))
-    }
-
-    fn say_package_problems(&self, plan: &Path) -> Result<()> {
-        if let Some(wanted) = Self::packages_of(plan)? {
-            let changes = self.with_packages(|packages| packages.compare(&wanted, Goal::Switch))?;
-            for problem in changes.problems() {
-                (self.say)(&problem.to_string());
-            }
-        }
-        Ok(())
-    }
-
-    fn package_changes(&self, plan: &Path) -> Result<String> {
-        let Some(wanted) = Self::packages_of(plan)? else {
+        let Some(changes) = changes.apps() else {
             return Ok(String::new());
         };
-        (self.say)("Looking at the installed apps");
-        let changes = self.with_packages(|packages| packages.compare(&wanted, Goal::Switch))?;
         let counts: Vec<_> = wanted
             .counts()
             .iter()
@@ -238,12 +235,11 @@ impl<'a> Session<'a> {
             [] => "  no changes\n".to_string(),
             lines => indented(&lines.join("\n")),
         });
-        let problems: Vec<_> = changes.problems().map(ToString::to_string).collect();
+        let problems = changes.problems();
         if !problems.is_empty() {
-            out.push_str("\nWhat a switch couldn't do, so it would end with an error:\n");
+            out.push_str("\nWhat a switch couldn't do, so it would end only in part:\n");
             out.push_str(&indented(&problems.join("\n")));
         }
-        out.push_str(&format!("\n{APPS_LATER}\n"));
         Ok(out)
     }
 
@@ -254,9 +250,17 @@ impl<'a> Session<'a> {
     /// Build, and compare the plan with this PC.
     pub fn check(&self, flake: &FlakeRef) -> Result<PathBuf> {
         let path = self.build(flake)?;
-        let changes = self.changes(&self.look()?, &self.wanted(&path)?)?;
+        let changes = self.changes(&self.look()?, &self.wanted(&path)?, Target::Config)?;
         changes.say_changed(self.say, false);
-        self.say_package_problems(&path)?;
+        if let Some(apps) = changes.apps() {
+            let lines = [apps.lines(), apps.problems()].concat();
+            if !lines.is_empty() {
+                (self.say)(&format!(
+                    "Apps:\n{}",
+                    indented(&lines.join("\n")).trim_end()
+                ));
+            }
+        }
         if let Some(refusal) = changes.refusal(Target::Config, false) {
             bail!("a switch wouldn't start: {refusal}");
         }
@@ -268,7 +272,7 @@ impl<'a> Session<'a> {
             pc: &self.environment.pc,
             user: &self.nova,
             administrator: &*self.environment.administrator,
-            apps: self.environment.apps.as_deref(),
+            apps: Some(self),
             say: self.say,
         }
     }
@@ -301,23 +305,23 @@ impl<'a> Session<'a> {
         Ok(current.transpose()?.map(plan))
     }
 
-    fn changes(&self, state: &State, wanted: &Wanted) -> Result<Changes> {
+    fn changes(&self, state: &State, wanted: &Wanted, target: Target) -> Result<Changes> {
         let previous = self.plan_of_current(state)?;
         let engine = self.engine();
-        engine.compare(state, previous.as_deref(), wanted, Target::Config)
+        engine.compare(state, previous.as_deref(), wanted, target)
     }
 
     /// The current generation, what it wants, and how the PC stands to that. It writes only to the
     /// cache.
     pub(crate) fn current(&self, state: &State) -> Result<Option<(Generation, Changes)>> {
-        let Some(number) = state.current else {
+        let (Some(number), Some(target)) = (state.current, state.target()) else {
             return Ok(None);
         };
         let generation = state.generation(number)?.clone();
         // It may have been split between nova-nix and win-rebuild in another way.
         let plan = Built::read(&self.environment.state.plan_of(&generation))?;
         let plan = plan.write(&self.environment.cache.join("plans"), &self.appliers)?;
-        let changes = self.changes(state, &self.wanted(&plan)?)?;
+        let changes = self.changes(state, &self.wanted(&plan)?, target)?;
         Ok(Some((generation, changes)))
     }
 
@@ -335,7 +339,7 @@ impl<'a> Session<'a> {
                 user.name, user.home
             ));
         }
-        let changes = self.changes(&self.look()?, &wanted)?;
+        let changes = self.changes(&self.look()?, &wanted, Target::Config)?;
         let mut part = |title: &str, lines: &str| {
             out.push_str(&format!("{title}\n"));
             out.push_str(&match lines.trim() {
@@ -348,10 +352,14 @@ impl<'a> Session<'a> {
             None => &changes.user,
         };
         part("Your settings, by nova-nix:", user);
-        if let Some(apps) = changes.apps() {
-            let lines = [apps.lines(), apps.problems()].concat();
-            part("\nApps:", &lines.join("\n"));
-        }
+        out.push_str(&Self::apps(&wanted.path, &changes)?);
+        let mut part = |title: &str, lines: &str| {
+            out.push_str(&format!("{title}\n"));
+            out.push_str(&match lines.trim() {
+                "" => "  no changes\n".to_string(),
+                _ => indented(lines),
+            });
+        };
         part(
             "\nEverything else, by win-rebuild:",
             &changes.lines().join("\n"),
@@ -363,7 +371,6 @@ impl<'a> Session<'a> {
         if !wanted.not_applied.is_empty() {
             part(&format!("\n{NOT_APPLIED}"), &wanted.not_applied.join("\n"));
         }
-        out.push_str(&self.package_changes(&wanted.path)?);
         if changes.restarts_explorer {
             out.push_str(
                 "\nExplorer restarts at the end; while a folder window is open, that waits for a \
@@ -427,9 +434,6 @@ impl<'a> Session<'a> {
         let plan = built.write(&environment.state.plans(), &self.appliers)?;
         let wanted = self.wanted(&plan)?;
         self.say_not_applied(&wanted);
-        if Self::packages_of(&wanted.path)?.is_some() {
-            (self.say)(APPS_LATER);
-        }
         let engine = self.engine();
         let done = engine.switch(open, previous.as_deref(), &wanted, target, force)?;
         if let Some(number) = done.generation {
@@ -531,7 +535,7 @@ mod tests {
             show_trace: false,
             pc: nix_win_system::testing::FakePc::default().pc(),
             administrator: Box::new(Nobody),
-            apps: None,
+            apps_only_in: None,
         };
         let say = |text: &str| panic!("{text}");
         let session = Session::new(environment, Appliers::standard(), &say).unwrap();

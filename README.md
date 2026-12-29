@@ -3,7 +3,7 @@
 nix-darwin and Home Manager for Windows. Describe a PC in a Nix flake, and `win-rebuild` puts its files,
 settings, services and apps (Scoop, winget, npm) in that state.
 
-Not ready for use: `win-rebuild switch` works for files, variables and settings, and does not install apps yet.
+Not ready for use: `win-rebuild switch` applies files, variables, settings and apps, but has only run in tests so far.
 
 nix-win needs no WSL. [nova-nix](https://github.com/Novavero-AI/nova-nix) reads the Nix code, and Home Manager's own modules
 are loaded where they work on Windows.

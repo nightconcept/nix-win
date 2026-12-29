@@ -21,6 +21,7 @@ impl Session<'_> {
     pub fn status(&self) -> Result<Status> {
         let state = self.look()?;
         let mut text = String::new();
+        let mut as_it_is = String::new();
         let mut is_clean = true;
         let go_on = state.command_to_go_on();
         let mut differs = |title: &str, lines: &str| {
@@ -59,10 +60,17 @@ impl Session<'_> {
                 if let Some(why) = &changes.refused_by_nova_nix {
                     differs("nova-nix refuses your settings:", why);
                 }
-                let apps = changes.apps().map(|apps| [apps.lines(), apps.problems()]);
-                let apps = apps.map(|lines| lines.concat()).unwrap_or_default();
-                if !apps.is_empty() {
-                    differs("Apps:", &apps.join("\n"));
+                if let Some(apps) = changes.apps() {
+                    let problems = apps.problems();
+                    let is_as_wanted = problems.is_empty() && !apps.has_changes();
+                    let lines = [apps.lines(), problems].concat().join("\n");
+                    match is_as_wanted {
+                        true if lines.is_empty() => {}
+                        true => {
+                            as_it_is = format!("Apps that stay as they are:\n{}", indented(&lines))
+                        }
+                        false => differs("Apps:", &lines),
+                    }
                 }
                 let own = changes.differences();
                 if !own.is_empty() {
@@ -86,7 +94,7 @@ impl Session<'_> {
             text.push_str("This PC is as the config wants it\n");
         }
         Ok(Status {
-            text: format!("{head}{text}"),
+            text: format!("{head}{text}{as_it_is}"),
             is_clean,
         })
     }
