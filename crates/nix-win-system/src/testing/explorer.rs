@@ -1,5 +1,6 @@
 //! An Explorer in memory, which reads the layout of the taskbar as Windows' own does.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
@@ -26,8 +27,9 @@ pub enum Fault {
 pub type NextFault = Arc<Mutex<Option<Fault>>>;
 
 /// An Explorer that pins what a changed layout names as it starts, and keeps the pins that the
-/// user made since the last one. Asking it to exit or to start counts as a write of nix-win; what
-/// it writes itself is never refused.
+/// user made since the last one. It drops a pin whose link isn't there, and gives the pins of the layout
+/// links of its own. Asking it to exit or to start counts as a write of nix-win; what it writes
+/// itself is never refused.
 #[derive(Clone)]
 pub struct Pinning {
     fake: FakePc,
@@ -90,10 +92,22 @@ impl Pinning {
         let mut now = self.now.lock().unwrap();
         now.is_down = false;
         now.trouble = fault.map(|fault| (fault, 0));
+        self.drop_pins_without_a_link()?;
         match fault {
             Some(Fault::ReadsAfter(_)) => Ok(false),
             _ => self.pin_the_layout(&mut now, fault != Some(Fault::TellsNoTime)),
         }
+    }
+
+    fn drop_pins_without_a_link(&self) -> Result<()> {
+        let pc = self.windows.pc();
+        let pins = pins_of(&pc);
+        let mut left = pins.clone();
+        left.retain(|pin| pc.files.is_file(&link_of(&pc, pin)).unwrap());
+        if left != pins {
+            band(&pc, "", "Favorites", &serde_json::to_vec(&left)?);
+        }
+        Ok(())
     }
 
     fn pin_the_layout(&self, now: &mut Now, tells_time: bool) -> Result<bool> {
@@ -133,7 +147,11 @@ impl Pinning {
             }
             None => Vec::new(),
         };
-        set_pins(&pc, &[named, users].concat());
+        set_pins(&pc, &[named.clone(), users].concat());
+        for pin in named {
+            let link = format!("{pin} of the layout");
+            pc.files.write(&link_of(&pc, &pin), link.as_bytes())?;
+        }
         band(&pc, "", "EnterprisePinData", &[1]);
         Ok(true)
     }
@@ -217,14 +235,26 @@ pub fn pins_of(pc: &Pc) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The link beside a pin.
+fn link_of(pc: &Pc, pin: &str) -> PathBuf {
+    let name = format!("{}.lnk", pin.replace(['\\', ':'], "_"));
+    pc.folders.pinned.join(PINNED[0]).join(name)
+}
+
+/// Pin these and no others. A pin that was there keeps its link.
 pub fn set_pins(pc: &Pc, pins: &[String]) {
     band(pc, "", "Favorites", &serde_json::to_vec(pins).unwrap());
     let folder = pc.folders.pinned.join(PINNED[0]);
+    let links: Vec<PathBuf> = pins.iter().map(|pin| link_of(pc, pin)).collect();
     for link in pc.files.list(&folder).unwrap().into_keys() {
-        pc.files.remove(&folder.join(link)).unwrap();
+        let link = folder.join(link);
+        if !links.contains(&link) {
+            pc.files.remove(&link).unwrap();
+        }
     }
-    for pin in pins {
-        let link = folder.join(format!("{}.lnk", pin.replace(['\\', ':'], "_")));
-        pc.files.write(&link, pin.as_bytes()).unwrap();
+    for (pin, link) in pins.iter().zip(links) {
+        if !pc.files.is_file(&link).unwrap() {
+            pc.files.write(&link, pin.as_bytes()).unwrap();
+        }
     }
 }
