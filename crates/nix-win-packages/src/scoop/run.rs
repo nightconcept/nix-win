@@ -166,8 +166,7 @@ impl Scoop<'_> {
         report: &mut Report,
     ) {
         let is_uninstall = |change: &&Change| change.action == Action::Uninstall;
-        let uninstalls: Vec<_> = plan.changes.iter().filter(is_uninstall).collect();
-        for (at, change) in uninstalls.iter().copied().enumerate() {
+        for change in plan.changes.iter().filter(is_uninstall) {
             let still_needed = if failed_buckets.is_empty() {
                 plan.observed.needed_by(failed.iter().cloned(), |_| false)
             } else {
@@ -191,11 +190,10 @@ impl Scoop<'_> {
             };
             let with_data = plan.changes.contains(&purge);
             say(&change.to_string());
-            let going: BTreeSet<_> = uninstalls[at + 1..].iter().map(|c| lower(c)).collect();
             let result = self.watch(plan, change, report, || {
                 self.uninstall(&change.name, with_data, || {
                     refuse(&change.name, &failed)?;
-                    self.refuse_needed(&change.name, plan, &going)
+                    self.refuse_needed(&change.name, plan)
                 })
             });
             if !report.record(change, result) {
@@ -277,9 +275,9 @@ impl Scoop<'_> {
         Ok(())
     }
 
-    /// An app that stays can have come to need it after the plan was made, with an update by hand. `going`
-    /// are the apps that this run removes after it.
-    fn refuse_needed(&self, app: &str, plan: &Plan, going: &BTreeSet<String>) -> Result<()> {
+    /// An app can have come to need it after the plan was made, with an update by hand. Those that the plan
+    /// removes and that needed it by then are gone already.
+    fn refuse_needed(&self, app: &str, plan: &Plan) -> Result<()> {
         let app = app.to_ascii_lowercase();
         let installs = |app: &str| {
             let mut changes = plan.changes.iter();
@@ -287,7 +285,7 @@ impl Scoop<'_> {
         };
         for other in self.app_folders()? {
             let key = other.to_ascii_lowercase();
-            if key == app || going.contains(&key) {
+            if key == app {
                 continue;
             }
             let folder = self.setup.app_dir(&other);
