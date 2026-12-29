@@ -705,6 +705,15 @@ fn an_older_version_does_not_tell_what_a_damaged_app_needs() {
         assert!(!lines.contains("uninstall"), "{lines}");
         let told = problems(&changes).join("\n");
         assert!(told.contains("unknown what one needs"), "{told}");
+
+        let copy = r"copy `buckets\main\bucket\one.json` to `apps\one\current\scoop-manifest.json`";
+        assert!(told.contains(copy), "{told}");
+        let manifest = std::fs::read_to_string(pc.path("bucket/bucket/one.json")).unwrap();
+        pc.write("scoop/apps/one/current/scoop-manifest.json", &manifest);
+        let changes = pc.compare(&pc.scoop("zap", &["main/one"]), Goal::Switch);
+        assert_eq!(problems(&changes), [""; 0]);
+        let lines = changes.lines().join("\n");
+        assert!(lines.contains("uninstall old, and delete"), "{lines}");
     }
 }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::compare::list;
+use super::compare::{list, unknown_needs, way_out};
 use super::config::{Paused, TokenConfig, recover};
 use super::read::{NeedsNow, Record};
 use super::{Download, Installed, Manifest, Plan, Scoop, app_key, cache, is_nightly};
@@ -175,8 +175,8 @@ impl Scoop<'_> {
             let still_needed = match still_needed {
                 Ok(needed) => needed,
                 Err(app) => {
-                    let error =
-                        anyhow!("no more are removed, because it is unknown what {app} needs");
+                    let why = unknown_needs(&plan.observed, &[app]);
+                    let error = anyhow!("no more are removed, because {why}");
                     report.problem(SCOOP, "undeclared apps", &error);
                     return;
                 }
@@ -296,10 +296,19 @@ impl Scoop<'_> {
                 {
                     continue;
                 }
-                _ => bail!(
-                    "it stays with its data, because it is unknown what {other} needs now: its \
-                     installed manifest can't be read; uninstall {other} or install it again"
-                ),
+                _ => {
+                    let why = match seen {
+                        Some(seen) => way_out(seen),
+                        None => {
+                            "it changed after the changes were listed, and the next run looks at it \
+                             again"
+                                .into()
+                        }
+                    };
+                    bail!(
+                        "it stays with its data, because it is unknown what {other} needs now: {why}"
+                    )
+                }
             };
             for need in &depends {
                 match app_key(need) {
@@ -900,7 +909,11 @@ mod tests {
         world.gone = vec!["app"];
         let report = world.apply(&world.runner());
         assert_eq!(world.version("extra").as_deref(), Some("1.0"));
-        assert!(lines(&report).last().unwrap().contains("unknown what app"));
+        let told = lines(&report);
+        let way_out =
+            r"copy `buckets\main\bucket\app.json` to `apps\app\current\scoop-manifest.json`";
+        assert!(told.last().unwrap().contains("unknown what app"));
+        assert!(told.last().unwrap().contains(way_out), "{told:?}");
 
         world.gone.clear();
         let report = world.apply(&world.runner());
@@ -988,6 +1001,8 @@ mod tests {
             Failed,
             /// The plan installs it, which fails.
             Missing,
+            /// Someone installs it since the plan was made, and nothing is linked yet.
+            Unseen,
         }
         use Seen::*;
         let damaged = ("current/scoop-manifest.json", "{");
@@ -1016,6 +1031,7 @@ mod tests {
             (Missing, &[damaged, record], false),
             (Missing, &[some], false),
             (Missing, &[], true),
+            (Unseen, &[], false),
         ] {
             let mut world = World::new();
             world.bucket("main", REV);
@@ -1026,7 +1042,7 @@ mod tests {
             if seen == Missing {
                 world.offer("main", "other", &[]);
                 world.declare("main", "other");
-            } else {
+            } else if seen != Unseen {
                 // From a bucket that isn't declared, so the plan leaves it.
                 world.install("theirs", "other", "2.0", Some(&[]));
                 let other = world.observed.apps.last_mut().unwrap();
@@ -1075,6 +1091,13 @@ mod tests {
             );
             let why = "extra: it stays with its data, because it is unknown what other needs now";
             assert_eq!(told.contains(why), !goes, "{seen:?} {now:?}: {told}");
+            let way_out = r"to `apps\other\current\scoop-manifest.json`";
+            let is_damaged = !goes && ![Missing, Unseen].contains(&seen);
+            assert_eq!(
+                told.contains(way_out),
+                is_damaged,
+                "{seen:?} {now:?}: {told}"
+            );
         }
     }
 

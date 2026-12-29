@@ -707,8 +707,7 @@ fn remove(
         let names = list(&observed.unlisted);
         Some(format!("Scoop doesn't say what {names} is"))
     } else if !protected.unknown.is_empty() {
-        let names = list(&protected.unknown);
-        Some(format!("it is unknown what {names} needs"))
+        Some(unknown_needs(observed, &protected.unknown))
     } else {
         None
     };
@@ -767,7 +766,8 @@ fn remove(
             !stays
         }),
         Err(app) => {
-            let message = format!("none are removed, because it is unknown what {app} needs");
+            let why = unknown_needs(observed, &[app]);
+            let message = format!("none are removed, because {why}");
             plan.problem(SCOOP, UNDECLARED, message);
             return Ok(());
         }
@@ -782,6 +782,28 @@ fn remove(
     Ok(())
 }
 
+pub(super) fn unknown_needs(observed: &Observed, apps: &[String]) -> String {
+    let what = format!("it is unknown what {} needs", list(apps));
+    let mut installed = apps.iter().filter_map(|app| observed.installed(app));
+    match installed.find(|app| app.depends.is_none() && !app.never_came()) {
+        Some(app) => format!("{what}: {}", way_out(app)),
+        None => what,
+    }
+}
+
+/// Of an app whose installed manifest can't be read. `scoop uninstall` fails for one with saved data.
+pub(super) fn way_out(app: &Installed) -> String {
+    let name = &app.name;
+    let manifest = match &app.bucket {
+        Some(bucket) => format!("copy `buckets\\{bucket}\\bucket\\{name}.json`"),
+        None => "copy its manifest".into(),
+    };
+    format!(
+        "the installed manifest of {name} is missing or damaged. In Scoop's folder, {manifest} to \
+         `apps\\{name}\\current\\scoop-manifest.json`, and run this again"
+    )
+}
+
 fn why_not_removed(app: &Installed, running: Option<&BTreeSet<String>>) -> Option<String> {
     let name = &app.name;
     if app.unreadable {
@@ -794,7 +816,8 @@ fn why_not_removed(app: &Installed, running: Option<&BTreeSet<String>>) -> Optio
     if app.failed {
         return Some(format!(
             "it is not declared, but its install never finished, so it is left as it is; \
-             `scoop uninstall {name}` removes it"
+             `scoop uninstall {name}` removes it. If its folder stays, delete `apps\\{name}` in \
+             Scoop's folder"
         ));
     }
     if app.depends.is_none() {
@@ -1019,7 +1042,20 @@ mod tests {
         desired.apps[0].hold = Some(true);
         let lines = switch(&desired, &observed);
         assert!(!lines.iter().any(|line| line.starts_with("uninstall")));
-        assert!(lines.last().unwrap().contains("unknown what app needs"));
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("unknown what app needs: the")
+        );
+
+        // It never came, and the bucket has no manifest that could be copied.
+        let app = &mut observed.apps[0];
+        (app.held, app.failed, app.version) = (false, true, None);
+        observed.buckets[0].manifests.remove("app");
+        desired.apps[0].hold = None;
+        let lines = switch(&desired, &observed);
+        assert!(lines.last().unwrap().ends_with("unknown what app needs"));
     }
 
     #[test]
@@ -1142,7 +1178,12 @@ mod tests {
     fn a_failed_or_unreadable_app_is_reported_and_never_removed() {
         let wanted = installed("app", "1.0", "main");
         for (failed, unreadable, depends, reason) in [
-            (true, false, Some(vec![]), "its install never finished"),
+            (
+                true,
+                false,
+                Some(vec![]),
+                r"its install never finished, so it is left as it is; `scoop uninstall odd` removes it. If its folder stays, delete `apps\odd` in Scoop's folder",
+            ),
             (true, true, Some(vec![]), "record can't be read"),
             (false, true, Some(vec![]), "record can't be read"),
             (false, false, None, "manifest can't be read"),
