@@ -1,0 +1,43 @@
+# Builds win-rebuild.exe and what belongs to it, and publishes them for a tag. How to make a release is in
+# docs/releasing.md. By hand, on any branch, it only builds.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up the toolchain
+        run: ./scripts/ci-toolchain.ps1
+
+      - name: Run the gate
+        run: just check
+
+      - name: Build the files
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/release-build.ps1 -Tag $env:TAG
+
+      - name: Publish the release
+        if: github.event_name == 'push'
+        env:
+          FORGE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/publish-release.ps1 -Tag $env:GITHUB_REF_NAME -Folder target/dist
