@@ -8,9 +8,14 @@ flake.nix + flake.lock ─► nova-nix eval ─► entries ─► plan ─┬─
 `win-rebuild` holds no Nix parser. Everything it writes is in `%LOCALAPPDATA%\nix-win`:
 `trees` (inputs, by `narHash`), `nova-nix`, `plans`, `store` (only if someone's Nix code fetches), `packages` (the
 package managers' scratch), `lock` (held by a run that reads or changes apps), `tmp`, `taskbar` (the
-layout of the pins), `scripts` (cleared at the next run) and `state`. Only `state` can't be made again. With `NIX_WIN_CACHE` set to another folder, every
-administrator step counts as declined, Explorer is left alone and no package manager outside that folder is changed, so a
-test of the real program can reach none of them.
+layout of the pins), `scripts` (cleared at the next run) and `state`. Only `state` can't be made again.
+
+**A trial** has `NIX_WIN_CACHE` set to another folder. Every administrator step then counts as declined, Explorer is left alone
+and no winget app is changed. npm changes something only if its program and its global folder, by `npm prefix -g`, are in
+that folder once every link is followed, and it is held to that global folder. Scoop does only if that is so for its root, its
+config, its folder for all users (`SCOOP_GLOBAL`, else below ProgramData) and its downloads. What isn't held back, and what
+such a run says: Scoop still writes your own Path and variables and makes Start menu entries. What an app's own install
+script does isn't held back either, nor are the settings of the config: files, registry values and the rest go where it says.
 
 ## Parts
 
@@ -167,6 +172,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   - **An edit that the config then asks for** is nix-win's from that switch on. The original stays the first one, so an undo
     puts back what was there before nix-win, and not the edit. When the config asks for the same as before, what someone
     added to it that no setting names, such as a hotkey of a shortcut, stays theirs: an undo leaves that shortcut and names it.
+    This doesn't hold when the config also changes from a shortcut to a file, or back: the first original is then forgotten.
+    What someone sets to just what the config asks for while the prompt is open counts as nix-win's.
 - **Edits of what nova-nix set.** nova-nix refuses all of its part for one edit, with exit code 0 in a dry run, and its
   `--force` would replace files too. So win-rebuild reads the refused items from the dry run and what they were last
   from nova-nix's record, `%LOCALAPPDATA%\nova-nix\pc\state.json`. It writes that back (`core/src/nova/edits.rs`), and
@@ -203,14 +210,15 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   user and the lookup of `pwsh` get the Path as the registry has it by then, so they find a new app.
 - **App removals** happen in step 4 too: the package managers remove and install in an order of their own. A dropped setting
   that points at a dropped app is undone only after that.
+- **What a killed run left beside the apps,** such as a pause in Scoop's config, is cleaned up by the next switch, rollback or
+  `restore`, whatever apps its plan has. When that fails, the run ends as partial and each next one tries again.
 - **The same plan again** continues the current generation and makes no new one.
 - **A rollback** makes no generation. It applies the plan of an older one in the same steps. After one that didn't
   finish, `--rollback` finishes it and goes no further.
 - **The command that goes on** with what the user last asked for is `State::command_to_go_on`: `restore`, `switch` or
   `--switch-generation N`. Every message names that one, and a test runs each command that a message names.
 - **`restore`** first says that no generation is current (**S**), then does the administrator's undos, the user's undos and
-  `nova-nix pc remove`, the last one first, and restarts Explorer as step 10 does. Apps stay; only what a killed
-  run left beside them, such as a pause in Scoop's config, is cleaned up. A setting that can't be
+  `nova-nix pc remove`, the last one first, and restarts Explorer as step 10 does. Apps stay. A setting that can't be
   read is named and stays in the state for the next `restore`; the others go back.
 - **By hand or not:** win-rebuild can tell that a setting is no longer as it left it, but not who changed it. It says only that.
 
@@ -230,6 +238,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **An app that nix-win installed and someone uninstalled and installed again** by hand counts as nix-win's in a rollback. One
   that someone had, a cleanup removed and a later config brought back counts as theirs and stays, without a word.
 - **A look waits for a switch:** `status`, `check` and `dry-activate` stand still while another run is at the apps.
+- **A second Node beside the first:** a terminal that was open before keeps the first one and its npm, so a run in it compares
+  with those. When the Nodes change, an npm package that nix-win installed and that both have is only removed from the
+  Node that was in use. A Node from winget or by hand keeps its packages elsewhere, and a list says nothing of those.
 - **A folder that is a link** (a junction) and is pointed elsewhere between two runs: nix-win knows a file by its path, so an undo
   looks in the new folder. The file in the old one stays as nix-win wrote it, and if the new one has a file with the very same
   contents, that gets the original.
@@ -324,8 +335,21 @@ their entries into a plan.
   removed, before anything changes, with "and delete its saved data" where Scoop's `zap` does that. `status` shows the same
   for the current generation, and what is held or left on purpose even when all is as it should be.
 - **What goes.** With `cleanup` at its default `none` a switch removes no app and doesn't mention those that aren't declared.
+  Two exceptions: `winget.absent` removes the apps it names also then, and what goes with a Node goes also then (see below).
   With `uninstall` or `zap` it removes all of them of that manager, also those from before nix-win, except when no app is
-  declared. Scoop keeps what Scoop itself or a declared app needs, and what is held, global or running.
+  declared. Scoop keeps what Scoop itself or a declared app needs, and what is held, global or running. It looks again right
+  before each removal: an app that another one needs by then stays with its data and is named, also when that can't be read.
+- **Only what was listed goes.** An app that is to go and is found only during the run stays and is named, and the next
+  switch lists and removes it. That is so for cleanup, `winget.absent` and a rollback, when npm comes with the switch, when
+  winget's terms are accepted in it, or when an app came since the list. Declared apps that are found late are installed and
+  updated all the same; the list says that they come later.
+- **Each Node of Scoop's has npm packages of its own,** in `persist\<node>\bin`, and they go with it (`packages/nodes.rs`). The
+  list has a line for each of them, declared or not: deleted with `zap`, else out of use with their files kept. When another
+  Node comes, npm is compared again after Scoop's step, with that Node's npm, and the declared packages are installed there
+  in the same run. That is also so in a rollback, and when the other Node comes beside the first: Scoop puts the last one
+  first in the Path. The old Node stays, with its packages, when the new one didn't come, and when its packages can't be
+  listed or it has one that wasn't listed. The records tell which packages were there before, so a rollback takes none of
+  those, and names each that a `zap` deleted.
 - **A failure** doesn't stop the other apps or the settings. The switch ends as partial and names the app, and the next one
   tries again. Until a run did all that a generation asks of the apps, `State::apps_since` keeps the records from before it
   for the next rollback, so an app that couldn't be uninstalled isn't forgotten.
@@ -349,7 +373,7 @@ their entries into a plan.
   shown it, and there right after (`AppRecord::note_installed`). A rollback leaves and names an app of which
   that isn't known, such as after a killed run or a failed read, and one that winget installed beside another.
   It also names each app that a cleanup removed since and that the older generation doesn't declare: nix-win doesn't
-  install that one again. It deletes no app's data, whatever `cleanup` is.
+  install that one again. Scoop rollbacks omit the purge flag. Other uninstallers control what happens to their app data.
 - **Whose a winget app is.** winget can miss an app that is installed until it runs that app's installer over it.
   So `winget/windows.rs` reads Windows' own lists right before and after each install: the Uninstall keys and
   the Store apps. An app is nix-win's only when its entry is new, no other entry went, and none from before has

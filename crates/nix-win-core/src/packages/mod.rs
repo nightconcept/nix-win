@@ -53,7 +53,7 @@ pub enum Goal<'a> {
     Switch,
     /// Go back to an older generation. `since` has the record of each `apply` after it, oldest first. Of
     /// the apps that generation doesn't declare, those that nix-win installed since are uninstalled, and
-    /// all others stay, whatever cleanup is. No app's data is deleted.
+    /// all others stay, whatever cleanup is. Scoop deletes no data then.
     Rollback {
         since: &'a [AppRecord],
     },
