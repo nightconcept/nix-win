@@ -141,7 +141,8 @@ fn escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn expand(text: &str) -> Result<String> {
+/// `text` with its `%VARIABLES%` as this process has them.
+pub(crate) fn expand(text: &str) -> Result<String> {
     let mut out = String::new();
     for (index, part) in text.split('%').enumerate() {
         if index % 2 == 0 {

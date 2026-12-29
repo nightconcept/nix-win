@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -6,9 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 use crate::child::status_with_us;
+use crate::environment::MACHINE;
 use crate::record::Record;
 use crate::registry::{Key, LiveRegistry, Registry};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
+use crate::shortcut::same_path;
+use crate::taskbar::expand;
 use crate::tools::{Tools, system32};
 
 pub struct ScriptRun {
@@ -122,6 +126,25 @@ pub(crate) fn program_files(registry: &dyn Registry) -> Result<PathBuf> {
         .context("Windows didn't name its Program Files folder")
 }
 
+/// Path as this process got it, and the entries that a package manager or nova-nix has added since.
+fn path_now(registry: &dyn Registry, at_start: &OsStr) -> Result<OsString> {
+    let mut folders: Vec<PathBuf> = std::env::split_paths(at_start).collect();
+    for key in [MACHINE, "HKCU\\Environment"] {
+        let path = registry.get(&Key::parse(key)?, "Path")?;
+        let path = path.and_then(|path| path.as_text()).unwrap_or_default();
+        for entry in path.split(';').filter(|entry| !entry.is_empty()) {
+            let Ok(entry) = expand(entry) else {
+                continue;
+            };
+            let is_known = |folder: &PathBuf| same_path(&folder.to_string_lossy(), &entry);
+            if !entry.contains('"') && !folders.iter().any(is_known) {
+                folders.push(entry.into());
+            }
+        }
+    }
+    Ok(std::env::join_paths(folders)?)
+}
+
 const OWN: &str = "nix-win-script-";
 
 impl LiveScripts {
@@ -134,10 +157,15 @@ impl LiveScripts {
         }
     }
 
+    fn path(&self) -> Result<OsString> {
+        let at_start = std::env::var_os("PATH").unwrap_or_default();
+        path_now(&LiveRegistry::new(), &at_start)
+    }
+
     fn powershells(&self) -> Result<Vec<PathBuf>> {
         let mut found = vec![program_files(&LiveRegistry::new())?.join("PowerShell\\7\\pwsh.exe")];
         if !self.admin {
-            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path = self.path()?;
             found.extend(std::env::split_paths(&path).map(|folder| folder.join("pwsh.exe")));
         }
         found.push(system32()?.join("WindowsPowerShell\\v1.0\\powershell.exe"));
@@ -172,6 +200,9 @@ impl LiveScripts {
             .arg(&start)
             .stdout(output.try_clone()?)
             .stderr(output);
+        if !self.admin {
+            command.env("PATH", self.path()?);
+        }
         let status = status_with_us(&mut command)
             .with_context(|| format!("start {}", powershell.display()))?;
         let output = std::fs::read(&printed)?;
@@ -255,6 +286,33 @@ mod tests {
         std::fs::remove_file(folder.join("theirs.ps1")).unwrap();
         scripts.clear();
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_script_finds_what_was_added_to_path_since_win_rebuild_started() {
+        let pc = FakePc::default().pc();
+        for (key, path) in [
+            (MACHINE, "C:\\Windows;C:\\new for all\\"),
+            (
+                "HKCU\\Environment",
+                "%SystemRoot%\\mine;%nix-win-none%\\x;c:\\old;;C:\\scoop\\shims",
+            ),
+        ] {
+            let path = crate::registry::RawValue::text(path);
+            pc.registry
+                .set(&Key::parse(key).unwrap(), "Path", &path)
+                .unwrap();
+        }
+        let path = path_now(&*pc.registry, "C:\\windows\\;C:\\old".as_ref()).unwrap();
+        let mine = format!("{}\\mine", std::env::var("SystemRoot").unwrap());
+        let wanted = [
+            "C:\\windows\\",
+            "C:\\old",
+            "C:\\new for all\\",
+            &mine,
+            "C:\\scoop\\shims",
+        ];
+        assert_eq!(path.to_str().unwrap(), wanted.join(";"));
     }
 
     fn each_powershell(check: impl Fn(&dyn Fn(&str) -> ScriptRun, &Path)) {
