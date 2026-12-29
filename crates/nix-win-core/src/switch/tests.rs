@@ -21,6 +21,7 @@ mod any_failure;
 mod apps;
 mod apps_story;
 mod edits;
+mod folders;
 
 /// A PC, everything a switch works with on it, and the state that was saved last.
 struct Bench {

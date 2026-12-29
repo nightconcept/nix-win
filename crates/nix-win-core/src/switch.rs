@@ -7,8 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use nix_win_system::elevate::{self, Elevated, Operation, OperationResult, Turn};
 use nix_win_system::{
-    Comparison, Data, Key, Outcome, Pc, RawValue, Record, RegistryValue, Restart, Setting, Taskbar,
-    Undo, explorer_reads_at_start, file_place, left_as_it_is, restart_explorer,
+    Comparison, Data, FileManager, Key, Outcome, Pc, RawValue, Record, RegistryValue, Restart,
+    Setting, Taskbar, Undo, explorer_reads_at_start, file_place, left_as_it_is, restart_explorer,
 };
 use serde_json::{Value, json};
 
@@ -154,6 +154,8 @@ pub struct Changes {
     taken: BTreeMap<String, Vec<String>>,
     /// What nix-win never does, and what this PC doesn't let it do.
     refused: Vec<String>,
+    /// The programs that a setting needs and that aren't there. `lines` has them too.
+    pub missing: Vec<String>,
     /// The user's part has something that Explorer reads when it starts.
     explorer: bool,
     /// Explorer has to restart for this or for an earlier switch.
@@ -319,6 +321,13 @@ fn is_so(setting: &Setting, pc: &Pc) -> bool {
     matches!(compared, Ok(Comparison::Same))
 }
 
+fn file_manager_of(state: &State) -> Option<(String, FileManager)> {
+    state.settings.iter().find_map(|kept| match &kept.setting {
+        Setting::FileManager(manager) => Some((kept.setting.key(), manager.clone())),
+        _ => None,
+    })
+}
+
 fn is_wanted(wanted: &Wanted, key: &str) -> bool {
     wanted.settings.iter().any(|want| want.setting.key() == key)
 }
@@ -389,6 +398,7 @@ impl Engine<'_> {
             leaving: BTreeSet::new(),
             taken: BTreeMap::new(),
             refused: Vec::new(),
+            missing: Vec::new(),
             explorer,
             restarts_explorer: explorer || state.explorer_waits(),
         };
@@ -670,6 +680,22 @@ impl Engine<'_> {
                 needs_force,
             });
         }
+        if let Setting::FileManager(manager) = setting
+            && let Some(program) = manager.missing_program(self.pc)?
+        {
+            let line = Line {
+                text: format!(
+                    "{program} isn't there; unless an app of the config brings it, folders open in \
+                     what opened them before nix-win"
+                ),
+                option: option.to_string(),
+                admin: false,
+                runs: false,
+                needs_force: false,
+            };
+            changes.missing.push(line.to_string());
+            changes.lines.push(line);
+        }
         changes.found.push(live);
         Ok(())
     }
@@ -742,7 +768,11 @@ impl Engine<'_> {
             let key = edited.setting.key();
             work.adopted.insert(key, (edited.found, edited.taken));
         }
+        if changes.apps.as_ref().is_some_and(|apps| apps.has_changes()) {
+            work.let_go_of_folders(wanted)?;
+        }
         work.apps(changes.apps, were_stopped)?;
+        work.mend_folders(wanted)?;
         if work.settings(wanted, &changes.leaving)? {
             work.explorer()?;
             work.scripts(wanted)?;
@@ -949,6 +979,70 @@ impl Work<'_, '_> {
             self.done.problems.extend(problems);
         } else {
             self.last_run()?.apps_done = is_clean;
+        }
+        self.open.save()
+    }
+
+    // Folders are to open in something at every moment, and the step of the apps may remove the
+    // program that opens them now. So what the config no longer has is put back before it.
+    fn let_go_of_folders(&mut self, wanted: &Wanted) -> Result<()> {
+        let Some((key, manager)) = file_manager_of(&self.open.state) else {
+            return Ok(());
+        };
+        let mut wanted = wanted.settings.iter();
+        let next = wanted.find_map(|want| match &want.setting {
+            Setting::FileManager(next) => Some(next),
+            _ => None,
+        });
+        // One that isn't there yet doesn't touch the one that works.
+        let is_going = match next {
+            Some(next) => *next != manager && next.check_program(self.engine.pc).is_ok(),
+            None => true,
+        };
+        match is_going {
+            true => self.put_folders_back(&key),
+            false => Ok(()),
+        }
+    }
+
+    // The program that opens folders may be gone since the last switch or the step of the apps. This
+    // comes before nova-nix, which can end the switch.
+    fn mend_folders(&mut self, wanted: &Wanted) -> Result<()> {
+        let pc = self.engine.pc;
+        let Some((key, manager)) = file_manager_of(&self.open.state) else {
+            return Ok(());
+        };
+        let target = Setting::FileManager(manager.clone()).target();
+        match manager.opens_nothing(pc) {
+            Ok(false) => return Ok(()),
+            Ok(true) => self.put_folders_back(&key)?,
+            Err(error) => self.failed(&target, &error),
+        }
+        for want in &wanted.settings {
+            if let Setting::FileManager(manager) = &want.setting
+                && let Err(error) = manager.check_program(pc)
+            {
+                self.failed(&target, &error);
+            }
+        }
+        Ok(())
+    }
+
+    // The record stays for what comes after this in the switch: an undo that finds its work done, and
+    // names what it leaves, or an apply. It also knows the original when its program is gone.
+    fn put_folders_back(&mut self, key: &str) -> Result<()> {
+        let at = self.at(key)?;
+        let target = kept_target(&self.open.state, at);
+        self.open.state.settings[at].record.begin_undo();
+        self.open.save()?;
+        let kept = &mut self.open.state.settings[at];
+        match kept.setting.undo(self.engine.pc, &mut kept.record) {
+            Ok(outcome) => {
+                for note in outcome.notes {
+                    self.say(&format!("{target}: {note}"));
+                }
+            }
+            Err(error) => self.failed(&target, &error),
         }
         self.open.save()
     }

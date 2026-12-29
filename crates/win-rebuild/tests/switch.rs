@@ -689,6 +689,27 @@ fn the_desktop_is_listed_set_and_put_back() {
     assert!(!link.exists() && !layout.exists());
 }
 
+// Such a switch leaves alone what opens folders on this PC. It isn't restored, since that would look
+// at the handler of this PC.
+#[test]
+fn a_file_manager_that_is_not_there_is_named_by_each_command() {
+    let bench = bench();
+    let program = json!({ "program": "C:\\nix-win-test\\none.exe" });
+    let manager = entry("fileManager", "shell.fileManager", program);
+    bench.config(json!([manager]));
+    let line = "none.exe isn't there; unless an app of the config brings it";
+    for command in ["dry-activate", "check"] {
+        let said = bench.works(&[command]);
+        assert!(said.contains(line), "{said}");
+        assert!(said.contains("(shell.fileManager)"), "{said}");
+    }
+    let said = bench.fails(&["switch"]);
+    let way_out = "install its app, or change shell.fileManager";
+    assert!(said.contains(way_out), "{said}");
+    let said = bench.fails(&["status"]);
+    assert!(said.contains(line) && said.contains(way_out), "{said}");
+}
+
 #[test]
 fn restore_restarts_explorer_as_a_switch_does_and_tells_what_it_left() {
     let bench = bench();

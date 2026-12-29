@@ -253,6 +253,7 @@ impl<'a> Session<'a> {
         let path = self.build(flake)?;
         let changes = self.changes(&self.look()?, &self.wanted(&path)?, Target::Config)?;
         changes.say_changed(self.say, false);
+        changes.missing.iter().for_each(|line| (self.say)(line));
         if let Some(apps) = changes.apps() {
             let lines = [apps.lines(), apps.problems()].concat();
             if !lines.is_empty() {
