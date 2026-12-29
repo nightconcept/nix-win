@@ -1386,6 +1386,8 @@ impl Work<'_, '_> {
             bail!(CHANGED_MEANWHILE);
         }
         if is_foreign {
+            // Without what it needs it replaces nothing.
+            setting.check_ready(pc)?;
             self.engine
                 .keep_copy(self.open, setting, &live, "is replaced")?;
         }

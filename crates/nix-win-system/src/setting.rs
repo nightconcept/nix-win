@@ -813,6 +813,12 @@ macro_rules! settings {
                 })+ }
             }
 
+            /// An error that names what this needs, when that isn't there. `apply` then changes
+            /// nothing, so ask it before anything that tells of a change.
+            pub fn check_ready(&self, pc: &Pc) -> Result<()> {
+                match self { $(Self::$variant(k) => k.check_ready(pc),)+ }
+            }
+
             /// Whether applying this would replace what someone else left there since `last`, the
             /// setting of the same target that nix-win applied before it. With `found`, only what
             /// they wrote since `read` gave that. Ask it of a record that was settled.

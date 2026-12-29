@@ -163,6 +163,39 @@ fn a_program_that_did_not_come_leaves_folders_to_the_one_that_works() {
 }
 
 #[test]
+fn what_the_user_made_of_a_handler_has_no_copy_while_the_program_is_not_there() {
+    let bench = bench_with(None);
+    let plan = plan(&bench, "1", Some(ARKE));
+    bench.switch(&plan);
+    let pc = bench.fake.pc();
+    for value in all_values_of_a_file_manager() {
+        let theirs = RawValue::text(&format!("\"{OTHER}\" \"%1\""));
+        let theirs = match value.name.as_str() {
+            "DelegateExecute" => RawValue::text(""),
+            _ => theirs,
+        };
+        pc.registry.set(&value.key, &value.name, &theirs).unwrap();
+    }
+    pc.files.remove(ARKE.as_ref()).unwrap();
+    bench.said.take();
+    for _ in 0..3 {
+        let done = bench.switch(&plan);
+        assert!(is_named(&done, ARKE), "{done:?}");
+        assert_eq!(opens(&bench), OTHER);
+    }
+    let said = bench.said.take();
+    assert!(!said.iter().any(|text| text.contains("is replaced")));
+    assert_eq!(bench.replaced.borrow().len(), 0);
+    // Once it is there, one copy tells what the switch replaced.
+    pc.files.write(ARKE.as_ref(), b"").unwrap();
+    assert_eq!(bench.switch(&plan).problems, [""; 0]);
+    assert_eq!(
+        (opens(&bench).as_str(), bench.replaced.borrow().len()),
+        (ARKE, 1)
+    );
+}
+
+#[test]
 fn folders_leave_a_program_before_its_app_goes() {
     for (before, next, opened) in [
         (None, None, "explorer"),
