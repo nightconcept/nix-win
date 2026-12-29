@@ -514,6 +514,18 @@ fn mark_of_the_pins(pc: &Pc) -> Option<RawValue> {
     pc.registry.get(&key, "LayoutXMLLastModified").unwrap()
 }
 
+// The startup entries that nix-win turned on: Windows notes a time beside that.
+fn turned_on_by_nix_win(fake: &FakePc) -> Vec<String> {
+    let approved = [(APPROVED, "App"), (LATE_APPROVED, "Late")].into_iter();
+    let is_ours = |(key, name): &(&str, &str)| {
+        let key = Key::parse(key).unwrap();
+        let value = fake.pc().registry.get(&key, name).unwrap();
+        value.is_some_and(|value| value.bytes[0] == 2 && value.bytes[1..].iter().all(|b| *b == 0))
+    };
+    let ours = approved.filter(is_ours);
+    ours.map(|(key, name)| value_atom(key, name)).collect()
+}
+
 /// Who left each thing on the PC as it is.
 #[derive(Debug, Default)]
 struct Truth {
@@ -709,6 +721,7 @@ impl Truth {
     /// Someone else does something now. With `by_hand` they mean it.
     fn others_work(&mut self, fake: &FakePc, what: &str, by_hand: bool, work: impl FnOnce()) {
         self.nix_win_worked(fake);
+        let turned_on = turned_on_by_nix_win(fake);
         work();
         self.look_at_the_pins(fake);
         let now = atoms(fake);
@@ -753,6 +766,12 @@ impl Truth {
             // The switch that runs may take the very value it was about to write for its own.
             let is_asked = self.is_running && self.asked.contains(&name);
             if is_asked && !self.ours.contains_key(&name) && is_a_switch(&name, &is) {
+                self.ours.insert(name, vec![was, is]);
+                continue;
+            }
+            // It was on before nix-win too, so to `atoms` that was back. If the config then asks for
+            // off, an undo turns it on, and otherwise it is left off.
+            if !self.ours.contains_key(&name) && turned_on.contains(&name) {
                 self.ours.insert(name, vec![was, is]);
                 continue;
             }
