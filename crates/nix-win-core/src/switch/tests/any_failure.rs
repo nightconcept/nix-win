@@ -1121,7 +1121,11 @@ impl Story<'_> {
         let undone = undone.filter_map(|kept| file_of(&kept.setting));
         let undone: BTreeSet<String> = undone.map(file_atom).collect();
         let begun = state.settings.iter();
-        let begun = begun.filter(|kept| json!(kept.record)["stage"] == "open");
+        let begun = begun.filter(|kept| {
+            // Nor from an undo that was to come next.
+            let stage = &json!(kept.record)["stage"];
+            stage == "open" || stage == "undoing"
+        });
         let doubted = begun.filter_map(|kept| {
             let name = file_atom(file_of(&kept.setting)?);
             let is = || vec![truth.last.get(&name).cloned()];
@@ -1557,6 +1561,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             .chain(FOUND)
             .chain([
                 33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151, 33_508_744, 33_622_976,
+                33_633_162,
             ])
             .collect::<Vec<u64>>(),
     };
