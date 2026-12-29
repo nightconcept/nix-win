@@ -1331,13 +1331,23 @@ impl Story<'_> {
         if is_finished {
             // The config took over what someone turned on or off as it asks now.
             let Truth {
-                mine, asked, ours, ..
+                mine,
+                asked,
+                ours,
+                told,
+                written,
+                ..
             } = &mut *truth;
             for name in asked.iter() {
                 let is_switch = |mine: &Mine| is_a_switch(name, &mine.left);
                 if is_a_file(name) {
                     // It is in the config, so a later one may replace it.
                     mine.remove(name);
+                    // A shortcut became a file, or the other way round, and the edit that the old one
+                    // was left with is just what the new one asks for. So that is its original.
+                    if told.contains(name) && !written.contains(name) {
+                        ours.remove(name);
+                    }
                 } else if mine.get(name).is_some_and(is_switch)
                     && let Some(mine) = mine.remove(name)
                 {
@@ -1545,7 +1555,9 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         }
         Err(_) => (0..300)
             .chain(FOUND)
-            .chain([33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151])
+            .chain([
+                33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151, 33_508_744,
+            ])
             .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
