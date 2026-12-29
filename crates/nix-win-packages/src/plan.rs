@@ -212,6 +212,27 @@ impl Plan {
         let problem = Problem::new(manager, name, message.as_ref());
         self.problems.push(problem);
     }
+
+    /// For a plan that is made during a run: take out each removal that isn't in `listed`, the plan that
+    /// was shown before the run changed anything. It is a problem then, so that the run isn't taken for
+    /// one that did all.
+    pub(crate) fn leave_unlisted(&mut self, listed: &[Change]) {
+        let changes = std::mem::take(&mut self.changes);
+        let (stay, changes) = changes.into_iter().partition(|change| {
+            let mut listed = listed.iter();
+            let is_same = |other: &Change| {
+                other.action == Action::Uninstall && other.name.eq_ignore_ascii_case(&change.name)
+            };
+            change.action == Action::Uninstall && !listed.any(is_same)
+        });
+        self.changes = changes;
+        let stay: Vec<Change> = stay;
+        for change in stay {
+            let why = "it stays for now: it was found only after the changes were listed, and the next \
+                       run lists and removes it";
+            self.problem(change.manager, &change.name, why);
+        }
+    }
 }
 
 /// What became of one app.

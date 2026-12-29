@@ -609,6 +609,34 @@ fn npm_comes_with(node: &'static str) {
 }
 
 #[test]
+fn an_app_that_is_only_found_during_the_run_stays_until_the_next_one_lists_it() {
+    let mut pc = Pc::new(&[]);
+    pc.scoop_brings = Some(("nodejs", "npm.cmd"));
+    let node = pc.scoop("none", &["main/nodejs"]);
+    let mut settings = npm_settings(None);
+    settings.value["settings"]["cleanup"] = "uninstall".into();
+    let cleaned = [node.clone(), vec![settings, npm_app("t3", Some("1.0.0"))]].concat();
+    let since = [added(&[("npm", "since")])];
+    for (entries, goal) in [
+        (&cleaned, Goal::Switch),
+        (&node, Goal::Rollback { since: &since }),
+    ] {
+        let _ = std::fs::remove_dir_all(pc.path("scoop/apps/nodejs"));
+        pc.ran.borrow_mut().clear();
+        let changes = pc.compare(entries, goal);
+        assert!(!changes.lines().concat().contains("since"));
+        let (_, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+        assert!(!pc.ran.borrow().concat().contains("uninstall"));
+        let failed: Vec<_> = failed.iter().map(ToString::to_string).collect();
+        let left = |line: &String| line.starts_with("npm: since: it stays");
+        assert!(failed.iter().any(left), "{failed:?}");
+
+        let next = pc.compare(entries, goal).lines();
+        assert!(next.contains(&"npm: uninstall since".into()), "{next:?}");
+    }
+}
+
+#[test]
 fn an_npm_that_is_not_here_yet_is_unknown_and_not_empty() {
     let pc = Pc::new(&[]);
     let mut settings = npm_settings(None);

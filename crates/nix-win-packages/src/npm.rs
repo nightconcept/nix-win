@@ -81,6 +81,16 @@ impl Deref for Plan {
     }
 }
 
+impl Plan {
+    /// For a plan that is made during a run, when no removal can be listed any more: they all stay, and
+    /// each is a problem.
+    pub fn without_removals(self) -> Self {
+        let Self(mut plan) = self;
+        plan.leave_unlisted(&[]);
+        Self(plan)
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     let part = |part: &str| {
         part.starts_with(|c: char| c.is_ascii_alphanumeric())

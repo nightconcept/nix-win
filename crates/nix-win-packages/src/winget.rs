@@ -234,7 +234,22 @@ pub fn compare(desired: &Desired, observed: &Observed) -> Result<Plan> {
     desired.validate()?;
     let mut plan = crate::Plan::default();
     if observed.needs_terms {
-        let why = format!("{NeedsTerms}. Until then its apps can't be listed");
+        let mut why = format!("{NeedsTerms}. Until then its apps can't be listed");
+        if !desired.packages.is_empty() {
+            let packages = desired.packages.iter();
+            let packages = packages.map(|package| match &package.version {
+                Some(version) => format!("{} {version}", package.id),
+                None => package.id.clone(),
+            });
+            let packages: Vec<_> = packages.collect();
+            why += &format!(
+                "; after that, the same switch installs or updates {}",
+                packages.join(", ")
+            );
+        }
+        if desired.cleanup == Cleanup::Uninstall || !desired.absent.is_empty() {
+            why += "; what has to go stays until the next one, which lists it";
+        }
         plan.push(WINGET, "all packages", None, Action::Leave { why });
         let ids = desired.packages.iter().map(|package| &package.id);
         return Ok(Plan {
@@ -692,7 +707,8 @@ impl Winget<'_> {
     /// An install makes an app nix-win's own when Windows' lists, read right before and right after it,
     /// show that the app is new, and winget calls it a success. What came beside an app, such as a dependency, is in the record too.
     ///
-    /// Accepts the terms of winget's sources. When they kept the plan from being made, it is made now.
+    /// Accepts the terms of winget's sources. When they kept the plan from being made, it is made now, and
+    /// a package that only this one would remove stays.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let winget = Winget {
             runner: &Accepting {
@@ -707,13 +723,15 @@ impl Winget<'_> {
         if !plan.needs_terms() {
             return winget.change_all(plan, say);
         }
-        let desired = &plan.desired;
+        let (desired, listed) = (&plan.desired, &plan.changes);
         say("winget: accept the terms of its sources, and look at the installed apps");
         let plan = winget.read(desired).and_then(|observed| {
             if observed.needs_terms {
                 return Err(NeedsTerms.into());
             }
-            compare(desired, &observed)
+            let mut plan = compare(desired, &observed)?;
+            plan.plan.leave_unlisted(listed);
+            Ok(plan)
         });
         match plan {
             Ok(plan) => winget.change_all(&winget.only_offered(plan, true), say),
@@ -1184,11 +1202,12 @@ mod tests {
             let report = winget.apply(&plan, &|step| said.borrow_mut().push(step.to_string()));
             assert_eq!(
                 said.borrow()[1..],
-                [
-                    "winget: install A.New 3.0 from winget",
-                    "winget: uninstall Twice.App"
-                ]
+                ["winget: install A.New 3.0 from winget"]
             );
+            // It wasn't on the list that was shown.
+            assert!(!runner.lines().concat().contains("winget uninstall"));
+            let left = report.problems.iter().find(|p| p.name == "Twice.App");
+            assert!(left.unwrap().message.contains("next run"), "{report:?}");
             assert!(
                 !format!("{report:?}").contains("accepted yet"),
                 "{report:?}"

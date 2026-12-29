@@ -152,7 +152,7 @@ impl Changes {
                 line += &format!("; then it will have {}", packages.join(", "));
             }
             if desired.cleanup != npm::Cleanup::None || !desired.retired.is_empty() {
-                line += "; what would be removed can't be listed yet";
+                line += "; what would be removed can't be listed yet, and stays until the next run";
             }
             lines.push(line);
         }
@@ -301,7 +301,9 @@ impl<'a> Packages<'a> {
 
     fn apply_npm(&self, changes: &Changes, say: &dyn Fn(&str)) -> Report {
         let npm = match &changes.npm_later {
-            Some(desired) => self.compare_npm(desired).map(Some),
+            Some(desired) => self
+                .compare_npm(desired)
+                .map(|plan| Some(plan.without_removals())),
             None => Ok(None),
         };
         let applied = npm.and_then(|later| {
