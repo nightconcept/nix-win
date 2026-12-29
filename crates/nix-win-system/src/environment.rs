@@ -133,10 +133,6 @@ impl Kind for MachineVariable {
         Ok(done())
     }
 
-    fn has_more_than_folders(&self, record: &Record<ValueState>) -> bool {
-        ValueState::is_ours(record)
-    }
-
     fn plan_undo(&self, live: &ValueState, record: &Record<ValueState>) -> Undo {
         live.plan_undo(record)
     }

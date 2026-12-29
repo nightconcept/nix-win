@@ -1084,10 +1084,6 @@ impl Work<'_, '_> {
             }
             _ => return Ok(()),
         };
-        // Most kinds have one part, and take what was found whichever places they are asked for.
-        if places.is_empty() {
-            return Ok(());
-        }
         setting.adopt(&found, &mut self.open.state.settings[at].record, &places)
     }
 
@@ -1196,7 +1192,6 @@ impl Work<'_, '_> {
         if (is_foreign && is_file) || is_left {
             bail!(CHANGED_MEANWHILE);
         }
-        setting.check_replaces(&live, &record)?;
         if is_foreign {
             self.engine
                 .keep_copy(self.open, setting, &live, "is replaced")?;

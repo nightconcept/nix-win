@@ -30,6 +30,15 @@ fn manager(program: &str) -> Setting {
     setting("fileManager", json!({ "program": program }))
 }
 
+fn own_file(contents: &str) -> Setting {
+    setting("file", json!({ "path": LINK, "contents": contents }))
+}
+
+fn shortcut(target: &str) -> Setting {
+    let link = json!({ "target": format!("C:\\{target}.exe") });
+    setting("shortcut", json!({ "path": LINK, "link": link }))
+}
+
 fn absent(key: &str, name: &str) -> Setting {
     registry(key, name, json!({ "type": "absent" }))
 }
@@ -975,38 +984,38 @@ fn a_file_that_nix_win_only_found_stays_when_someone_changes_it_while_a_switch_r
 
 #[test]
 fn a_file_that_a_restore_put_back_but_could_not_read_again_is_no_edit() {
-    let file = setting("file", json!({ "path": LINK, "contents": "YQ==" }));
-    let mut failed = 0;
-    for reads in 0..20 {
-        let bench = bench();
-        let pc = bench.fake.pc();
-        pc.files.write(LINK.as_ref(), b"original").unwrap();
-        let plan = bench.plan("1", vec![file.clone()]);
-        bench.switch(&plan);
-        bench.seen.fail_read_after(Some(reads));
-        let done = bench.restore();
-        bench.seen.fail_read_after(None);
-        failed += usize::from(!done.problems.is_empty());
-        let done = bench.try_switch(&plan, Target::Config, false);
-        let done = done.unwrap_or_else(|error| panic!("after {reads} reads: {error:#}"));
-        assert_eq!(done.problems, [""; 0]);
-        bench.restore();
-        let back = pc.files.read(LINK.as_ref()).unwrap();
-        assert_eq!(back.unwrap(), b"original", "after {reads} reads");
+    for of in [own_file("YQ=="), shortcut("x")] {
+        let mut failed = 0;
+        for reads in 0..20 {
+            let bench = bench();
+            let pc = bench.fake.pc();
+            pc.files.write(LINK.as_ref(), b"original").unwrap();
+            let plan = bench.plan("1", vec![of.clone()]);
+            bench.switch(&plan);
+            bench.seen.fail_read_after(Some(reads));
+            let done = bench.restore();
+            bench.seen.fail_read_after(None);
+            failed += usize::from(!done.problems.is_empty());
+            let done = bench.try_switch(&plan, Target::Config, false);
+            let done = done.unwrap_or_else(|error| panic!("after {reads} reads: {error:#}"));
+            assert_eq!(done.problems, [""; 0]);
+            bench.restore();
+            let back = pc.files.read(LINK.as_ref()).unwrap();
+            assert_eq!(back.unwrap(), b"original", "after {reads} reads");
+        }
+        assert!(failed > 1);
     }
-    assert!(failed > 1);
 }
 
 #[test]
 fn a_file_that_someone_changed_to_what_the_config_asks_for_is_in_nobodys_way() {
-    let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
     for before in [b"a", b"b"] {
         let bench = bench();
         let pc = bench.fake.pc();
         pc.files.write(LINK.as_ref(), before).unwrap();
-        bench.switch(&bench.plan("1", vec![file("YQ==")]));
+        bench.switch(&bench.plan("1", vec![own_file("YQ==")]));
         pc.files.write(LINK.as_ref(), b"bb").unwrap();
-        let next = bench.plan("2", vec![file("YmI=")]);
+        let next = bench.plan("2", vec![own_file("YmI=")]);
         assert_eq!(bench.switch(&next).problems, [""; 0]);
         // What nix-win found it as now is what counts from here on.
         pc.files.write(LINK.as_ref(), b"a").unwrap();
@@ -1016,18 +1025,10 @@ fn a_file_that_someone_changed_to_what_the_config_asks_for_is_in_nobodys_way() {
 
 // What the first config asks for, and what someone makes of it before the second asks for just that.
 fn taken_over_by_the_config() -> Vec<[Setting; 2]> {
-    let file = |contents: &str| setting("file", json!({ "path": LINK, "contents": contents }));
-    let shortcut = |target: &str| {
-        let target = format!("C:\\{target}.exe");
-        setting(
-            "shortcut",
-            json!({ "path": LINK, "link": { "target": target } }),
-        )
-    };
     let variable = |value: &str| setting("machineVariable", json!({ "name": "X", "value": value }));
     let service = |start: &str| setting("service", json!({ "name": "a", "startupType": start }));
     vec![
-        [file("YQ=="), file("YmI=")],
+        [own_file("YQ=="), own_file("YmI=")],
         [shortcut("x"), shortcut("y")],
         [
             registry(MACHINE, "V", json!("ours")),

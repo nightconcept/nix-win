@@ -515,7 +515,7 @@ pub trait Kind: Serialize + DeserializeOwned {
             .filter(|part| part.is_edited && part.is_wanted == Some(true))
             .filter(is_new);
         let taken: Vec<String> = taken.map(|part| part.place).collect();
-        if !taken.is_empty() && self.has_more_than_folders(record) {
+        if !taken.is_empty() {
             self.copy_parts(live, &mut record.applied, &taken);
         }
     }
