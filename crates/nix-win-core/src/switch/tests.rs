@@ -1437,11 +1437,15 @@ fn explorer_starts_with_what_nova_nix_and_the_other_undos_put_back() {
             assert!(!values.any(|name| ["n", "v"].contains(&name.as_str())));
             *counted.lock().unwrap() += 1;
         });
-        match restores {
+        let done = match restores {
             true => bench.restore(),
             false => bench.switch(&bench.plan("2", vec![])),
         };
         assert_eq!(*starts.lock().unwrap(), 1);
+        // It was the start of the undo of the taskbar, which left nothing for another run.
+        assert_eq!((done.problems, done.waits), (vec![], vec![]));
+        assert_eq!(pins_of(&bench.fake.pc()), ["Firefox"]);
+        assert_eq!(bench.state().settings, []);
     }
 }
 

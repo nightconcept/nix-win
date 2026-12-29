@@ -24,6 +24,9 @@ const FOUND_WITH_APPS: [u64; 8] = [
     33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151, 33_508_744, 33_622_976, 33_633_162,
 ];
 
+/// The same of those with more of the desktop.
+const FOUND_WITH_THE_DESKTOP: [u64; 1] = [33_928_673];
+
 const TARGETS: usize = 24;
 
 const APPROVED: &str =
@@ -1778,6 +1781,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         Err(_) => (0..200)
             .chain(FOUND)
             .chain(FOUND_WITH_APPS)
+            .chain(FOUND_WITH_THE_DESKTOP)
             .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
