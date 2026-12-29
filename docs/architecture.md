@@ -110,14 +110,16 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 6. The user's part, by `nova-nix pc switch`, which is all or nothing. Before it, note that nova-nix may hold something (**S**),
    and set what someone else changed of its settings to what nova-nix wrote there last. If it fails, the switch ends here
    as partial.
-7. Apply the user's other settings. **S** before each, with a record made just then and marked as begun, and after it.
+7. Apply the user's other settings, the taskbar last. **S** before each, with a record made just then and marked as
+   begun, and after it.
    An apply first puts back the parts that the setting no longer asks for. A file that step 5 left to someone else isn't
    written, also by another setting or nova-nix, and the switch ends as partial.
 8. The administrator's step, with at most one prompt: undo what was dropped, the last one first, apply the rest, then run
    `system.activationScripts`. **S** before it, with all of these as begun, in records made just then, and with every record
    it gives back. If it did nothing (declined or refused), the records are those from before.
-9. Undo a dropped taskbar, once its policies are gone. **S** before and after.
-10. Restart Explorer if a change needs it and no folder window is open. Else it stays due for the next switch. **S** before and after.
+9. Undo a dropped taskbar, once its policies are gone. That restarts Explorer if the pins go back. **S** before and after.
+10. Restart Explorer if a change needs it, step 9 didn't do it already, and no folder window is open. Else the switch says why,
+    and it stays due: `status` and `check` name it, and the next switch does it. **S** before and after.
 11. Run `windows.activation`. **S** before and after each.
 12. The generation is finished, or partial with the reasons. **S**
 
@@ -203,6 +205,14 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   records the first original. If the undo fails, the switch ends there as partial. In the other direction nova-nix puts
   it back in step 6, before step 7 applies it.
 - **The taskbar waits** for the administrator's step: Windows would read the layout again while its policies are set.
+- **One restart of Explorer for each run.** When the undo of the pins fails, Explorer may have restarted already, so step 10
+  leaves its own restart to the next switch.
+- **Pins need what they point at.** Explorer reads a layout once and leaves out what isn't there, for good. So a pin of an
+  `.exe` or a `.lnk` fails when the file is missing, and one by app ID when `shell:AppsFolder` doesn't have it 15 looks
+  later: Windows lists a new shortcut or Store app a little late. Nothing of the taskbar is written then, and the switch ends
+  as partial.
+- **After a kill while the pins go back,** the mark in `Taskband` by which Explorer notes the layout that it read tells whether
+  they are back, so it goes back right after them. Pins that someone changes after that are theirs.
 - **Pins** come back only if Explorer never read nix-win's layout, or read it in a restart by nix-win, which saves the pins
   before and after. So the record says from the save before the layout is written until that restart that Explorer may read it.
 - **Apps come before settings,** since a task checks its program, a taskbar pin its file and a script its command when they are
@@ -217,8 +227,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   finish, `--rollback` finishes it and goes no further.
 - **The command that goes on** with what the user last asked for is `State::command_to_go_on`: `restore`, `switch` or
   `--switch-generation N`. Every message names that one, and a test runs each command that a message names.
-- **`restore`** first says that no generation is current (**S**), then does the administrator's undos, the user's undos and
-  `nova-nix pc remove`, the last one first, and restarts Explorer as step 10 does. Apps stay. A setting that can't be
+- **`restore`** first says that no generation is current (**S**), then does the administrator's undos, the user's undos,
+  the last one first, and `nova-nix pc remove`. Then it undoes the taskbar and restarts Explorer, as steps 9 and 10 do.
+  Apps stay. A setting that can't be
   read is named and stays in the state for the next `restore`; the others go back.
 - **By hand or not:** win-rebuild can tell that a setting is no longer as it left it, but not who changed it. It says only that.
 
@@ -230,6 +241,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   nix-win's. For a service that is also so for `automatic` and `automatic-delayed`, which Windows writes in two steps.
 - **Explorer read the layout while no win-rebuild ran:** at a sign-in before the restart, or after a kill during it. The earlier
   pins aren't known then. The pins stay as they are, and `restore` says why.
+- **An open folder window** puts off the restart of Explorer. nix-win closes none. Until then new pins, and what Explorer reads
+  only at its start, don't show.
 - **Windows' services go on after a kill.** Ending `dism.exe` or PowerShell doesn't end what a service of Windows does for it,
   such as with a feature or a Store app. Windows may finish that after the next run has read the PC. The next run then
   shows it. The same goes for a program that a package manager started, such as winget's installer or npm's Node.
@@ -299,19 +312,19 @@ older `win-rebuild` would read wrongly. Any other version is refused.
 | `variable` | `name`, `value`, `expand` | nova-nix |
 | `pathEntry` | `entry` | nova-nix |
 | `registry` | `key`, `name`, `value` | nova-nix below HKCU, where it can; win-rebuild the rest |
-| `service`, `scheduledTask`, `optionalFeature`, `removeApp`, `hibernate`, `machineVariable`, `machinePathEntry`, `activationScript` | the setting of that name in `crates/nix-win-system` | win-rebuild |
+| `service`, `scheduledTask`, `optionalFeature`, `removeApp`, `hibernate`, `machineVariable`, `machinePathEntry`, `activationScript`, `startup`, `fileManager`, `shortcut`, `taskbar` | the setting of that name in `crates/nix-win-system` | win-rebuild |
 | `package` | `name` from nixpkgs, and the Scoop `app` | win-rebuild, with Scoop's apps |
 | `scoop`, `winget`, `npm` | `settings`, or one `app` | win-rebuild, each manager as a whole |
 | `editorExtension` | `editor` (`vscode`, `cursor`, ...), `profile`, `id`, `version` | nobody yet: listed as not implemented |
 
-Every other kind has its options and entries in `modules/`, and `kinds/not_yet.rs` stops the build when one is set.
+`startMenu.shortcuts` becomes a `shortcut` right below `Programs` in the Start menu. The shortcuts that Scoop makes are in its
+folder `Scoop Apps`, and Scoop writes them again at each update, so a name with a folder in it is refused.
 
 ## Add a kind
 
 1. **Nix:** one file in `modules/system` or `modules/home` declares the options and adds to
    `nix-win.plan.entries` with `lib.nixWin.entry { kind; option; value; needsAdmin; }`. Use
-   `nix-win.plan.errors` for what can't work and `nix-win.plan.notes` for what is left out. For a kind in
-   `not_yet.rs`, that file is there already.
+   `nix-win.plan.errors` for what can't work and `nix-win.plan.notes` for what is left out.
 2. **Rust:** implement `Applier` (`kinds/mod.rs`). `prepare` checks a value and may split the entry; `target`
    names what it sets, so that two options can't set the same thing. If nova-nix can apply it, `pc_change` gives the
    change; otherwise `own` gives a `Setting` of `crates/nix-win-system`, and the switch reads, compares, saves, applies
@@ -323,7 +336,7 @@ Every other kind has its options and entries in `modules/`, and `kinds/not_yet.r
    applied, such as a service that is `manual` for a moment to be started. Such a kind also needs `after_lost_undo`.
 3. **Register** it: `Appliers::register` replaces the stand-in with the same kind. An applier in a crate that
    depends on `nix-win-core` is registered in `win-rebuild`'s `main.rs`. One that wraps a crate without that
-   dependency can go in `kinds/`, registered in `Appliers::standard`; then take its kind out of `not_yet.rs`.
+   dependency can go in `kinds/`, registered in `Appliers::standard`.
 
 ## Apps
 
