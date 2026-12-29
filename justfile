@@ -4,13 +4,14 @@ build:
     cargo build --workspace
 
 # cargo-test.sh also fails when something, such as a virus scanner, ends a test program early.
-test:
-    sh scripts/cargo-test.sh --workspace
+test *args="--workspace":
+    sh scripts/cargo-test.sh {{ args }}
 
-# Tests install.ps1 and the scripts for releases with stand-ins for every download and installer.
+# Tests install.ps1 and the scripts of this repo with stand-ins for every download and installer.
 test-scripts:
     sh tests/cargo-test.sh
     powershell -NoProfile -ExecutionPolicy Bypass -File tests/run.ps1
+    pwsh -NoProfile -File tests/publish-release.ps1
 
 fmt:
     cargo fmt --all -- --check
@@ -26,3 +27,7 @@ e2e:
 smoke:
     sh scripts/cargo-test.sh --package nix-win-packages --test smoke -- --ignored --nocapture
     sh scripts/cargo-test.sh --package nix-win-system -- --ignored --nocapture
+
+# Makes the files of a release, without publishing them. For the pinned Rust: mise exec -- just release-build
+release-build *tag:
+    pwsh -NoProfile -File scripts/release-build.ps1 {{ tag }}
