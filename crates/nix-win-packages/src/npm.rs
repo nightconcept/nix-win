@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -441,24 +441,38 @@ impl Npm<'_> {
             } else {
                 report.apps.note_changed(NPM, name, has(&now));
             }
-            let result = result.and_then(|()| match &now {
-                Ok(now) => expect_changed(change, now),
-                Err(error) => bail!("npm said it worked, but can't confirm it: {error:#}"),
+            let mut blocked = None;
+            let result = result.and_then(|packages| {
+                blocked = packages;
+                match &now {
+                    Ok(now) => expect_changed(change, now),
+                    Err(error) => bail!("npm said it worked, but can't confirm it: {error:#}"),
+                }
             });
-            report.record(change, result);
+            if report.record(change, result)
+                && let Some(packages) = blocked
+            {
+                let error = anyhow!(
+                    "it is installed, but may not work: npm didn't run the install scripts of {packages}. \
+                     `npm rebuild -g --allow-scripts={packages}` runs them once"
+                );
+                report.problem(NPM, name, &error);
+            }
         }
         report
     }
 
-    fn apply_one(&self, change: &Change) -> Result<()> {
+    /// Gives the packages whose install scripts npm didn't run.
+    fn apply_one(&self, change: &Change) -> Result<Option<String>> {
         let name = change.name.as_str();
         let Some(version) = wanted_version(change)? else {
             let cmd = self.command(["uninstall", "-g", name, "--no-fund", "--no-audit"]);
-            return run_ok(self.runner, &cmd, "npm uninstall").map(drop);
+            run_ok(self.runner, &cmd, "npm uninstall")?;
+            return Ok(None);
         };
         let package = format!("{name}@{version}");
         let cmd = self.command(["install", "-g", &package, "--no-fund", "--no-audit"]);
-        run_ok(self.runner, &cmd, "npm install").map(drop)
+        run_ok(self.runner, &cmd, "npm install").map(|output| blocked_scripts(&output))
     }
 
     /// The newest version of every declared package.
@@ -480,6 +494,17 @@ impl Npm<'_> {
         }
         latest
     }
+}
+
+/// npm 12 doesn't run the install scripts of packages that `allow-scripts` doesn't name, warns, and ends
+/// with 0. npm 11 has nearly the same warning and does run them.
+fn blocked_scripts(output: &Output) -> Option<String> {
+    let text = String::from_utf8_lossy(&output.stderr);
+    if !text.contains("install scripts blocked") {
+        return None;
+    }
+    let (_, rest) = text.split_once("--allow-scripts=")?;
+    rest.split(['`', ' ', '\n']).next().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -695,6 +720,49 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn an_app_whose_install_scripts_npm_blocked_is_installed_and_named() {
+        // As npm 12.2.3 and npm 11.21.3 say it.
+        let warning = |what: &str| {
+            format!(
+                "npm warn install-scripts 1 package {what}:\n\
+                 npm warn install-scripts   better-sqlite3@11.10.0 (install: prebuild-install)\n\
+                 npm warn install-scripts\n\
+                 npm warn install-scripts Run `npm install -g --allow-scripts=better-sqlite3` to allow these \
+                 scripts once, or `npm config set allow-scripts=better-sqlite3 --location=user`"
+            )
+        };
+        let problems = |what: &str| {
+            let stderr = warning(what);
+            let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
+                "ls" => ok(r#"{"dependencies":{"bridge":{"version":"1.0.31"}}}"#),
+                _ => Output {
+                    stderr: stderr.clone().into(),
+                    ..ok("")
+                },
+            });
+            let plan = compare(
+                &desired(&[("bridge", "1.0.31")], Cleanup::None),
+                &Observed::default(),
+            );
+            let report = npm(&runner).apply(&plan.unwrap(), &|_| {});
+            assert_eq!(report.done.len(), 1);
+            report
+                .problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            problems("had install scripts blocked because they are not covered by allowScripts"),
+            [
+                "npm: bridge: it is installed, but may not work: npm didn't run the install scripts of \
+              better-sqlite3. `npm rebuild -g --allow-scripts=better-sqlite3` runs them once"
+            ]
+        );
+        assert!(problems("has install scripts not yet covered by allowScripts").is_empty());
     }
 
     #[test]

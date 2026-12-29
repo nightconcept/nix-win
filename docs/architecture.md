@@ -354,7 +354,8 @@ their entries into a plan.
   those, and names each that a `zap` deleted.
 - **Each npm runs with its own Node first in the Path,** whatever the terminal has there, because the install scripts of a
   package run the first `node` in it. npm 12 blocks those scripts unless the user's npm settings allow them (`allow-scripts`),
-  and then says that the install worked. nix-win doesn't change that setting.
+  and then says that the install worked. nix-win doesn't change that setting: it names the app as a problem once, with the
+  command that runs the scripts. The app counts as installed, so the next run doesn't repeat it.
 - **A failure** doesn't stop the other apps or the settings. The switch ends as partial and names the app, and the next one
   tries again. Until a run did all that a generation asks of the apps, `State::apps_since` keeps the records from before it
   for the next rollback, so an app that couldn't be uninstalled isn't forgotten.
