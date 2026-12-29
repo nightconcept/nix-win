@@ -43,18 +43,36 @@ Each new config that you switch to is a generation. `win-rebuild --list-generati
 `win-rebuild restore` puts back what nix-win set, except [what can't be put back](#what-cant-be-put-back). The apps stay
 installed. What someone changed since stays too and is named.
 
-Look at `win-rebuild status` afterwards. If it still lists "what nova-nix set", someone edited a file that nix-win wrote. `restore`
-then names that file and ends only in part, however often you run it. To finish it, copy the file to another place, run
-`win-rebuild switch --force` with your last config, and then `win-rebuild restore` again.
+If it stops at a line with "these stay as they are", someone changed a file, a registry value or a variable that nova-nix had set
+for nix-win. The lines below that name each one and say why it stays. Where the reason is another one than a change, remove that
+reason and run `win-rebuild restore` again. Changes stay however often you run it. To give those up:
 
-When `status` says that no generation is current and lists nothing else:
+1. Copy each file in that list that you want to keep to another place, and write down the values.
+2. Let nova-nix put back what was there before. The folder has the version of nova-nix in it; take the highest:
 
-1. Look into `%LOCALAPPDATA%\nix-win\state\replaced`. It has the only copies of what someone had edited and a switch replaced,
-   with `--force` or when it set a setting again. Move what you want to keep to another place.
-2. Delete `%LOCALAPPDATA%\nix-win`. Never do that before the restore: what was there before nix-win is written down in it.
+   ```powershell
+   $nova = "$env:LOCALAPPDATA\nix-win\nova-nix\<version>\nova-nix-windows-x64\bin\nova-nix.exe"
+   & $nova pc remove --force --dry-run   # lists what it would do
+   & $nova pc remove --force
+   ```
+
+   It keeps a copy of a changed file in `%LOCALAPPDATA%\nova-nix\pc\originals` and says so. Of a changed value it keeps none.
+3. Run `win-rebuild restore` once more, so that nix-win knows too that nothing is left.
+
+This installs no app and runs no script of yours. `win-rebuild switch --force` would do both, since it is a whole switch.
+
+When `win-rebuild status` says that no generation is current and lists nothing else, look for files of yours before you delete
+anything. The only copies of what someone had changed and nix-win replaced are in two folders:
+
+| Folder | Has |
+|---|---|
+| `%LOCALAPPDATA%\nova-nix\pc\originals` | Files in your profile, which are nearly all files of Home Manager. Their names there are numbers, such as `7-2` |
+| `%LOCALAPPDATA%\nix-win\state\replaced` | Files in other places, and settings |
+
+1. Move what you want to keep out of both.
+2. Delete `%LOCALAPPDATA%\nix-win`, and `%LOCALAPPDATA%\nova-nix` if you don't use nova-nix yourself. Never do that before the
+   restore: what was there before nix-win is written down in them.
 3. Delete `%LOCALAPPDATA%\Programs\nix-win` and its entry in your Path.
-4. `%LOCALAPPDATA%\nova-nix` stays too. nova-nix keeps its own record there, and copies of files that it replaced. Look
-   through it for files of yours before you delete it.
 
 Scoop and its apps aren't part of this. If you also delete a Scoop folder, look into its `persist` folder first: Scoop keeps the
 settings and data of your apps there.
@@ -64,8 +82,9 @@ settings and data of your apps there.
 **It didn't start.** The message says "nothing was changed" and why.
 
 - *These are no longer as nix-win left them*: someone edited a file that nix-win wrote. Put the edit in the config, or run the
-  command again with `--force` to replace the file. A copy is kept in `%LOCALAPPDATA%\nix-win\state\replaced`, and the message
-  says where. It is the only one. Settings such as registry values don't stop a switch: they are set again and listed.
+  command again with `--force` to replace the file. A copy is kept, and the message says where: of a file in your profile in
+  `%LOCALAPPDATA%\nova-nix\pc\originals`, else in `%LOCALAPPDATA%\nix-win\state\replaced`. It is the only one. Settings
+  such as registry values don't stop a switch: they are set again and listed.
 - *The config no longer has them*: the edited file was also dropped from the config. To keep yours, copy it, switch with
   `--force`, and put it back.
 - *flake.lock doesn't match flake.nix*, or *doesn't exist*: run `nix flake lock` on the machine with Nix.

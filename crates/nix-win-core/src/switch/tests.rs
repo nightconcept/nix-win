@@ -156,7 +156,7 @@ struct FakeNova {
     path: RefCell<Vec<String>>,
     edited_files: Rc<RefCell<Vec<String>>>,
     calls: RefCell<Vec<&'static str>>,
-    /// It fails after its dry run, before it changes anything.
+    /// A switch fails after its dry run, before it changes anything, and a removal at its end.
     fails: Cell<bool>,
 }
 
@@ -317,6 +317,9 @@ impl UserPart for FakeNova {
             .map(|edit| left_as_it_is(&edit.setting().target()))
             .collect();
         self.go_to(&[])?;
+        if self.fails.get() {
+            bail!("these stay as they are: {left:?}");
+        }
         Ok(left.join("\n"))
     }
 }

@@ -1127,3 +1127,21 @@ fn what_nix_win_never_wrote_is_no_edit_whenever_it_comes() {
         }
     }
 }
+
+// docs/undo.md sends the user this way.
+#[test]
+fn a_restore_ends_once_nova_nix_was_made_to_give_back_what_it_had_left() {
+    let bench = bench();
+    let value = registry("HKCU\\Software\\N", "A", json!(1));
+    let own = registry(MACHINE, "V", json!(1));
+    bench.switch(&bench.plan("1", vec![value, own]));
+    bench.user.fails.set(true);
+    assert_eq!(bench.restore().problems.len(), 1);
+    let state = bench.state();
+    assert!(state.nova_nix && state.settings.is_empty(), "{state:?}");
+    // After `nova-nix pc remove --force` a removal finds nothing and reports success.
+    bench.user.fails.set(false);
+    assert_eq!(bench.restore().problems, [""; 0]);
+    assert!(!bench.state().nova_nix);
+    assert_eq!(*bench.user.calls.borrow(), ["switch", "remove", "remove"]);
+}
