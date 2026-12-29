@@ -4,10 +4,7 @@ nix-win version 1. Phases and decisions: `~/git/home/docs/plans/nix-win.md`.
 
 ## In Progress
 
-- **system**: Wire `nix-win-system` into the plan and commands: options, one admin step, generations, status, restore, rollback, and a working `switch`.
-  - merge: allowed
-  - needs: core, system-lib
-  - resume: D:\git\nix-win.system (system)
+_None._
 
 ## Up Next
 
