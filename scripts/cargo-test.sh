@@ -3,6 +3,7 @@
 # takes that for a pass and goes on. This shell keeps only the last 8 bits of a code, so 256 looks like 0 too.
 # So a program passed only if the result of the test harness is the last thing it printed: with --nocapture, a
 # test can print such a line too.
+# Cargo prints "error: ..." for each failure of its own, which is caught below; 256 without such a line would pass.
 
 export CARGO_TERM_COLOR=never
 # A process that a test left running keeps the pipe open, so this line is the end and not the closed pipe.
