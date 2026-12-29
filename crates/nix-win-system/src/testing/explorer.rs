@@ -148,14 +148,14 @@ impl Explorer for Pinning {
         self.fake.has_app(id)
     }
 
-    fn exit(&self, process: u32) -> Result<()> {
+    fn exit(&self, process: u32) -> Result<u32> {
         if *self.fault.lock().unwrap() == Some(Fault::ExitFails) {
             bail!("Explorer didn't exit");
         }
         self.fake.wrote()?;
-        self.fake.exit(process)?;
-        self.now.lock().unwrap().is_down = true;
-        Ok(())
+        let opened = self.fake.exit(process)?;
+        self.now.lock().unwrap().is_down = opened == 0;
+        Ok(opened)
     }
 
     fn start(&self) -> Result<()> {

@@ -56,6 +56,8 @@ pub struct World {
     /// The services of which Windows tells only an administrator whether they run.
     pub hidden_services: BTreeSet<String>,
     pub shell: Shell,
+    /// So many folder windows open between a look at the shell and the exit of Explorer.
+    pub opens_later: u32,
     /// The IDs of apps that Windows doesn't know until Explorer was waited for so many more times.
     pub unknown_apps: BTreeMap<String, usize>,
     /// The scripts that ran.
@@ -595,8 +597,12 @@ impl Explorer for FakePc {
         Ok(self.world().shell)
     }
 
-    fn exit(&self, _: u32) -> Result<()> {
-        self.called("exit")
+    fn exit(&self, _: u32) -> Result<u32> {
+        let opened = self.world().opens_later;
+        if opened == 0 {
+            self.called("exit")?;
+        }
+        Ok(opened)
     }
 
     fn start(&self) -> Result<()> {

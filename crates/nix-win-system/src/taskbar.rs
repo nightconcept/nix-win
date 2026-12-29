@@ -1201,9 +1201,9 @@ mod tests {
             })
         }
 
-        fn exit(&self, _: u32) -> Result<()> {
+        fn exit(&self, _: u32) -> Result<u32> {
             band(&self.0.pc(), "", "Favorites", &[9]);
-            Ok(())
+            Ok(0)
         }
 
         fn start(&self) -> Result<()> {

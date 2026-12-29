@@ -20,8 +20,10 @@ pub struct Shell {
 
 pub trait Explorer: Send + Sync {
     fn shell(&self) -> Result<Shell>;
-    /// Ask the taskbar's Explorer to exit, as "Exit Explorer" does, and wait until it has.
-    fn exit(&self, process: u32) -> Result<()>;
+    /// Ask the taskbar's Explorer to exit, as "Exit Explorer" does, and wait until it has. It counts
+    /// the folder windows once more right before it asks, and gives how many there are: with any, it
+    /// doesn't ask.
+    fn exit(&self, process: u32) -> Result<u32>;
     /// Wait for a taskbar, and start Explorer only when none is coming.
     fn start(&self) -> Result<()>;
     /// Wait a moment for a new Explorer to pin what the layout names.
@@ -67,7 +69,11 @@ pub(crate) fn restart_around(pc: &Pc, work: impl FnOnce() -> Result<()>) -> Resu
     if shell.folder_windows > 0 {
         return Ok(Restart::FoldersOpen(shell.folder_windows));
     }
-    let worked = explorer.exit(shell.taskbar_process).and_then(|()| work());
+    let worked = match explorer.exit(shell.taskbar_process) {
+        Ok(0) => work(),
+        Ok(opened) => return Ok(Restart::FoldersOpen(opened)),
+        Err(error) => Err(error),
+    };
     explorer.start()?;
     worked?;
     Ok(Restart::Done)
@@ -89,7 +95,7 @@ impl Explorer for NoExplorer {
         Ok(Shell::default())
     }
 
-    fn exit(&self, _: u32) -> Result<()> {
+    fn exit(&self, _: u32) -> Result<u32> {
         bail!("there is no Explorer to exit")
     }
 
@@ -111,7 +117,7 @@ pub struct LiveExplorer(Tools);
 impl LiveExplorer {
     fn run(&self, call: &str) -> Result<String> {
         self.0
-            .windows_powershell(&format!("{SCRIPT}\n{call}"))
+            .windows_powershell(&format!("{TASKBAR}\n{FUNCTIONS}\n{call}"))
             .context("control Explorer")
     }
 }
@@ -123,8 +129,12 @@ impl Explorer for LiveExplorer {
             .with_context(|| format!("read the state of Explorer from {found:?}"))
     }
 
-    fn exit(&self, process: u32) -> Result<()> {
-        self.run(&format!("Exit-Shell {process}")).map(drop)
+    fn exit(&self, process: u32) -> Result<u32> {
+        let opened = self.run(&format!("Exit-Shell {process}"))?;
+        let opened = opened.trim();
+        opened
+            .parse()
+            .with_context(|| format!("read the number of folder windows from {opened:?}"))
     }
 
     fn start(&self) -> Result<()> {
@@ -140,11 +150,8 @@ impl Explorer for LiveExplorer {
     }
 }
 
-// `Exit-Shell` posts the message of the taskbar's "Exit Explorer", so Explorer saves its state.
-// `Start-Shell` gives Windows the time to bring a taskbar back by itself, so that there are never
-// two. `Start-Process` hands the new Explorer none of our handles: one that kept our output open
-// would keep a pipe such as `win-rebuild switch | ...` from ending.
-const SCRIPT: &str = r#"
+// PowerShell can't call a static method with the name `Process`.
+const TASKBAR: &str = r#"
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -156,7 +163,7 @@ public static class NixWinTaskbar {
     static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")]
     static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
-    public static uint Process() {
+    public static uint Owner() {
         IntPtr window = FindWindow("Shell_TrayWnd", null);
         if (window == IntPtr.Zero) { return 0; }
         uint pid;
@@ -169,34 +176,46 @@ public static class NixWinTaskbar {
     }
 }
 '@
+"#;
+
+// `Exit-Shell` posts the message of the taskbar's "Exit Explorer", so Explorer saves its state.
+// `Start-Shell` gives Windows the time to bring a taskbar back by itself, so that there are never
+// two. `Start-Process` hands the new Explorer none of our handles: one that kept our output open
+// would keep a pipe such as `win-rebuild switch | ...` from ending.
+const FUNCTIONS: &str = r#"
+function Measure-Folders($shell) {
+    @($shell.Windows() | Where-Object {
+        $_.FullName -and [IO.Path]::GetFileName($_.FullName) -ieq 'explorer.exe'
+    }).Count
+}
 function Show-Shell {
-    $taskbar = [NixWinTaskbar]::Process()
+    $taskbar = [NixWinTaskbar]::Owner()
     $folders = 0
-    if ($taskbar -ne 0) {
-        $folders = @((New-Object -ComObject Shell.Application).Windows() | Where-Object {
-            $_.FullName -and [IO.Path]::GetFileName($_.FullName) -ieq 'explorer.exe'
-        }).Count
-    }
+    if ($taskbar -ne 0) { $folders = Measure-Folders (New-Object -ComObject Shell.Application) }
     [pscustomobject]@{ taskbar_process = [uint32]$taskbar; folder_windows = [uint32]$folders } |
         ConvertTo-Json -Compress
 }
 function Exit-Shell([uint32]$old) {
-    if ([NixWinTaskbar]::Process() -ne $old) { throw "the taskbar is no longer that of process $old" }
+    $shell = New-Object -ComObject Shell.Application
+    if ([NixWinTaskbar]::Owner() -ne $old) { throw "the taskbar is no longer that of process $old" }
+    $folders = Measure-Folders $shell
+    if ($folders -ne 0) { return $folders }
     if (-not [NixWinTaskbar]::Exit()) { throw "couldn't ask Explorer to exit" }
     $deadline = (Get-Date).AddSeconds(30)
-    while ([NixWinTaskbar]::Process() -eq $old -or (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
+    while ([NixWinTaskbar]::Owner() -eq $old -or (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
         if ((Get-Date) -gt $deadline) {
-            if ([NixWinTaskbar]::Process() -eq $old) { throw "Explorer didn't exit within 30 seconds" }
+            if ([NixWinTaskbar]::Owner() -eq $old) { throw "Explorer didn't exit within 30 seconds" }
             break
         }
         Start-Sleep -Milliseconds 250
     }
+    0
 }
 function Start-Shell {
     $session = (Get-Process -Id $PID).SessionId
     $begun = Get-Date
     $started = $false
-    while ([NixWinTaskbar]::Process() -eq 0) {
+    while ([NixWinTaskbar]::Owner() -eq 0) {
         $waited = ((Get-Date) - $begun).TotalSeconds
         if ($waited -gt 50) { throw 'no taskbar came back; start explorer.exe from Task Manager' }
         $running = @(Get-Process explorer -ErrorAction SilentlyContinue |
@@ -242,11 +261,49 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_opens_after_the_first_look_puts_the_restart_off() {
+        let fake = fake(7, 0);
+        fake.world().opens_later = 2;
+        let done = restart_around(&fake.pc(), || panic!("Explorer still runs"));
+        assert_eq!(done.unwrap(), Restart::FoldersOpen(2));
+        assert!(fake.calls().is_empty());
+    }
+
+    // With a stand-in for the taskbar, so nothing here reaches the Explorer of this PC.
+    #[test]
+    fn the_script_asks_explorer_to_exit_only_while_no_folder_is_open() {
+        for (opened, asked) in [(2, 0), (0, 1)] {
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'
+                Add-Type 'public static class NixWinTaskbar {{
+                    static uint now = 2147483646;
+                    public static int Asked;
+                    public static uint Owner() {{ return now; }}
+                    public static bool Exit() {{ now = 0; Asked++; return true; }}
+                }}'
+                {FUNCTIONS}
+                function Measure-Folders($shell) {{ {opened} }}
+                Exit-Shell 2147483646
+                [NixWinTaskbar]::Asked"
+            );
+            let said = Tools::default().windows_powershell(&script).unwrap();
+            let said: Vec<&str> = said.split_whitespace().collect();
+            assert_eq!(said, [opened.to_string(), asked.to_string()]);
+        }
+    }
+
+    #[test]
     #[ignore = "asks the Start menu of this PC; run it with `just smoke`"]
     fn an_app_is_found_by_its_id() {
         let explorer = LiveExplorer::default();
         assert!(explorer.has_app("Microsoft.Windows.Explorer").unwrap());
         assert!(!explorer.has_app("nix-win-test.None").unwrap());
+    }
+
+    #[test]
+    #[ignore = "looks at the Explorer of this PC; run it with `just smoke`"]
+    fn the_shell_of_this_pc_can_be_read() {
+        LiveExplorer::default().shell().unwrap();
     }
 
     #[test]
