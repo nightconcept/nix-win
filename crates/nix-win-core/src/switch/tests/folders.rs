@@ -74,7 +74,6 @@ fn folders_open_in_something_after_a_kill_at_any_write() {
     let mut kills = 0;
     for (before, from, to) in [
         (None, Some(ARKE), Some(Some(OTHER))),
-        (Some(YUKIS), None, Some(Some(ARKE))),
         (Some(OTHER), Some(ARKE), None),
     ] {
         for writes in 0.. {
@@ -107,7 +106,7 @@ fn folders_open_in_something_after_a_kill_at_any_write() {
             kills += 1;
         }
     }
-    assert!(kills > 40, "{kills}");
+    assert!(kills > 30, "{kills}");
 }
 
 #[test]

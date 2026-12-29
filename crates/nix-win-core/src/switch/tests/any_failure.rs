@@ -517,10 +517,13 @@ fn mark_of_the_pins(pc: &Pc) -> Option<RawValue> {
 // The startup entries that nix-win turned on: Windows notes a time beside that.
 fn turned_on_by_nix_win(fake: &FakePc) -> Vec<String> {
     let approved = [(APPROVED, "App"), (LATE_APPROVED, "Late")].into_iter();
+    let world = fake.world();
     let is_ours = |(key, name): &(&str, &str)| {
-        let key = Key::parse(key).unwrap();
-        let value = fake.pc().registry.get(&key, name).unwrap();
-        value.is_some_and(|value| value.bytes[0] == 2 && value.bytes[1..].iter().all(|b| *b == 0))
+        let values = world.registry.get(&key.to_lowercase());
+        let value = values.and_then(|values| values.get(&name.to_lowercase()));
+        value.is_some_and(|(_, value)| {
+            value.bytes[0] == 2 && value.bytes[1..].iter().all(|byte| *byte == 0)
+        })
     };
     let ours = approved.filter(is_ours);
     ours.map(|(key, name)| value_atom(key, name)).collect()
@@ -1056,9 +1059,7 @@ impl Story<'_> {
         };
         let are_there = PROGRAMS.map(|_| random.chance());
         let (goes, with_an_app) = (*random.pick(&PROGRAMS), random.chance());
-        for (program, is_there) in PROGRAMS.into_iter().zip(are_there) {
-            self.program_is(program, is_there);
-        }
+        self.programs_are(are_there);
         if with_an_app && self.bench.meanwhile.0.borrow().is_none() {
             self.note(format!("then {goes} goes with its app"));
             let (truth, fake) = (self.truth.clone(), self.bench.fake.of_windows());
@@ -1071,19 +1072,20 @@ impl Story<'_> {
         }
     }
 
-    fn program_is(&mut self, program: &str, is_there: bool) {
-        self.others_work("an app", false, |pc| match is_there {
-            true => pc.files.write(program.as_ref(), b"").unwrap(),
-            false => pc.files.remove(program.as_ref()).unwrap(),
-        });
-    }
-
-    fn programs_are_back(&mut self) {
-        if self.programs.is_some() {
-            for program in PROGRAMS {
-                self.program_is(program, true);
-            }
+    fn programs_are(&mut self, there: [bool; 2]) {
+        let pc = self.bench.fake.pc();
+        let now = PROGRAMS.map(|program| pc.files.is_file(program.as_ref()).unwrap());
+        if now == there {
+            return;
         }
+        self.others_work("an app", false, |pc| {
+            for (program, is_there) in PROGRAMS.into_iter().zip(there) {
+                match is_there {
+                    true => pc.files.write(program.as_ref(), b"").unwrap(),
+                    false => pc.files.remove(program.as_ref()).unwrap(),
+                }
+            }
+        });
     }
 
     // While the next switch runs, unless someone else does something then.
@@ -1978,7 +1980,7 @@ fn run_seed(seed: u64) {
     }
 
     bench.administrator.how.set(Pretend::Agree);
-    story.programs_are_back();
+    story.programs_are([true; 2]);
     for at in [generations.len() - 1, random.below(generations.len())] {
         story.time_passes(random);
         if others {
