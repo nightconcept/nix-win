@@ -44,8 +44,8 @@ struct Event {
 struct Reached {
     events: usize,
     there: Installed,
-    /// The same after the last try, which can have ended only after its apps were done.
-    there_at_last: Installed,
+    /// Those that also were after each later try, since one can end after its apps were done.
+    still_there: Installed,
     /// What a later run to it already said something about.
     told: BTreeSet<String>,
 }
@@ -217,7 +217,7 @@ impl AppsStory {
         };
         let was_there = |name: &str| reached.as_ref().is_some_and(|r| r.there.contains_key(name));
         let stayed_there = |name: &str| {
-            let at_last = |r: &Reached| r.there_at_last.contains_key(name);
+            let at_last = |r: &Reached| r.still_there.contains_key(name);
             was_there(name) && reached.as_ref().is_some_and(at_last)
         };
         for (name, _, after) in &changed {
@@ -318,7 +318,7 @@ impl AppsStory {
             let now = Reached {
                 events: self.events.len(),
                 there: there.clone(),
-                there_at_last: there.clone(),
+                still_there: there.clone(),
                 told: BTreeSet::new(),
             };
             let at = self.reached.entry(number).or_insert_with(|| now.clone());
@@ -326,7 +326,7 @@ impl AppsStory {
                 *at = now;
             } else {
                 let told = NAMES.iter().filter(|name| is_left(name) || is_gone(name));
-                at.there_at_last = there.clone();
+                at.still_there.retain(|name, _| there.contains_key(name));
                 at.told.extend(told.map(|name| name.to_string()));
             }
         }

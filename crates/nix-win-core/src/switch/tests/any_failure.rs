@@ -1545,7 +1545,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         }
         Err(_) => (0..300)
             .chain(FOUND)
-            .chain([33_203_398, 33_206_753, 33_210_478])
+            .chain([33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151])
             .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
@@ -1709,6 +1709,7 @@ fn run_seed(seed: u64) {
                 .iter()
                 .find(|w| w.path.ends_with(format!("{}/plan.json", generation.plan)));
             let target = Target::Generation(generation.number);
+            story.truth.borrow_mut().asks(plan.unwrap());
             story.the_apps_begin(plan.unwrap(), target.into());
             let done = bench.try_switch(plan.unwrap(), target, force);
             (format!("rollback to {}", generation.number), done)
