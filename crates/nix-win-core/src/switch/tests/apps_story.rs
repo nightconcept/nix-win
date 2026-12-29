@@ -44,6 +44,8 @@ struct Event {
 struct Reached {
     events: usize,
     there: Installed,
+    /// The same after the last try, which can have ended only after its apps were done.
+    there_at_last: Installed,
     /// What a later run to it already said something about.
     told: BTreeSet<String>,
 }
@@ -214,6 +216,10 @@ impl AppsStory {
                 .collect::<Vec<_>>()
         };
         let was_there = |name: &str| reached.as_ref().is_some_and(|r| r.there.contains_key(name));
+        let stayed_there = |name: &str| {
+            let at_last = |r: &Reached| r.there_at_last.contains_key(name);
+            was_there(name) && reached.as_ref().is_some_and(at_last)
+        };
         for (name, _, after) in &changed {
             check(ran != Ran::Restore, "a restore changed an app")?;
             check(
@@ -231,7 +237,7 @@ impl AppsStory {
                         _ => {
                             let events = since(name);
                             events.iter().any(|event| event.came && !event.by_hand)
-                                && (!was_there(name) || events.iter().any(|event| event.by_hand))
+                                && (!stayed_there(name) || events.iter().any(|event| event.by_hand))
                         }
                     };
                     let is_free = !declared.apps.contains_key(name.as_str());
@@ -273,7 +279,7 @@ impl AppsStory {
                 let is_known = events.iter().all(|event| !event.by_hand && event.is_sure);
                 let nix_win_took_it = last.is_some() && is_known;
                 check(
-                    !(nix_win_took_it && was_there(name) && !there.contains_key(name)),
+                    !(nix_win_took_it && stayed_there(name) && !there.contains_key(name)),
                     &format!("nobody was told that {name} is gone"),
                 )?;
             }
@@ -312,6 +318,7 @@ impl AppsStory {
             let now = Reached {
                 events: self.events.len(),
                 there: there.clone(),
+                there_at_last: there.clone(),
                 told: BTreeSet::new(),
             };
             let at = self.reached.entry(number).or_insert_with(|| now.clone());
@@ -319,6 +326,7 @@ impl AppsStory {
                 *at = now;
             } else {
                 let told = NAMES.iter().filter(|name| is_left(name) || is_gone(name));
+                at.there_at_last = there.clone();
                 at.told.extend(told.map(|name| name.to_string()));
             }
         }

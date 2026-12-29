@@ -1069,7 +1069,10 @@ impl Story<'_> {
             let was = truth.at_first.get(name).cloned();
             if doubted.wanted.as_ref() == Some(&was) && !doubted.originals.contains(&was) {
                 truth.files.insert(name.clone(), vec![was]);
-                truth.ours.insert(name.clone(), doubted.originals.clone());
+                // Unless it was put back and someone else then took its place.
+                if self.is_held(name) || !truth.too_late.contains(name) {
+                    truth.ours.insert(name.clone(), doubted.originals.clone());
+                }
             }
         }
         let edited = truth.files.iter().filter(|(name, left)| {
@@ -1441,7 +1444,9 @@ impl Story<'_> {
     // It went and came, or someone else turned it after a run that told no end. So what it is now
     // may be how it was.
     fn may_have_been_so(&self, truth: &Truth, name: &str, was: &[Was]) -> bool {
-        let is_first = truth.last.get(name) == self.before.get(name);
+        let first = self.before.get(name);
+        // Someone else may have made a task only later.
+        let is_first = first.is_none() || truth.last.get(name) == first;
         (self.comers.is_some() || is_first)
             && is_a_switch(name, was.last().unwrap())
             && self.is_unsure(name)
@@ -1538,7 +1543,10 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             let (from, to) = range.split_once("..").unwrap();
             (from.parse().unwrap()..to.parse().unwrap()).collect()
         }
-        Err(_) => (0..300).chain(FOUND).collect::<Vec<u64>>(),
+        Err(_) => (0..300)
+            .chain(FOUND)
+            .chain([33_203_398, 33_206_753, 33_210_478])
+            .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
         .into_iter()
