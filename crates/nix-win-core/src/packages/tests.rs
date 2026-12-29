@@ -490,6 +490,11 @@ impl Pc {
                 let packages: serde_json::Map<_, _> = packages.collect();
                 ok(json!({ "dependencies": packages }).to_string())
             }
+            (Some(_), ["prefix", ..]) if self.path("no prefix").exists() => Some(Ok(Output {
+                code: 1,
+                stdout: Vec::new(),
+                stderr: b"npm error broken".to_vec(),
+            })),
             (Some(node), ["prefix", ..]) => {
                 let folder = self.path(&format!("scoop/persist/{node}/bin"));
                 ok(folder.display().to_string())
@@ -941,14 +946,16 @@ fn a_run_killed_anywhere_in_a_change_of_node_can_be_done_again_or_undone() {
                 assert!(!pc.path("scoop/apps/nodejs").exists(), "{at}");
                 assert_eq!(pc.compare(&entries, goal).lines(), [""; 0], "{at}");
             }
-            // t3 was the user's before all this, so no rollback uninstalls it.
+            // t3 was the user's before all this, so no rollback uninstalls it or wonders whose it is.
             let all = [&since[..], &[record]].concat();
             let bare = pc.scoop("none", &["main/nodejs", "main/nodejs24"]);
             let told = pc.compare(&bare, Goal::Rollback { since: &all }).lines();
-            assert!(
-                !told.contains(&"npm: uninstall t3".into()),
-                "{at}: {told:?}"
-            );
+            for doubt in ["npm: uninstall t3", "npm: leave t3"] {
+                assert!(
+                    !told.iter().any(|line| line.starts_with(doubt)),
+                    "{at}: {told:?}"
+                );
+            }
             if !is_killed {
                 assert!(step > 3, "{at}");
                 break;
@@ -1160,6 +1167,38 @@ fn a_node_stays_when_what_goes_with_it_is_not_what_was_listed() {
         };
         assert!(failed.contains(why), "{failed}");
     }
+}
+
+#[test]
+fn a_node_whose_packages_cannot_be_listed_stays_and_is_named() {
+    let pc = Pc::with_nodes(&[("nodejs", &["t3"])]);
+    pc.write("no prefix", "");
+    let entries = with_node(&pc, "zap", &["nodejs24"]);
+    // At each run the same, until the user removes it.
+    for _ in 0..2 {
+        let changes = pc.compare(&entries, Goal::Switch);
+        let lines = changes.lines().join("\n");
+        assert!(!lines.contains("uninstall nodejs"), "{lines}");
+        let (_, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+        let failed: Vec<_> = failed.iter().map(ToString::to_string).collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let why = "scoop: nodejs: it stays, because the npm packages that would go with it can't be listed";
+        assert!(failed[0].starts_with(why), "{failed:?}");
+        let way_out = "; `scoop uninstall nodejs` removes it";
+        assert!(failed[0].ends_with(way_out), "{failed:?}");
+        for node in NODES {
+            assert!(pc.packages_of(node).contains(&"t3 1.0.0".into()), "{node}");
+        }
+    }
+}
+
+#[test]
+fn a_node_from_elsewhere_is_used_before_one_that_scoop_brings() {
+    let pc = Pc::with_nodes(&[]).with_npm();
+    let (_, _, failed) = pc.run_all(&with_node(&pc, "none", &["nodejs24"]), Goal::Switch);
+    assert_eq!(failed, [""; 0]);
+    assert_eq!(pc.packages_of("node"), ["t3 1.0.0"]);
+    assert_eq!(pc.packages_of("nodejs24"), ["npm 12.0.0"]);
 }
 
 #[test]

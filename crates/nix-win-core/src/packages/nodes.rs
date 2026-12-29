@@ -107,7 +107,7 @@ impl Packages<'_> {
             let name = change.name.clone();
             match change.action {
                 Action::Install { .. } => nodes.coming = Some(name),
-                Action::Uninstall => match self.packages_of_node(&name) {
+                Action::Uninstall => match self.packages_that_go_with(&name) {
                     Ok(packages) => {
                         let is_purge = |c: &Change| c.action == Action::Purge && c.name == name;
                         nodes.going.push(Leaving {
@@ -117,10 +117,7 @@ impl Packages<'_> {
                         });
                     }
                     Err(error) => {
-                        let why = format!(
-                            "it stays, because the npm packages that would go with it can't be \
-                             listed: {error:#}"
-                        );
+                        let why = format!("{error:#}; `scoop uninstall {name}` removes it");
                         plan.keep(&name, &why);
                     }
                 },
@@ -130,9 +127,14 @@ impl Packages<'_> {
         nodes
     }
 
+    fn packages_that_go_with(&self, node: &str) -> Result<BTreeSet<String>> {
+        let packages = self.packages_of_node(node);
+        packages.context("it stays, because the npm packages that would go with it can't be listed")
+    }
+
     /// The global packages in the folders of a Node. With a global folder elsewhere, as the user's own npm
     /// settings can have it, only those that are left in the folder that Scoop gave it.
-    pub(super) fn packages_of_node(&self, node: &str) -> Result<BTreeSet<String>> {
+    fn packages_of_node(&self, node: &str) -> Result<BTreeSet<String>> {
         let root = self.setup()?.root;
         let data = root.join("persist").join(node);
         let mut packages = packages_in(&data.join("bin"))?;
@@ -189,7 +191,7 @@ impl Packages<'_> {
         {
             bail!("it stays with its npm packages, because {coming} couldn't be installed");
         }
-        let now = self.packages_of_node(node)?;
+        let now = self.packages_that_go_with(node)?;
         if let Some(name) = now.difference(&leaving.packages).next() {
             bail!("it stays, because its npm package {name} came after the changes were listed");
         }
