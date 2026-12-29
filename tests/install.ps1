@@ -326,7 +326,8 @@ try {
         $setup = "$pc\profile\AppData\Local\Programs\nix-win\setup"
         $program = "$pc\profile\AppData\Local\Programs\nix-win\win-rebuild.exe"
         Write-File "$setup\run-killed\win-rebuild.exe" 'half'
-        $other = [IO.File]::Open("$setup\lock", 'OpenOrCreate', 'ReadWrite', 'None')
+        # This one lets others in, so it is the new run that has to insist on being alone.
+        $other = [IO.File]::Open("$setup\lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
         try { Invoke-Install $pc '' '-Update' } finally { $other.Dispose() }
         Assert-That ($code -eq 1) "exit code 1, not $code"
         Assert-Said 'Another install.ps1 is at work'
