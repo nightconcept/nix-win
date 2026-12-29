@@ -133,6 +133,22 @@ mod tests {
         }
     }
 
+    // The taskbar itself needs none, but its policies do.
+    #[test]
+    fn an_entry_that_needs_an_administrator_keeps_that() {
+        for needs_admin in [false, true] {
+            let entry = Entry {
+                kind: "taskbar".into(),
+                level: Level::System,
+                option: "taskbar.pins".into(),
+                needs_admin,
+                value: json!({ "pins": ["MSEdge"] }),
+            };
+            let entries = SettingApplier("taskbar").prepare(entry, &mut Prepare::default());
+            assert_eq!(entries.unwrap()[0].needs_admin, needs_admin);
+        }
+    }
+
     #[test]
     fn a_value_that_cant_be_a_setting_stops_the_build() {
         for (kind, value, says) in [

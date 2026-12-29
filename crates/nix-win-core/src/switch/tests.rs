@@ -2,11 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use nix_win_system::elevate::outlived::{Outlived, wait_in};
 use nix_win_system::elevate::{Pretend, pretend};
 use nix_win_system::testing::{
-    FakePc, FakeService, Pinning, Random, World, band, pins_of, set_pins,
+    FakePc, FakeService, Fault, Pinning, Random, World, band, pins_of, set_pins,
 };
 use nix_win_system::{Contents, Key, RawValue, StartType, StartupSource, nova_nix_takes};
 use serde_json::json;
@@ -1398,6 +1399,49 @@ fn explorer_restarts_once_for_all_that_a_run_changes() {
         assert_eq!(bench.starts(), 2, "{way}");
         assert_eq!(pins_of(&bench.fake.pc()), ["Firefox"], "{way}");
         assert!(!bench.state().explorer, "{way}");
+    }
+}
+
+#[test]
+fn explorer_restarts_once_also_when_the_user_pins_something_meanwhile() {
+    for restores in [false, true] {
+        let bench = with_a_taskbar();
+        bench.switch(&bench.plan("1", vec![pinned(&["One"]), read_by_explorer()]));
+        bench.explorer.next_has(Fault::PinsAsItExits);
+        let done = match restores {
+            true => bench.restore(),
+            false => bench.switch(&bench.plan("2", vec![])),
+        };
+        assert_eq!((done.left.len(), done.waits.len()), (1, 0));
+        assert_eq!(bench.starts(), 2);
+        assert!(!bench.state().explorer_waits());
+        assert_eq!(pins_of(&bench.fake.pc()), ["One", "Mine"]);
+    }
+}
+
+#[test]
+fn explorer_starts_with_what_nova_nix_and_the_other_undos_put_back() {
+    for restores in [false, true] {
+        let bench = with_a_taskbar();
+        let by_nova_nix = registry(ADVANCED, "N", json!(1));
+        let settings = vec![pinned(&["One"]), read_by_explorer(), by_nova_nix];
+        let settings = [settings, vec![registry("HKLM\\SOFTWARE\\M", "V", json!(1))]].concat();
+        let plan = bench.plan("1", settings);
+        assert_eq!(plan.by_nova_nix, 1);
+        bench.switch(&plan);
+        let (fake, starts) = (bench.fake.clone(), Arc::new(Mutex::new(0)));
+        let counted = starts.clone();
+        bench.explorer.at_each_start(move || {
+            let world = fake.world();
+            let mut values = world.registry.values().flat_map(|values| values.keys());
+            assert!(!values.any(|name| ["n", "v"].contains(&name.as_str())));
+            *counted.lock().unwrap() += 1;
+        });
+        match restores {
+            true => bench.restore(),
+            false => bench.switch(&bench.plan("2", vec![])),
+        };
+        assert_eq!(*starts.lock().unwrap(), 1);
     }
 }
 

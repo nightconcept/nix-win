@@ -22,9 +22,13 @@ pub enum Fault {
     TellsNoTime,
     /// Its key changes at every wait.
     NeverQuiet,
+    /// It saves one more pin of the user, `Mine`, as it exits.
+    PinsAsItExits,
 }
 
 pub type NextFault = Arc<Mutex<Option<Fault>>>;
+
+type Look = Box<dyn FnMut() + Send>;
 
 /// An Explorer that pins what a changed layout names as it starts, and keeps the pins that the
 /// user made since the last one. It drops a pin whose link isn't there, and gives the pins of the layout
@@ -36,6 +40,7 @@ pub struct Pinning {
     windows: FakePc,
     fault: NextFault,
     now: Arc<Mutex<Now>>,
+    look: Arc<Mutex<Option<Look>>>,
 }
 
 #[derive(Default)]
@@ -54,7 +59,17 @@ impl Pinning {
             windows: fake.of_windows(),
             fault: NextFault::default(),
             now: Arc::default(),
+            look: Arc::default(),
         }
+    }
+
+    pub fn next_has(&self, fault: Fault) {
+        *self.fault.lock().unwrap() = Some(fault);
+    }
+
+    /// Do this at each start, before it reads anything.
+    pub fn at_each_start(&self, look: impl FnMut() + Send + 'static) {
+        *self.look.lock().unwrap() = Some(Box::new(look));
     }
 
     /// A PC with a taskbar.
@@ -88,6 +103,9 @@ impl Pinning {
 
     fn begin(&self, fault: Option<Fault>) -> Result<bool> {
         self.windows.start()?;
+        if let Some(look) = &mut *self.look.lock().unwrap() {
+            look();
+        }
         self.windows.world().shell.taskbar_process += 1;
         let mut now = self.now.lock().unwrap();
         now.is_down = false;
@@ -173,6 +191,10 @@ impl Explorer for Pinning {
         self.fake.wrote()?;
         let opened = self.fake.exit(process)?;
         self.now.lock().unwrap().is_down = opened == 0;
+        if opened == 0 && *self.fault.lock().unwrap() == Some(Fault::PinsAsItExits) {
+            let pc = self.windows.pc();
+            set_pins(&pc, &[pins_of(&pc), vec!["Mine".into()]].concat());
+        }
         Ok(opened)
     }
 
