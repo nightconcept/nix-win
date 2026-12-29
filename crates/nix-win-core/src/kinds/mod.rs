@@ -2,7 +2,6 @@
 
 mod editor_extension;
 mod file;
-mod not_yet;
 mod package;
 mod session;
 mod setting;
@@ -82,9 +81,6 @@ pub struct Appliers(BTreeMap<&'static str, Box<dyn Applier>>);
 impl Appliers {
     pub fn standard() -> Self {
         let mut appliers = Self(BTreeMap::new());
-        for kind in not_yet::KINDS {
-            appliers.register(Box::new(not_yet::NotYet(kind)));
-        }
         for kind in setting::KINDS {
             appliers.register(Box::new(setting::SettingApplier(kind)));
         }
@@ -119,23 +115,23 @@ mod tests {
     fn a_registered_applier_replaces_the_one_before_it() {
         let mut appliers = Appliers::standard();
         let entry = Entry {
-            kind: "startup".into(),
+            kind: "hibernate".into(),
             level: crate::plan::Level::System,
-            option: "startup.x".into(),
+            option: "power.hibernate".into(),
             needs_admin: false,
             value: Value::Null,
         };
-        let refused = appliers.get("startup").unwrap();
+        let refused = appliers.get("hibernate").unwrap();
         assert!(
             refused
                 .prepare(entry.clone(), &mut Prepare::default())
                 .is_err()
         );
 
-        struct Startup;
-        impl Applier for Startup {
+        struct Hibernate;
+        impl Applier for Hibernate {
             fn kind(&self) -> &'static str {
-                "startup"
+                "hibernate"
             }
             fn prepare(&self, entry: Entry, _: &mut Prepare) -> Result<Vec<Entry>> {
                 Ok(vec![entry])
@@ -147,8 +143,8 @@ mod tests {
                 Ok(Own::NotApplied("x".into()))
             }
         }
-        appliers.register(Box::new(Startup));
-        let taken = appliers.get("startup").unwrap();
+        appliers.register(Box::new(Hibernate));
+        let taken = appliers.get("hibernate").unwrap();
         assert!(taken.prepare(entry, &mut Prepare::default()).is_ok());
     }
 }

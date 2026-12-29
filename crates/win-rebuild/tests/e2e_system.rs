@@ -151,6 +151,62 @@ fn the_options_of_the_pc_become_its_settings() {
 
 #[test]
 #[ignore = "needs the network and nixpkgs"]
+fn the_options_of_the_desktop_become_its_settings() {
+    let config = Config::new(
+        r#"
+        {
+          home-manager.users.example = {
+            startup.Mine.command = "\"C:\\x.exe\" --background";
+            startup.nix-win-theirs = { enable = false; from = "hklm32"; };
+            shell.fileManager = "C:/x.exe";
+            startMenu.shortcuts.Mine = { target = "C:/x.exe"; appId = "Mine.1"; };
+            taskbar.pins = [ "Mine.1" "C:\\x.exe" { target = "Other.1"; generation = 2; } ];
+          };
+        }
+        "#,
+    );
+    let built = config.run("build");
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{errors}");
+    let path = String::from_utf8(built.stdout).unwrap();
+    let text = std::fs::read_to_string(path.trim()).unwrap();
+    let plan: Value = serde_json::from_str(&text).unwrap();
+    let find = |option: &str| {
+        let option = format!("home-manager.users.example.{option}");
+        let mut entries = plan["entries"].as_array().unwrap().iter();
+        let entry = entries.find(|entry| entry["option"] == option.as_str());
+        let entry = entry.unwrap_or_else(|| panic!("{option} in {plan:#}"));
+        (entry["value"].clone(), entry["needsAdmin"] == true)
+    };
+    let command = "\"C:\\x.exe\" --background";
+    let mine = json!({ "name": "Mine", "enable": true, "command": command, "from": "hkcu" });
+    assert_eq!(find("startup.Mine"), (mine, false));
+    let theirs = json!({ "name": "nix-win-theirs", "enable": false, "from": "hklm32" });
+    assert_eq!(find("startup.nix-win-theirs"), (theirs, true));
+    let manager = json!({ "program": "C:/x.exe" });
+    assert_eq!(find("shell.fileManager"), (manager, false));
+    let menu = "C:\\Users\\example\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs";
+    let link = json!({ "target": "C:/x.exe", "appId": "Mine.1" });
+    let shortcut = json!({ "path": format!("{menu}\\Mine.lnk"), "link": link });
+    assert_eq!(find("startMenu.shortcuts.Mine"), (shortcut, false));
+    let pins = json!(["Mine.1", "C:\\x.exe", { "target": "Other.1", "generation": 2 }]);
+    assert_eq!(find("taskbar.pins"), (json!({ "pins": pins }), true));
+
+    // This only reads the PC.
+    let listed = config.run("dry-activate");
+    let errors = String::from_utf8_lossy(&listed.stderr);
+    assert!(listed.status.success(), "{errors}");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    for part in [
+        "nix-win-theirs: on -> off, as administrator",
+        "pin Mine.1, ",
+    ] {
+        assert!(listed.contains(part), "{part} in {listed}");
+    }
+}
+
+#[test]
+#[ignore = "needs the network and nixpkgs"]
 fn a_setting_that_makes_no_sense_stops_the_build() {
     let config = Config::new(
         r#"

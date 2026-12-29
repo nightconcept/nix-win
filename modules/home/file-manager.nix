@@ -7,7 +7,7 @@ in
   options.shell.fileManager = mkOption {
     type = types.nullOr types.str;
     default = null;
-    description = "The program that opens folders. Null leaves them to File Explorer.";
+    description = "The full path of the program that opens folders. Null leaves them to File Explorer.";
   };
 
   config.nix-win.plan.entries = lib.optional (cfg.fileManager != null) (

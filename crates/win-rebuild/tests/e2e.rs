@@ -227,7 +227,10 @@ fn what_windows_cannot_have_stops_the_build() {
           systemd.user.services.off = lib.mkIf false { Unit.Description = "x"; };
           systemd.user.startServices = false;
           launchd.agents.mine.enable = true;
-          startup.mine.command = "x";
+          startup.mine = { command = "x"; from = "hklm"; };
+          startMenu.shortcuts."Scoop Apps/Arke".target = "C:/x.exe";
+          shell.fileManager = "arke.exe";
+          taskbar.pins = [ "C:/x.txt" ];
         }
         "#,
     );
@@ -259,7 +262,10 @@ fn what_windows_cannot_have_stops_the_build() {
         "systemd.user.services.mine has no counterpart",
         "systemd.user.startServices has no counterpart",
         "launchd.agents.mine has no counterpart",
-        "startup.mine: not implemented yet",
+        "startup.mine: startup entry mine: a command goes in your own Run key",
+        "startMenu.shortcuts.\"Scoop Apps/Arke\" is not a name for a shortcut",
+        "the file manager needs the full path of an .exe",
+        "it has to name an .exe or a .lnk",
     ] {
         assert!(text.contains(part), "{part} in {text}");
     }

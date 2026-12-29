@@ -10,6 +10,7 @@ use crate::plan::Entry;
 /// The kinds whose `value` in a plan is that of a [`Setting`].
 pub const KINDS: &[&str] = &[
     "activationScript",
+    "fileManager",
     "hibernate",
     "machinePathEntry",
     "machineVariable",
@@ -18,6 +19,9 @@ pub const KINDS: &[&str] = &[
     "removeApp",
     "scheduledTask",
     "service",
+    "shortcut",
+    "startup",
+    "taskbar",
 ];
 
 pub struct SettingApplier(pub &'static str);
@@ -37,7 +41,8 @@ impl Applier for SettingApplier {
     fn prepare(&self, mut entry: Entry, _: &mut Prepare) -> Result<Vec<Entry>> {
         let setting = self.setting(&entry)?;
         setting.validate()?;
-        entry.needs_admin = setting.needs_admin();
+        // The entry knows more of a setting with a part that needs one, such as the taskbar.
+        entry.needs_admin |= setting.needs_admin();
         entry.value = serde_json::to_value(&setting)?["value"].take();
         Ok(vec![entry])
     }

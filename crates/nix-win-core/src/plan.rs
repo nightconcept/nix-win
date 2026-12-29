@@ -517,7 +517,11 @@ mod tests {
     #[test]
     fn every_problem_is_reported_at_once() {
         let mut value = evaluated(json!([
-            entry("startup", "startup.x", json!({})),
+            entry(
+                "startup",
+                "startup.x",
+                json!({ "name": "x", "command": "" })
+            ),
             entry("nonsense", "odd", json!({})),
             entry(
                 "variable",
@@ -529,7 +533,7 @@ mod tests {
         let text = error(value);
         for part in [
             "from nix",
-            "startup.x: not implemented yet",
+            "startup.x: startup entry x: not a command line",
             "odd: ",
             "sessionVariables.PATH: ",
         ] {

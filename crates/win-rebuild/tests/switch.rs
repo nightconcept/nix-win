@@ -638,6 +638,58 @@ fn a_dry_run_lists_our_part_also_when_nova_nix_refuses_its_own() {
 }
 
 #[test]
+fn the_desktop_is_listed_set_and_put_back() {
+    let bench = bench();
+    let menu = "home/AppData/Roaming/Microsoft/Windows/Start Menu/Programs";
+    let program = bench.at("home/tool.exe");
+    std::fs::write(&program, "").unwrap();
+    let link = bench.at(menu).join("Tool.lnk");
+    let desktop = |pins: &[&Path]| {
+        let shortcut = json!({ "path": link, "link": { "target": program, "appId": "Tool.1" } });
+        json!([
+            entry("taskbar", "taskbar.pins", json!({ "pins": pins })),
+            entry("shortcut", "startMenu.shortcuts.Tool", shortcut),
+        ])
+    };
+    // Those that a switch would write in the registry of this PC are only looked at.
+    let off = json!({ "name": "nix-win-test", "enable": false, "command": null, "from": "hklm32" });
+    let looked_at = [
+        entry("startup", "startup.nix-win-test", off),
+        entry(
+            "fileManager",
+            "shell.fileManager",
+            json!({ "program": program }),
+        ),
+    ];
+    let mut all = desktop(&[&link]);
+    all.as_array_mut().unwrap().extend(looked_at);
+    bench.config(all);
+    let said = bench.works(&["dry-activate"]);
+    for line in [
+        "startup entry nix-win-test: on -> off, as administrator (startup.nix-win-test)",
+        "open folders with ",
+        "Tool.lnk to the taskbar (taskbar.pins)",
+        "Tool.lnk (startMenu.shortcuts.Tool)",
+        "Explorer restarts at the end",
+    ] {
+        assert!(said.contains(line), "{line} in {said}");
+    }
+
+    bench.config(desktop(&[&link]));
+    // No administrator, and no Explorer.
+    let said = bench.fails(&["switch"]);
+    assert!(said.contains("prompt was declined"), "{said}");
+    assert!(said.contains("wait for the Start Layout policy"), "{said}");
+    assert!(link.exists());
+    let layout = bench.at("cache/taskbar/LayoutModification.xml");
+    assert!(read(&layout).contains("Tool.lnk"));
+    let said = bench.fails(&["status"]);
+    assert!(said.contains("Explorer has to restart"), "{said}");
+    bench.works(&["restore"]);
+    assert!(!link.exists() && !layout.exists());
+}
+
+#[test]
 fn restore_restarts_explorer_as_a_switch_does_and_tells_what_it_left() {
     let bench = bench();
     bench.config(json!([bench.file("f", "ours"), bench.explorer_value()]));

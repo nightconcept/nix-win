@@ -15,6 +15,7 @@
     ./editor-extensions.nix
     ./powershell.nix
     ./powershell-hooks.nix
+    ./start-menu.nix
     ./startup.nix
     ./taskbar.nix
   ];
