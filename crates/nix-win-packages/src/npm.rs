@@ -481,9 +481,10 @@ impl Npm<'_> {
             );
         }
         let packages = blocked.join(",");
+        // PowerShell takes the names apart at the commas without the quotes.
         anyhow!(
             "{WHY} the install scripts of {packages}. In a new terminal, `npm rebuild -g{prefix} \
-             --allow-scripts={packages}` runs them once"
+             \"--allow-scripts={packages}\"` runs them once"
         )
     }
 
@@ -810,7 +811,7 @@ mod tests {
         let names = "better-sqlite3,@a/b";
         let told = "npm: bridge: it is installed, but may not work: npm didn't run the install scripts of \
                     better-sqlite3,@a/b. In a new terminal, `npm rebuild -g --prefix \"C:\\a b\\bin\" \
-                    --allow-scripts=better-sqlite3,@a/b` runs them once";
+                    \"--allow-scripts=better-sqlite3,@a/b\"` runs them once";
         for script in [
             "prebuild-install",
             "npm install --allow-scripts=helper",
@@ -843,7 +844,7 @@ mod tests {
         }
         let told = told_after(&warning(BLOCKED, "x", "a"), exit(1, "npm error")).concat();
         assert!(
-            told.contains("`npm rebuild -g --allow-scripts=a`"),
+            told.contains("`npm rebuild -g \"--allow-scripts=a\"`"),
             "{told}"
         );
     }
