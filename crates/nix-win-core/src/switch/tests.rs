@@ -1525,10 +1525,20 @@ fn a_pin_that_the_user_adds_after_a_killed_restore_is_there_after_the_next() {
 }
 
 // What someone who wants their pins of before finds in the copy.
+fn links_in_the_copy(copy: &Folder) -> Folder {
+    let links = copy.iter().filter_map(|(path, bytes)| {
+        let link = path.strip_prefix("User Pinned").ok()?;
+        Some((link.to_path_buf(), bytes.clone()))
+    });
+    links.collect()
+}
+
 fn pins_in_the_copy(bench: &Bench) -> Vec<String> {
     let folders = bench.folders.borrow();
-    let paths = folders.iter().flat_map(|files| files.keys());
-    let links = paths.filter_map(|path| path.strip_prefix("User Pinned\\TaskBar").ok());
+    let links = folders
+        .iter()
+        .flat_map(|copy| links_in_the_copy(copy).into_keys());
+    let links = links.filter_map(|link| Some(link.strip_prefix("TaskBar").ok()?.to_path_buf()));
     links.map(|link| link.display().to_string()).collect()
 }
 
@@ -1567,6 +1577,102 @@ fn the_first_pins_are_kept_when_the_user_changed_the_taskbar() {
             // And that was all: nothing is left to nag about.
             assert_eq!(bench.state().settings, []);
             assert!(!bench.state().explorer_waits());
+        }
+    }
+}
+
+// What an app or Explorer does to a link of the pins, and what it leaves there.
+type Rewrite = (&'static str, Option<&'static [u8]>);
+
+/// Which Explorer reads the layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reads {
+    /// The one that nix-win starts.
+    Seen,
+    /// That of a sign-in, while no win-rebuild runs.
+    Unseen,
+    /// The same, and then one that nix-win starts.
+    Twice,
+    /// The same as `Unseen`, and then a switch that asks for other pins and restarts none.
+    Later,
+}
+
+#[test]
+fn the_first_links_are_kept_when_one_of_them_is_another_by_now() {
+    type Run = fn(&Bench) -> Done;
+    let ways: [(&str, Run); 3] = [
+        ("restore", Bench::restore),
+        ("switch", |bench| bench.switch(&bench.plan("3", vec![]))),
+        ("rollback", |bench| {
+            bench.rollback(&bench.plan("1", vec![]), 1)
+        }),
+    ];
+    let rewrites: [Option<Rewrite>; 4] = [
+        None,
+        Some(("TaskBar\\Firefox.lnk", Some(b"firefox updated"))),
+        Some((
+            "ImplicitAppShortcuts\\a1\\Notes.lnk",
+            Some(b"notes updated"),
+        )),
+        Some(("ImplicitAppShortcuts\\a1\\Notes.lnk", None)),
+    ];
+    for (way, run) in ways {
+        let reads = [Reads::Seen, Reads::Unseen, Reads::Twice, Reads::Later];
+        for (rewrite, reads) in rewrites.iter().flat_map(|one| reads.map(|how| (one, how))) {
+            let case = format!("{way}, {rewrite:?}, {reads:?}");
+            let unseen = reads != Reads::Seen;
+            let bench = with_a_taskbar();
+            let pc = bench.fake.pc();
+            let folder = pc.folders.pinned.clone();
+            for (link, bytes) in [
+                ("TaskBar\\Firefox.lnk", &b"firefox -P work"[..]),
+                ("ImplicitAppShortcuts\\a1\\Notes.lnk", b"notes"),
+            ] {
+                pc.files.write(&folder.join(link), bytes).unwrap();
+            }
+            let first = pc.files.list(&folder).unwrap();
+            bench.switch(&bench.plan("1", vec![]));
+            // With only Firefox, an Explorer that reads this unseen leaves the same list of pins.
+            let pins = [&["Firefox", "One"][..], &["Firefox"]][usize::from(unseen)];
+            bench.fake.world().shell.folder_windows = u32::from(unseen);
+            bench.switch(&bench.plan("2", vec![pinned(pins)]));
+            if unseen {
+                bench.explorer_starts();
+            }
+            if reads == Reads::Later {
+                bench.switch(&bench.plan("2b", vec![pinned(&["Firefox", "One"])]));
+            }
+            bench.fake.world().shell.folder_windows = 0;
+            if reads == Reads::Twice {
+                bench.switch(&bench.plan("2", vec![pinned(pins)]));
+            }
+            if let Some((link, bytes)) = rewrite {
+                let link = folder.join(link);
+                match bytes {
+                    Some(bytes) => pc.files.write(&link, bytes).unwrap(),
+                    None => pc.files.remove(&link).unwrap(),
+                }
+            }
+            let done = run(&bench);
+            assert_eq!((done.problems, done.waits), (vec![], vec![]), "{case}");
+            assert_eq!(bench.state().settings, [], "{case}");
+            assert_eq!(pins_of(&pc), ["Firefox"], "{case}");
+            let now = pc.files.list(&folder).unwrap();
+            let copies = bench.folders.borrow();
+            if rewrite.is_none() && !unseen {
+                assert_eq!((now, done.left), (first, vec![]), "{case}");
+                assert_eq!(copies.len(), 0, "{case}");
+                continue;
+            }
+            // What they left there stays, and all of the first links are in the copy that is named.
+            if let Some((link, bytes)) = rewrite {
+                let left = now.get(Path::new(link)).map(Vec::as_slice);
+                assert_eq!(left, *bytes, "{case}");
+            }
+            assert_eq!(done.left.len(), 1, "{case}: {:?}", done.left);
+            assert!(done.left[0].contains("are in the taskbar pins"), "{case}");
+            assert_eq!(links_in_the_copy(&copies[0]), first, "{case}");
+            assert_eq!(copies.len(), 1, "{case}");
         }
     }
 }

@@ -413,21 +413,31 @@ impl TaskbarState {
             .any(|(path, plan)| plan == Undo::PutBack && record.original.pinned.contains_key(&path))
     }
 
-    // Whether each pin has the very link of the original.
-    fn has_links_of(&self, original: &Self) -> bool {
+    // The value with the list of the pins.
+    fn list(&self) -> Option<&RawValue> {
+        let mut band = self.taskband.iter();
+        band.find(|value| value.key.is_empty() && value.name == PINS)
+            .map(|value| &value.value)
+    }
+
+    // Whether this has all that a record of `original` knows of the pins, byte for byte: the list, and
+    // each link in these folders.
+    fn has_pins_of(&self, original: &Self, folders: &[&str]) -> bool {
         let live = spelled_as(&original.pinned, &self.pinned);
         let mut links = original.pinned.iter();
-        links.all(|(path, link)| !path.starts_with(PINNED[0]) || live.get(path) == Some(link))
+        self.list() == original.list()
+            && links.all(|(path, link)| {
+                live.get(path) == Some(link) || !folders.iter().any(|at| path.starts_with(at))
+            })
     }
 
     // What says which pins there are. Explorer also keeps counters and caches in its key, and
     // makes shortcuts of its own beside those of the pins.
     fn pins(&self) -> (Option<&RawValue>, BTreeSet<String>) {
-        let list = |value: &&BandValue| value.key.is_empty() && value.name == PINS;
         let pinned = self.pinned.keys();
         let pinned = pinned.filter(|path| path.starts_with(PINNED[0]));
         (
-            self.taskband.iter().find(list).map(|value| &value.value),
+            self.list(),
             pinned
                 .map(|path| path.display().to_string().to_lowercase())
                 .collect(),
@@ -472,7 +482,10 @@ impl TaskbarState {
         } else if self.pins() == original.pins() {
             if ours && self.has_links_to_put_back(record) {
                 Undo::PutBack
-            } else if !ours && applied.layout != LayoutRead::Read && !self.has_links_of(original) {
+            } else if !ours
+                && applied.layout != LayoutRead::Read
+                && !self.has_pins_of(original, &PINNED[..1])
+            {
                 // Explorer may have pinned the same apps by the layout, with links of its own.
                 Undo::ChangedByHand
             } else {
@@ -521,7 +534,7 @@ fn merge_pins(
         };
     }
     let unclear = last.layout != LayoutRead::Read || record.is_unclear();
-    match unclear && before.pins() != first.pins() {
+    match unclear && !before.has_pins_of(first, &PINNED) {
         true => (first.clone(), last.clone()),
         false => {
             let mut now = before.clone();
@@ -553,7 +566,7 @@ fn after_restart(
         last.set_pins(after);
     } else if ours {
         // The user's own pins are among them, so none of them count as ours.
-    } else if !seen && before.pins() != first.pins() {
+    } else if !seen && !before.has_pins_of(&first, &PINNED) {
         last.layout = LayoutRead::Unseen;
     } else {
         first.set_pins(before);
@@ -652,8 +665,8 @@ impl Taskbar {
     }
 
     /// The pins from before nix-win as files by their paths, with a text that tells how to get them
-    /// back. `None` when the PC has them, or when there were none. Call it when an undo left the pins
-    /// as they are.
+    /// back. `None` when the PC has the very same, or when there were none. Ask it whenever a record of
+    /// the taskbar is about to go, since only that knows them.
     pub fn pins_before(
         &self,
         pc: &Pc,
@@ -661,8 +674,8 @@ impl Taskbar {
     ) -> Result<Option<BTreeMap<PathBuf, Vec<u8>>>> {
         let record = record.typed::<TaskbarState>()?;
         let (live, original) = (self.read(pc)?, &record.original);
-        let is_there = live.pins() == original.pins() && live.has_links_of(original);
-        if is_there || original.pins() == (None, BTreeSet::new()) {
+        let had_none = original.list().is_none() && original.pinned.is_empty();
+        if had_none || live.has_pins_of(original, &PINNED) {
             return Ok(None);
         }
         let key = TASKBAND.replacen("HKCU", "HKEY_CURRENT_USER", 1);
@@ -1082,8 +1095,8 @@ impl Kind for Taskbar {
             let why = match record.applied.layout {
                 LayoutRead::Read => as_it_is,
                 _ => {
-                    "stays as it is: Explorer read nix-win's layout while no win-rebuild ran, so \
-                     nobody can tell nix-win's pins from those that you made since"
+                    "stays as it is: Explorer may have read nix-win's layout while no win-rebuild ran, \
+                     so nobody can tell nix-win's pins from those that you made since"
                 }
             };
             return Some(format!("{} {why}", self.target()));

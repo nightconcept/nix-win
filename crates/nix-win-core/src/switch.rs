@@ -1300,15 +1300,8 @@ impl Work<'_, '_> {
                 if outcome.changed_by_hand.is_some() && file_of(setting).is_some() {
                     self.left.extend(setting.places());
                 }
-                let is_kept = match self.keep_the_first_pins(at, &mut outcome) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        self.failed(target, &error);
-                        false
-                    }
-                };
-                if outcome.pending.is_none() && is_kept {
-                    self.open.state.settings.remove(at);
+                if outcome.pending.is_none() {
+                    self.forget(at, target, &mut outcome);
                 }
                 self.open.state.explorer |= outcome.restart_explorer;
                 self.open.state.explorer &= !outcome.restarted_explorer;
@@ -1318,21 +1311,37 @@ impl Work<'_, '_> {
                 self.failed(target, &error);
                 // Another setting or nova-nix may take its places now.
                 if !self.open.state.settings[at].record.is_ours() {
-                    self.open.state.settings.remove(at);
+                    let mut left = Outcome::default();
+                    self.forget(at, target, &mut left);
+                    self.heed(target, left);
                 }
             }
         }
     }
 
-    // The record is about to go, and with it the only other copy of pins that weren't put back.
+    // The only place where a record goes. It stays while the pins that only it knows have no copy.
+    fn forget(&mut self, at: usize, target: &str, outcome: &mut Outcome) {
+        match self.keep_the_first_pins(at, outcome) {
+            Ok(()) => drop(self.open.state.settings.remove(at)),
+            Err(error) => self.failed(target, &error),
+        }
+    }
+
+    // Whatever became of the pins: the PC tells whether any of the first ones is missing or another.
     fn keep_the_first_pins(&self, at: usize, outcome: &mut Outcome) -> Result<()> {
         let Kept {
             setting, record, ..
         } = &self.open.state.settings[at];
-        if let (Setting::Taskbar(taskbar), Some(left)) = (setting, &mut outcome.changed_by_hand)
+        if let Setting::Taskbar(taskbar) = setting
             && let Some(files) = taskbar.pins_before(self.engine.pc, record)?
         {
-            let folder = self.open.keep_folder(&setting.target(), &files)?;
+            let target = setting.target();
+            let folder = self.open.keep_folder(&target, &files)?;
+            let left = outcome.changed_by_hand.get_or_insert_with(|| {
+                format!(
+                    "{target} aren't all as they were before nix-win, and what is there now stays"
+                )
+            });
             left.push_str(&format!(
                 ". The pins from before nix-win are in {}, with how to get them back",
                 folder.display()

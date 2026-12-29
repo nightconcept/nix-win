@@ -335,6 +335,11 @@ fn random_pc(random: &mut Random) -> Bench {
         }
     }
     set_pins(&pc, &["Firefox".into()]);
+    let implicit = pc
+        .folders
+        .pinned
+        .join("ImplicitAppShortcuts\\a1\\Notes.lnk");
+    pc.files.write(&implicit, b"notes").unwrap();
     bench
 }
 
@@ -501,11 +506,31 @@ struct Doubted {
     wanted: Option<Was>,
 }
 
+/// The list of the pins, and the bytes of all links beside them.
+type Pins = (Vec<String>, Folder);
+
+fn pins_and_links(pc: &Pc) -> Pins {
+    (pins_of(pc), pc.files.list(&pc.folders.pinned).unwrap())
+}
+
+// Whether a copy gives back just these. Its file for the registry has the list as hex digits.
+fn is_copy_of(copy: &Folder, (list, links): &Pins) -> bool {
+    let text = copy[Path::new("Taskband.reg")].chunks(2);
+    let text: Vec<u16> = text
+        .map(|two| u16::from_le_bytes([two[0], two[1]]))
+        .collect();
+    let text = String::from_utf16(&text).unwrap().replace("\\\r\n  ", "");
+    let list = serde_json::to_vec(list).unwrap().into_iter();
+    let list: Vec<String> = list.map(|byte| format!("{byte:02x}")).collect();
+    text.contains(&format!("\"Favorites\"=hex(3):{}\r\n", list.join(",")))
+        && links_in_the_copy(copy) == *links
+}
+
 /// What nix-win has to be able to give back of the pins, whatever became of them since.
 #[derive(Debug)]
 struct FirstPins {
     /// The pins from before an Explorer read a layout of nix-win.
-    all: BTreeSet<Vec<String>>,
+    all: BTreeSet<Pins>,
     /// The mark of the layout that Explorer had read by then.
     mark: Option<RawValue>,
     /// How many copies of pins there were.
@@ -806,7 +831,7 @@ impl Truth {
         if let Some(first) = &mut self.first_pins
             && first.mark == mark_of_the_pins(&pc)
         {
-            first.all.insert(pins_of(&pc));
+            first.all.insert(pins_and_links(&pc));
         }
     }
 
@@ -867,6 +892,8 @@ struct Story<'a> {
     runs_of_apps: usize,
     /// In the seeds where the programs of the file managers go and come back.
     programs: Option<Random>,
+    /// For the apps that write a link of the pins again. It has random numbers of its own.
+    links: Random,
 }
 
 impl Story<'_> {
@@ -1015,7 +1042,8 @@ impl Story<'_> {
         }
     }
 
-    // The pins from before nix-win are there, or in a copy, once its record of them is gone.
+    // The pins from before nix-win are there with the very same links, or in a copy, once its record of
+    // them is gone.
     fn assert_the_first_pins_are_known(&self) {
         let state = self.bench.state();
         if state.settings.iter().any(|kept| is_taskbar(&kept.setting)) {
@@ -1024,26 +1052,23 @@ impl Story<'_> {
         let pc = self.bench.fake.pc();
         let folders = self.bench.folders.borrow();
         let first = FirstPins {
-            all: BTreeSet::from([pins_of(&pc)]),
+            all: BTreeSet::from([pins_and_links(&pc)]),
             mark: mark_of_the_pins(&pc),
             copies: folders.len(),
         };
         let Some(first) = self.truth.borrow_mut().first_pins.replace(first) else {
             return;
         };
-        let copied = folders[first.copies..].iter().map(|files| {
-            let links = files.keys();
-            let links = links.filter_map(|path| path.strip_prefix("User Pinned\\TaskBar").ok());
-            links.map(|link| link.display().to_string()).collect()
-        });
-        let copied: Vec<BTreeSet<String>> = copied.collect();
-        let has_copy = |pins: &Vec<String>| {
-            let links = pins.iter();
-            let links = links.map(|pin| format!("{}.lnk", pin.replace(['\\', ':'], "_")));
-            let links = links.collect();
-            pins.is_empty() || copied.contains(&links)
+        let copied = &folders[first.copies..];
+        let now = pins_and_links(&pc);
+        let is_there = |(list, links): &Pins| {
+            let mut links = links.iter();
+            *list == now.0 && links.all(|(path, link)| now.1.get(path) == Some(link))
         };
-        let is_known = first.all.contains(&pins_of(&pc)) || first.all.iter().any(has_copy);
+        let is_known = first
+            .all
+            .iter()
+            .any(|pins| is_there(pins) || copied.iter().any(|copy| is_copy_of(copy, pins)));
         assert!(
             is_known,
             "the pins from before are lost: {first:?}, copies {copied:?}\n{self}"
@@ -1133,6 +1158,21 @@ impl Story<'_> {
         let runs = now.filter(|(name, _)| name.ends_with(" runs"));
         self.runs.extend(runs.map(|(name, is)| (name, Some(is))));
         let pc = self.bench.fake.pc();
+        if self.links.below(4) == 0 {
+            let links: Vec<PathBuf> = pins_and_links(&pc).1.into_keys().collect();
+            let link = pc.folders.pinned.join(self.links.pick(&links));
+            let number = self.links.below(1000);
+            self.note(format!("an app writes {} again: {number}", link.display()));
+            self.others_work("an app", false, |pc| {
+                let text = format!("updated {number}");
+                pc.files.write(&link, text.as_bytes()).unwrap();
+            });
+            // While nobody knows whether Explorer read the layout, it may be a link of that.
+            let state = self.bench.state();
+            if state.settings.iter().any(|kept| is_taskbar(&kept.setting)) {
+                self.truth.borrow_mut().by_hand.insert("pins".into());
+            }
+        }
         let approved = pc.registry.get(&Key::parse(APPROVED).unwrap(), "App");
         let approved = approved.unwrap();
         let entry = pc.registry.get(&Key::parse(RUN).unwrap(), "App").unwrap();
@@ -1903,6 +1943,7 @@ fn run_seed(seed: u64) {
         desktop,
         apps,
         runs_of_apps: 0,
+        links: Random::new(seed ^ 0x117c),
         programs: (seed / 5 % 2 == 1 && !is_known && !is_calm).then(|| Random::new(seed ^ 0xa23e)),
     };
     story.assert_the_first_pins_are_known();
