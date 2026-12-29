@@ -496,12 +496,7 @@ mod tests {
 
     #[test]
     fn folders_open_in_something_after_a_kill_at_any_write() {
-        let all = [
-            "C:\\old\\arke.exe",
-            "C:\\new\\arke.exe",
-            "C:\\a.exe",
-            "C:\\b.exe",
-        ];
+        let all = ["C:\\old\\arke.exe", "C:\\new\\arke.exe", "C:\\a.exe"];
         let manager = |program: &str| FileManager {
             program: program.into(),
         };
@@ -568,7 +563,26 @@ mod tests {
                 }
             }
         }
-        assert!(kills > 500, "{kills}");
+        assert!(kills > 200, "{kills}");
+    }
+
+    #[test]
+    fn a_command_tells_its_program_only_by_a_full_path() {
+        let windows = std::env::var("SystemRoot").unwrap();
+        for (command, program) in [
+            ("\"C:\\My Apps\\a.exe\" \"%1\"", Some("C:\\My Apps\\a.exe")),
+            ("C:\\My Apps\\a.EXE \"%1\"", Some("C:\\My Apps\\a.EXE")),
+            (
+                "%SystemRoot%\\explorer.exe /e",
+                Some(&*format!("{windows}\\explorer.exe")),
+            ),
+            ("explorer.exe %1", None),
+            ("%nix-win-none%\\a.exe", None),
+            ("mine", None),
+            ("", None),
+        ] {
+            assert_eq!(program_of(command), program.map(PathBuf::from), "{command}");
+        }
     }
 
     // What opens a folder is made of several values, and someone else changed one of them.

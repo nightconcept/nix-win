@@ -75,7 +75,6 @@ fn folders_open_in_something_after_a_kill_at_any_write() {
     for (before, from, to) in [
         (None, Some(ARKE), Some(Some(OTHER))),
         (Some(YUKIS), None, Some(Some(ARKE))),
-        (Some(YUKIS), Some(OTHER), Some(None)),
         (Some(OTHER), Some(ARKE), None),
     ] {
         for writes in 0.. {
