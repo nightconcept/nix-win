@@ -501,20 +501,18 @@ pub trait Kind: Serialize + DeserializeOwned {
     /// From now on the edits that this setting newly asks for are nix-win's, so that an undo puts
     /// back what was there before nix-win.
     fn take_over(&self, live: &Self::State, record: &mut Record<Self::State>) {
-        if matches!(self.compare(live), Comparison::NotHere(_)) {
+        let mut parts = self.parts(live, record);
+        parts.retain(|part| part.is_edited && part.is_wanted == Some(true));
+        if parts.is_empty() || matches!(self.compare(live), Comparison::NotHere(_)) {
             return;
         }
         // What nix-win left can be as wanted too. The rest, such as a hotkey, is then the user's.
         let left = self.parts(&record.applied, record);
-        let is_new = |part: &Part| {
+        parts.retain(|part| {
             let mut left = left.iter().filter(|left| left.place == part.place);
             left.all(|left| left.is_wanted == Some(false))
-        };
-        let parts = self.parts(live, record).into_iter();
-        let taken = parts
-            .filter(|part| part.is_edited && part.is_wanted == Some(true))
-            .filter(is_new);
-        let taken: Vec<String> = taken.map(|part| part.place).collect();
+        });
+        let taken: Vec<String> = parts.into_iter().map(|part| part.place).collect();
         if !taken.is_empty() {
             self.copy_parts(live, &mut record.applied, &taken);
         }
