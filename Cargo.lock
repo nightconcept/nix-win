@@ -1091,6 +1091,7 @@ dependencies = [
  "anyhow",
  "clap",
  "nix-win-core",
+ "nix-win-packages",
  "nix-win-system",
  "serde_json",
  "tempfile",

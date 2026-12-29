@@ -8,7 +8,7 @@ use std::path::Path;
 
 use nix_win_packages::scoop::{App, Bucket, Cleanup, Desired, Plan, Scoop, compare};
 use nix_win_packages::{Activation, Cmd, Output, Report, Runner, SystemRunner};
-use sandbox::{Manifest, Sandbox, State};
+use sandbox::{Manifest, Sandbox, State, isolated};
 
 fn desired(url: &str, rev: &str, apps: &[&str]) -> Desired {
     let app = |name: &&str| App {
@@ -74,23 +74,6 @@ fn contains(folder: &Path, text: &str) -> bool {
             .windows(text.len())
             .any(|part| part == text.as_bytes())
     })
-}
-
-/// Run `test` in a sandbox and a low integrity process, then check that the real PC is as it was. `test`
-/// must be a closure of the calling test, whose name is read from its type.
-fn isolated<Test: FnOnce(&Sandbox)>(test: Test) {
-    let Some(core) = sandbox::real_core() else {
-        eprintln!("skipped: Scoop is not installed on this PC");
-        return;
-    };
-    if let Some(folder) = sandbox::contained_folder() {
-        return test(&Sandbox::new(&core, folder));
-    }
-    let name = std::any::type_name::<Test>().split("::").nth(1).unwrap();
-    let result = sandbox::watched(sandbox::real_pc, || sandbox::run_contained(name));
-    if let Err(error) = result {
-        panic!("{error}");
-    }
 }
 
 fn assert_versions(sandbox: &Sandbox, wanted: &[(&str, Option<&str>)]) {

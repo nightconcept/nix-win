@@ -23,7 +23,7 @@ pub fn real_scoop() -> PathBuf {
     }
 }
 
-pub fn real_core() -> Option<PathBuf> {
+fn real_core() -> Option<PathBuf> {
     let core = real_scoop().join("apps/scoop/current");
     core.join("bin/scoop.ps1").exists().then_some(core)
 }
@@ -40,7 +40,7 @@ fn system32(program: &str) -> PathBuf {
 /// integrity label a low token, which its children inherit and can't raise. Such a process can't write
 /// anything with a higher label, as the user's Environment key, profile, Start menu and real Scoop have.
 /// It is not confined to the sandbox: other places with the low label stay writable.
-pub fn run_contained(test: &str) -> Result<(), String> {
+fn run_contained(test: &str) -> Result<(), String> {
     let fail = |what: &str, error: std::io::Error| format!("couldn't {what}: {error}");
     let temp = tempfile::Builder::new().prefix("nix-win-scoop-").tempdir();
     let temp = temp.map_err(|error| fail("create the sandbox", error))?;
@@ -59,7 +59,7 @@ pub fn run_contained(test: &str) -> Result<(), String> {
         .and_then(|_| fs::create_dir(&scratch))
         .and_then(|()| {
             Command::new(&program)
-                .args(["--exact", test, "--nocapture"])
+                .args(["--exact", test, "--nocapture", "--include-ignored"])
                 .env(FOLDER, temp.path())
                 .env("TEMP", &scratch)
                 .env("TMP", &scratch)
@@ -77,7 +77,24 @@ pub fn run_contained(test: &str) -> Result<(), String> {
         .map_err(|error| fail("delete the sandbox", error))
 }
 
-pub fn contained_folder() -> Option<PathBuf> {
+/// Run `test` in a sandbox and a low integrity process, then check that the real PC is as it was. `test`
+/// must be a closure of the calling test, whose name is read from its type.
+pub fn isolated<Test: FnOnce(&Sandbox)>(test: Test) {
+    let Some(core) = real_core() else {
+        eprintln!("skipped: Scoop is not installed on this PC");
+        return;
+    };
+    if let Some(folder) = contained_folder() {
+        return test(&Sandbox::new(&core, folder));
+    }
+    let name = std::any::type_name::<Test>().split("::").nth(1).unwrap();
+    let result = watched(real_pc, || run_contained(name));
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+}
+
+fn contained_folder() -> Option<PathBuf> {
     let folder = std::env::var_os(FOLDER)?;
     let groups = Command::new(system32("whoami.exe"))
         .arg("/groups")
@@ -112,7 +129,7 @@ pub fn start_menu() -> PathBuf {
 }
 
 /// What a run must leave as it found it.
-pub fn real_pc() -> Result<State, String> {
+fn real_pc() -> Result<State, String> {
     let mut state = State::new();
     let query = Command::new("reg")
         .args(["query", r"HKCU\Environment"])
@@ -490,15 +507,21 @@ impl Sandbox {
     pub fn command(&self, args: &[&str]) -> Cmd {
         let setup = self.setup();
         let script = setup.root.join("apps/scoop/current/bin/scoop.ps1");
-        let mut cmd = Cmd::new(&setup.powershell)
+        let cmd = Cmd::new(&setup.powershell)
             .args(["-NoProfile", "-File", &script.to_string_lossy()])
-            .args(args.iter().copied())
-            .env("SCOOP", setup.root.to_string_lossy())
-            .env("SCOOP_CACHE", setup.cache.to_string_lossy());
-        for (name, value) in &setup.env {
-            cmd = cmd.env(name, value.as_str());
+            .args(args.iter().copied());
+        let env = self.env().into_iter();
+        env.fold(cmd, |cmd, (name, value)| cmd.env(&name, value))
+    }
+
+    /// What leads a program to this Scoop.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let setup = self.setup();
+        let mut env = setup.env;
+        for (name, path) in [("SCOOP", setup.root), ("SCOOP_CACHE", setup.cache)] {
+            env.push((name.into(), path.to_string_lossy().into_owned()));
         }
-        cmd
+        env
     }
 
     pub fn git(&self, folder: &Path, args: &[&str]) -> String {

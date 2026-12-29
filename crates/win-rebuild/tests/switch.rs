@@ -2,11 +2,17 @@
 //! and a registry key of their own. With `NIX_WIN_CACHE` set, `win-rebuild` never asks for an
 //! administrator and never restarts Explorer.
 
+#[allow(dead_code)]
+#[path = "../../nix-win-packages/tests/scoop_real/sandbox.rs"]
+mod sandbox;
+
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use nix_win_packages::{Runner, SystemRunner};
 use nix_win_system::{Key, LiveRegistry, RawValue, Registry};
+use sandbox::{Manifest, isolated};
 use serde_json::{Value, json};
 
 struct Bench {
@@ -14,6 +20,8 @@ struct Bench {
     key: String,
     /// The folder of a stand-in for npm.
     npm: Option<PathBuf>,
+    /// Goes before the variables that every run has.
+    env: Vec<(String, String)>,
 }
 
 impl Drop for Bench {
@@ -89,6 +97,7 @@ fn bench() -> Bench {
         dir,
         key,
         npm: None,
+        env: Vec::new(),
     };
     let lock = json!({ "version": 7, "root": "root", "nodes": { "root": {} } });
     let declared = json!({ "inputs": {}, "arguments": [] });
@@ -158,6 +167,7 @@ impl Bench {
             let path = format!("{};C:\\Windows\\System32", npm.display());
             command.env("PATH", path);
         }
+        command.envs(self.env.iter().cloned());
         command
     }
 
@@ -992,4 +1002,100 @@ fn with_a_cache_of_its_own_a_switch_changes_no_app_of_the_pc() {
         "{said}"
     );
     assert_eq!(bench.apps(), [""; 0]);
+}
+
+// With a copy of this PC's Scoop, as in `scoop_real`.
+#[test]
+#[ignore = "slow: starts Scoop a dozen times"]
+fn a_real_scoop_goes_from_generation_to_generation() {
+    isolated(|sandbox| {
+        let mut bench = bench();
+        bench.env = sandbox.env();
+        let cache = sandbox.path("").display().to_string();
+        bench.env.push(("NIX_WIN_CACHE".into(), cache));
+        let config = |cleanup: &str, rev: &str, apps: &[&str]| {
+            let bucket = json!({ "name": "main", "url": sandbox.bucket_url(), "rev": rev });
+            let settings = json!({
+                "cleanup": cleanup, "buckets": [bucket], "keepData": [], "tokenFiles": {},
+            });
+            let settings = entry("scoop", "scoop", json!({ "settings": settings }));
+            let app = |app: &&str| {
+                let name = format!("main/{}", app.trim_end_matches('!'));
+                let hold = app.ends_with('!').then_some(true);
+                let app = json!({ "name": name, "hold": hold });
+                entry("scoop", "scoop.list", json!({ "app": app }))
+            };
+            let apps = apps.iter().map(app);
+            let program = sandbox.root().join("apps/tool/current/tool.exe");
+            let file = bench.file("f", &format!("{}", program.display()));
+            bench.config([settings, file].into_iter().chain(apps).collect());
+        };
+        let versions = || ["tool", "held", "old", "new"].map(|app| sandbox.version(app));
+        let some = |version: &str| Some(version.to_string());
+        let scoop_config = || read(&sandbox.path("config/scoop/config.json"));
+        let before = scoop_config();
+
+        for name in ["tool", "held", "old"] {
+            sandbox.publish(&Manifest::new(name, "1.0"));
+        }
+        let first = sandbox.commit("one");
+        config("none", &first, &["tool", "held!"]);
+        let listed = bench.works(&["dry-activate"]);
+        for line in [
+            "add bucket main at",
+            "install tool 1.0 from main",
+            "install held 1.0 from main",
+            "hold held",
+        ] {
+            assert!(listed.contains(&format!("\n  scoop: {line}")), "{listed}");
+        }
+        assert_eq!(versions(), [None, None, None, None]);
+        bench.works(&["switch"]);
+        assert_eq!(versions(), [some("1.0"), some("1.0"), None, None]);
+        bench.works(&["status"]);
+
+        let install = sandbox.command(&["install", "--no-update-scoop", "main/old"]);
+        let output = SystemRunner.run(&install).unwrap();
+        assert!(output.success(), "{}", output.reason());
+        let data = sandbox.root().join("persist/old/data");
+        assert!(data.exists());
+        bench.works(&["status"]);
+
+        for name in ["tool", "held"] {
+            sandbox.publish(&Manifest::new(name, "2.0"));
+        }
+        sandbox.publish(&Manifest::new("new", "1.0"));
+        let second = sandbox.commit("two");
+        config("zap", &second, &["tool", "held!", "new"]);
+        for command in ["check", "dry-activate", "switch"] {
+            let listed = bench.works(&[command]);
+            for line in [
+                "update tool 1.0 -> 2.0",
+                "install new 1.0 from main",
+                "uninstall old, and delete its saved data",
+                "leave held: ",
+            ] {
+                assert!(listed.contains(&format!("\n  scoop: {line}")), "{listed}");
+            }
+            assert_eq!(data.exists(), command != "switch");
+        }
+        assert_eq!(versions(), [some("2.0"), some("1.0"), None, some("1.0")]);
+        let status = bench.works(&["status"]);
+        assert!(
+            status.contains("Apps that stay as they are:\n  scoop: leave held: "),
+            "{status}"
+        );
+
+        let said = bench.works(&["--rollback"]);
+        assert!(said.contains("scoop: uninstall new\n"), "{said}");
+        assert!(
+            said.contains("scoop: old was there, and nix-win uninstalled it"),
+            "{said}"
+        );
+        assert_eq!(versions(), [some("1.0"), some("1.0"), None, None]);
+        bench.works(&["restore"]);
+        assert_eq!(versions(), [some("1.0"), some("1.0"), None, None]);
+        assert!(!bench.at("f").exists());
+        assert_eq!(scoop_config(), before);
+    });
 }

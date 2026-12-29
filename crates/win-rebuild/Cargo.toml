@@ -14,6 +14,7 @@ clap.workspace = true
 winresource.workspace = true
 
 [dev-dependencies]
+nix-win-packages.workspace = true
 nix-win-system.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
