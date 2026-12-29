@@ -11,6 +11,8 @@ use crate::{Action, Change, Manager, Output, Report};
 
 const SCOOP: Manager = Manager::Scoop;
 
+type Refuse<'a> = dyn Fn(&str, &BTreeSet<String>) -> Result<()> + 'a;
+
 fn lower(change: &Change) -> String {
     change.name.to_ascii_lowercase()
 }
@@ -41,6 +43,12 @@ impl Scoop<'_> {
     /// Scoop's config ends as it was; when it can't be put back, that is a problem that names the file,
     /// and the next `read` or `apply` tries again.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
+        self.apply_unless(plan, say, &|_, _| Ok(()))
+    }
+
+    /// As [`apply`](Self::apply), but `refuse` can give a reason to leave an app right before it is
+    /// removed. It gets the app, and those that couldn't be put as planned, by name in lower case.
+    pub fn apply_unless(&self, plan: &Plan, say: &dyn Fn(&str), refuse: &Refuse) -> Report {
         let mut report = Report::begin(plan, |change| is_new(plan, change));
         if let Err(error) = self.clean_up() {
             report.problem(SCOOP, "nothing was changed", &error);
@@ -56,7 +64,7 @@ impl Scoop<'_> {
                 return report;
             }
         };
-        self.change_all(plan, say, &mut report);
+        self.change_all(plan, say, refuse, &mut report);
         if let Err(error) = paused.end(&self.setup.config) {
             let error = error.context("Scoop's config is not as it was");
             report.problem(SCOOP, "config", &error);
@@ -86,7 +94,7 @@ impl Scoop<'_> {
         result
     }
 
-    fn change_all(&self, plan: &Plan, say: &dyn Fn(&str), report: &mut Report) {
+    fn change_all(&self, plan: &Plan, say: &dyn Fn(&str), refuse: &Refuse, report: &mut Report) {
         let failed_buckets = self.pin_all(plan, say, report);
         let mut failed = BTreeSet::new();
         for change in &plan.changes {
@@ -126,7 +134,7 @@ impl Scoop<'_> {
                 hold_back(plan, &mut failed, report);
             }
         }
-        self.remove_all(plan, &failed_buckets, failed, say, report);
+        self.remove_all(plan, &failed_buckets, failed, say, refuse, report);
     }
 
     fn pin_all(&self, plan: &Plan, say: &dyn Fn(&str), report: &mut Report) -> BTreeSet<String> {
@@ -154,6 +162,7 @@ impl Scoop<'_> {
         failed_buckets: &BTreeSet<String>,
         mut failed: BTreeSet<String>,
         say: &dyn Fn(&str),
+        refuse: &Refuse,
         report: &mut Report,
     ) {
         let is_uninstall = |change: &&Change| change.action == Action::Uninstall;
@@ -185,6 +194,7 @@ impl Scoop<'_> {
             let going: BTreeSet<_> = uninstalls[at + 1..].iter().map(|c| lower(c)).collect();
             let result = self.watch(plan, change, report, || {
                 self.uninstall(&change.name, with_data, || {
+                    refuse(&change.name, &failed)?;
                     self.refuse_needed(&change.name, plan, &going)
                 })
             });

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::process::Command;
 
@@ -203,12 +203,24 @@ struct Pc {
     temp: tempfile::TempDir,
     installed: Vec<(&'static str, &'static str)>,
     npm: Vec<&'static str>,
-    /// The one app that Scoop can download and install, with a file of it.
-    scoop_brings: Option<(&'static str, &'static str)>,
+    /// The one app that Scoop can download, and then doesn't install fully.
+    scoop_brings: Option<&'static str>,
     /// The ids winget lists, or none when it fails.
     winget: Vec<&'static str>,
+    /// Scoop does what it is asked, and each of its Nodes has packages of its own.
+    works: bool,
+    /// Something happens when this many commands have run that change the PC.
+    event: RefCell<Option<(usize, Event)>>,
+    changing: Cell<usize>,
     ran: RefCell<Vec<String>>,
+    /// What the last npm command had set.
+    npm_env: RefCell<Vec<(String, Option<String>)>>,
+    /// The folder that only a trial changes, and variables that point elsewhere.
+    trial: Option<PathBuf>,
+    vars: Vec<(&'static str, PathBuf)>,
 }
+
+type Event = Box<dyn FnOnce(&Pc)>;
 
 impl Runner for Pc {
     fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
@@ -218,17 +230,29 @@ impl Runner for Pc {
         }
         let line = cmd.args.join(" ");
         self.ran.borrow_mut().push(format!("{program} {line}"));
+        if program == "npm.cmd" {
+            let env = cmd
+                .env
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()));
+            self.npm_env.replace(env.collect());
+        }
         let answer = |code, text: String| Output {
             code,
             stdout: text.into_bytes(),
             stderr: Vec::new(),
         };
-        if let Some((app, file)) = self.scoop_brings {
+        if self.works
+            && let Some(done) = self.work(cmd, &line)
+        {
+            return done;
+        }
+        if let Some(app) = self.scoop_brings {
             if line.contains("'download'") {
                 // The end is Scoop's hash of the address in the bucket.
                 self.write(&format!("scoop/cache/{app}#2.0#323b4c9.zip"), "");
             } else if line.contains("'install'") {
-                self.write(&format!("scoop/apps/{app}/current/{file}"), "");
+                self.write(&format!("scoop/apps/{app}/current/npm.cmd"), "");
             }
         }
         Ok(match program.as_ref() {
@@ -275,6 +299,9 @@ impl Runner for Pc {
                 let packages: serde_json::Map<_, _> = packages.collect();
                 answer(0, json!({ "dependencies": packages }).to_string())
             }
+            "npm.cmd" if line.starts_with("prefix") => {
+                answer(0, self.path("global").display().to_string())
+            }
             "npm.cmd" if line.contains("tagged") => answer(0, "\"next\"".into()),
             "npm.cmd" if line.starts_with("view") => answer(0, "\"2.0.0\"".into()),
             _ => answer(1, "error: not on this PC".into()),
@@ -290,7 +317,13 @@ impl Pc {
             npm: vec!["t3", "since"],
             scoop_brings: None,
             winget: Vec::new(),
+            works: false,
+            event: RefCell::default(),
+            changing: Cell::default(),
             ran: RefCell::default(),
+            npm_env: RefCell::default(),
+            trial: None,
+            vars: Vec::new(),
         };
         pc.write("scoop/apps/scoop/current/bin/scoop.ps1", "");
         for (name, version) in installed {
@@ -325,6 +358,137 @@ impl Pc {
         std::fs::write(path, text).unwrap();
     }
 
+    /// A PC whose Scoop works, with these Nodes, each with its npm packages at 1.0.0.
+    fn with_nodes(nodes: &[(&'static str, &[&str])]) -> Self {
+        let mut pc = Self::new(&[]);
+        pc.works = true;
+        for (node, packages) in nodes {
+            pc.put_node(node);
+            for package in *packages {
+                pc.put_package(node, package, "1.0.0");
+            }
+        }
+        pc
+    }
+
+    fn put_node(&self, node: &str) {
+        let folder = format!("scoop/apps/{node}/current");
+        for file in ["2.0/manifest.json", "current/scoop-manifest.json"] {
+            let manifest = r#"{"version":"2.0"}"#;
+            self.write(&format!("scoop/apps/{node}/{file}"), manifest);
+        }
+        self.write(
+            &format!("{folder}/scoop-install.json"),
+            r#"{"bucket":"main"}"#,
+        );
+        self.write(&format!("{folder}/npm.cmd"), "");
+        self.put_package(node, "npm", "12.0.0");
+    }
+
+    fn put_package(&self, node: &str, name: &str, version: &str) {
+        let folder = format!("scoop/persist/{node}/bin/node_modules/{name}");
+        self.write(&format!("{folder}/version"), version);
+    }
+
+    fn packages_of(&self, node: &str) -> Vec<String> {
+        let folder = self.path(&format!("scoop/persist/{node}/bin"));
+        let mut packages = Vec::new();
+        for name in ["t3", "since", "vim", "@a/b", "npm"] {
+            let version = folder.join("node_modules").join(name).join("version");
+            if let Ok(version) = std::fs::read_to_string(version) {
+                packages.push(format!("{name} {version}"));
+            }
+        }
+        packages
+    }
+
+    /// The commands of Scoop and of the npm of its Nodes that a switch uses.
+    fn work(&self, cmd: &Cmd, line: &str) -> Option<std::io::Result<Output>> {
+        let ok = |text: String| {
+            Some(Ok(Output {
+                code: 0,
+                stdout: text.into_bytes(),
+                stderr: Vec::new(),
+            }))
+        };
+        let words: Vec<&str> = match line.contains("scoop.ps1'") {
+            true => line.split('\'').skip(3).step_by(2).collect(),
+            false => cmd.args.iter().map(String::as_str).collect(),
+        };
+        let node = cmd.program.ancestors().nth(2).and_then(Path::file_name);
+        let node = node.and_then(|node| node.to_str());
+        if ["download", "install", "uninstall"].contains(words.first()?) {
+            let count = self.changing.get() + 1;
+            self.changing.set(count);
+            let is_due = |event: &mut (usize, Event)| event.0 < count;
+            let due = self.event.borrow_mut().take_if(is_due);
+            if let Some((_, event)) = due {
+                event(self);
+            }
+        }
+        match (node, &words[..]) {
+            (None, ["export"]) => {
+                let apps = std::fs::read_dir(self.path("scoop/apps")).unwrap();
+                let names = apps.map(|app| app.unwrap().file_name().into_string().unwrap());
+                let apps = names.filter(|name| name != "scoop");
+                let app =
+                    |name| json!({ "Name": name, "Version": "2.0", "Source": "main", "Info": "" });
+                let apps: Vec<_> = apps.map(app).collect();
+                ok(json!({ "apps": apps }).to_string())
+            }
+            (None, ["download", app, ..]) => {
+                let app = app.trim_start_matches("main/");
+                self.write(&format!("scoop/cache/{app}#2.0#323b4c9.zip"), "");
+                ok(String::new())
+            }
+            (None, ["install", ..]) if self.path("broken").exists() => None,
+            (None, ["install", app, ..]) => {
+                self.put_node(app.trim_start_matches("main/"));
+                ok(String::new())
+            }
+            (None, ["uninstall", app, purge @ ..]) => {
+                std::fs::remove_dir_all(self.path(&format!("scoop/apps/{app}"))).unwrap();
+                if !purge.is_empty() {
+                    std::fs::remove_dir_all(self.path(&format!("scoop/persist/{app}"))).unwrap();
+                }
+                ok(String::new())
+            }
+            (Some(node), ["ls", ..]) => {
+                let packages = self.packages_of(node);
+                let packages = packages.iter().map(|package| {
+                    let (name, version) = package.split_once(' ').unwrap();
+                    (name.to_string(), json!({ "version": version }))
+                });
+                let packages: serde_json::Map<_, _> = packages.collect();
+                ok(json!({ "dependencies": packages }).to_string())
+            }
+            (Some(node), ["prefix", ..]) => {
+                let folder = self.path(&format!("scoop/persist/{node}/bin"));
+                ok(folder.display().to_string())
+            }
+            (Some(node), ["install", _, package, ..]) => {
+                let (name, version) = package.rsplit_once('@').unwrap();
+                self.put_package(node, name, version);
+                ok(String::new())
+            }
+            (Some(node), ["uninstall", _, name, ..]) => {
+                let folder = format!("scoop/persist/{node}/bin/node_modules/{name}");
+                std::fs::remove_dir_all(self.path(&folder)).unwrap();
+                ok(String::new())
+            }
+            _ => None,
+        }
+    }
+
+    /// What a switch or a rollback says and then does: its lines, its record, and its problems.
+    fn run_all(&self, entries: &[Entry], goal: Goal) -> (Vec<String>, AppRecord, Vec<String>) {
+        let changes = self.compare(entries, goal);
+        assert_eq!(problems(&changes), [""; 0]);
+        let (record, failed) = self.with(|packages| packages.apply(&changes, &|_| {}));
+        let failed = failed.iter().map(ToString::to_string).collect();
+        (changes.lines(), record, failed)
+    }
+
     fn with_npm(self) -> Self {
         self.write("node/npm.cmd", "");
         self
@@ -341,15 +505,20 @@ impl Pc {
     }
 
     fn with<T>(&self, work: impl FnOnce(&Packages) -> T) -> T {
-        let var = |name: &str| match name {
-            "USERPROFILE" => Some(self.path("home").display().to_string()),
-            "SCOOP" => Some(self.path("scoop").display().to_string()),
-            "PATH" => Some(self.path("node").display().to_string()),
-            _ => None,
+        let var = |name: &str| {
+            let own = self.vars.iter().find(|(own, _)| *own == name);
+            let path = match name {
+                _ if own.is_some() => own?.1.clone(),
+                "USERPROFILE" => self.path("home"),
+                "SCOOP" => self.path("scoop"),
+                "PATH" => self.path("node"),
+                _ => return None,
+            };
+            Some(path.display().to_string())
         };
         let cache = self.path("cache");
         let held = RunLock::new(&cache).hold(&|_| {}).unwrap();
-        work(&Packages::new(&cache, self, &var, &held))
+        work(&Packages::new(&cache, self, &var, &held).only_in(self.trial.clone()))
     }
 
     fn compare(&self, entries: &[Entry], goal: Goal) -> Changes {
@@ -435,6 +604,134 @@ fn a_dry_run_reports_what_a_stopped_run_left_and_apply_undoes_it() {
     assert_eq!(failed, []);
     assert_eq!(record, AppRecord::default());
     assert_eq!(read("home/.config/scoop/config.json"), r#"{"proxy":"p"}"#);
+    assert!(!pc.path(backup).exists());
+}
+
+/// What a trial says it doesn't change, once it was told to do everything.
+fn refused(pc: &Pc, entries: &[Entry]) -> String {
+    pc.ran.borrow_mut().clear();
+    let changes = pc.compare(entries, Goal::Switch);
+    assert!(changes.has_changes());
+    let (_, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+    let ran = pc.ran.borrow().join("\n");
+    for change in [
+        ".cmd install",
+        ".exe install",
+        "uninstall -",
+        "'install'",
+        "'download'",
+    ] {
+        assert!(!ran.contains(change), "{ran}");
+    }
+    let failed: Vec<_> = failed.iter().map(ToString::to_string).collect();
+    failed.join("\n")
+}
+
+#[test]
+fn a_trial_runs_npm_only_with_a_global_folder_inside_its_own() {
+    let mut pc = Pc::new(&[]).with_npm();
+    let npm = [npm_settings(None), npm_app("t3", Some("2.0.0"))];
+    pc.trial = Some(pc.path("node"));
+    let why = format!("isn't in that folder: {}", pc.path("global").display());
+    let said = refused(&pc, &npm);
+    assert!(said.contains(&why), "{said}");
+
+    // npm itself is outside.
+    pc.trial = Some(pc.path("global"));
+    let why = format!("isn't in that folder: {}", pc.path("node").display());
+    let said = refused(&pc, &npm);
+    assert!(said.contains(&why), "{said}");
+
+    pc.trial = Some(pc.temp.path().to_path_buf());
+    let changes = pc.compare(&npm, Goal::Switch);
+    pc.with(|packages| packages.apply(&changes, &|_| {}));
+    let global = pc.path("global").display().to_string();
+    let cache = pc
+        .path("cache")
+        .join("packages")
+        .join("npm-cache")
+        .display()
+        .to_string();
+    for (name, value) in [("npm_config_prefix", global), ("npm_config_cache", cache)] {
+        let env = pc.npm_env.borrow();
+        assert!(env.contains(&(name.into(), Some(value))), "{env:?}");
+    }
+}
+
+#[test]
+fn a_trial_changes_a_scoop_only_when_all_of_it_is_inside() {
+    let outside = tempfile::tempdir().unwrap();
+    let leaks = "scoop: NIX_WIN_CACHE doesn't hold back";
+    let trial = || {
+        let mut pc = Pc::with_nodes(&[]);
+        pc.trial = Some(pc.temp.path().to_path_buf());
+        pc.vars = vec![("SCOOP_GLOBAL", pc.path("global"))];
+        pc
+    };
+    let pc = trial();
+    let (told, _, failed) = pc.run_all(&pc.scoop("none", &["main/one"]), Goal::Switch);
+    assert_eq!(failed, [""; 0]);
+    assert!(told.last().unwrap().starts_with(leaks), "{told:?}");
+
+    let elsewhere = outside.path().join("of the PC");
+    for name in ["SCOOP_GLOBAL", "SCOOP_CACHE", "XDG_CONFIG_HOME"] {
+        let mut pc = trial();
+        pc.vars.insert(0, (name, elsewhere.clone()));
+        let entries = pc.scoop("none", &["main/one"]);
+        let said = refused(&pc, &entries);
+        let why = format!("isn't in that folder: {}", elsewhere.display());
+        assert!(said.contains(&why), "{name}: {said}");
+        let told = pc.compare(&entries, Goal::Switch).lines();
+        assert!(!told.concat().contains(leaks), "{told:?}");
+    }
+
+    // The root alone, and then only a part of it that is a link.
+    let mut pc = trial();
+    let cache = pc.path("cache");
+    pc.trial = Some(cache.clone());
+    for name in ["SCOOP_GLOBAL", "SCOOP_CACHE", "XDG_CONFIG_HOME"] {
+        pc.vars.insert(0, (name, cache.join(name)));
+    }
+    let said = refused(&pc, &pc.scoop("none", &["main/one"]));
+    let why = format!("isn't in that folder: {}", pc.path("scoop").display());
+    assert!(said.contains(&why), "{said}");
+
+    let pc = trial();
+    let persist = pc.path("scoop").join("persist");
+    let mut mklink = Command::new("cmd");
+    mklink.args(["/d", "/c", "mklink", "/J"]);
+    mklink.args([persist.as_path(), outside.path()]);
+    assert!(mklink.output().unwrap().status.success());
+    let said = refused(&pc, &pc.scoop("none", &["main/one"]));
+    let why = format!("isn't in that folder: {}", persist.display());
+    assert!(said.contains(&why), "{said}");
+}
+
+#[test]
+fn a_trial_leaves_winget_and_a_scoop_of_the_pc_as_they_are() {
+    let mut pc = Pc::new(&[]);
+    pc.winget = vec!["Some.App"];
+    pc.trial = Some(pc.temp.path().to_path_buf());
+    let entries = [
+        winget_settings(&["Some.App"]),
+        winget_app("Another.App", "winget", Some("1.0"), false),
+    ];
+    let said = refused(&pc, &entries);
+    assert!(
+        said.contains("winget: nothing is changed: NIX_WIN_CACHE is set"),
+        "{said}"
+    );
+
+    // Not even what a stopped run left there, unless it is in the trial's folder.
+    let config = "home/.config/scoop/config.json";
+    let backup = "home/.config/scoop/config.json.nix-win-backup";
+    let left = json!({ "until": "2999-01-01T00:00:00Z", "before": "{}" });
+    pc.write(config, r#"{"last_update":"2999-01-01T00:00:00Z"}"#);
+    pc.write(backup, &left.to_string());
+    pc.with(|packages| packages.clean_up()).unwrap();
+    assert!(pc.path(backup).exists());
+    pc.vars = vec![("SCOOP_GLOBAL", pc.path("global"))];
+    pc.with(|packages| packages.clean_up()).unwrap();
     assert!(!pc.path(backup).exists());
 }
 
@@ -567,6 +864,240 @@ fn npm_packages_go_before_the_node_that_brought_npm() {
     );
 }
 
+/// Killed before each command that changes the PC, then switched again or rolled back.
+#[test]
+fn a_run_killed_anywhere_in_a_change_of_node_can_be_done_again_or_undone() {
+    for goes_back in [false, true] {
+        for step in 0.. {
+            let pc = Pc::with_nodes(&[("nodejs", &["t3", "since"])]);
+            let new = with_node(&pc, "zap", &["nodejs24"]);
+            pc.event
+                .replace(Some((step, Box::new(|_| panic!("killed")))));
+            let changes = pc.compare(&new, Goal::Switch);
+            let run = || pc.with(|packages| packages.apply(&changes, &|_| {}));
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            let is_killed = run.is_err();
+            let (record, _) = run.unwrap_or_else(|_| (changes.expected(), Vec::new()));
+            pc.event.take();
+
+            let at = format!("{goes_back}, step {step}");
+            let had_since = pc.packages_of("nodejs").contains(&"since 1.0.0".into());
+            let (node, entries) = match goes_back {
+                true => ("nodejs", with_node(&pc, "none", &["nodejs"])),
+                false => ("nodejs24", new),
+            };
+            let since = [record];
+            let goal = match goes_back {
+                true => Goal::Rollback { since: &since },
+                false => Goal::Switch,
+            };
+            let (told, record, failed) = pc.run_all(&entries, goal);
+            assert_eq!(failed, [""; 0], "{at}: {told:?}");
+            assert!(
+                pc.packages_of(node).contains(&"t3 1.0.0".into()),
+                "{at}: {told:?}"
+            );
+            if goes_back {
+                // What the user had there comes to no harm by going back, and what is lost is named.
+                assert_eq!(
+                    pc.packages_of("nodejs").contains(&"since 1.0.0".into()),
+                    had_since
+                );
+                let is_named = told.iter().any(|line| line.contains("since was there"));
+                assert_eq!(is_named, !had_since && !is_killed, "{at}: {told:?}");
+            } else {
+                assert!(!pc.path("scoop/apps/nodejs").exists(), "{at}");
+                assert_eq!(pc.compare(&entries, goal).lines(), [""; 0], "{at}");
+            }
+            // t3 was the user's before all this, so no rollback uninstalls it.
+            let all = [&since[..], &[record]].concat();
+            let bare = pc.scoop("none", &["main/nodejs", "main/nodejs24"]);
+            let told = pc.compare(&bare, Goal::Rollback { since: &all }).lines();
+            assert!(
+                !told.contains(&"npm: uninstall t3".into()),
+                "{at}: {told:?}"
+            );
+            if !is_killed {
+                assert!(step > 3, "{at}");
+                break;
+            }
+        }
+    }
+}
+
+const NODES: [&str; 2] = ["nodejs", "nodejs24"];
+
+/// The config has this Node and `t3`, and only Scoop cleans up.
+fn with_node(pc: &Pc, cleanup: &str, nodes: &[&str]) -> Vec<Entry> {
+    let nodes: Vec<_> = nodes.iter().map(|node| format!("main/{node}")).collect();
+    let nodes: Vec<_> = nodes.iter().map(String::as_str).collect();
+    let npm = vec![npm_settings(None), npm_app("t3", Some("1.0.0"))];
+    [pc.scoop(cleanup, &nodes), npm].concat()
+}
+
+#[test]
+fn another_node_gets_the_declared_packages_and_each_that_goes_is_named() {
+    for (cleanup, lines) in [
+        (
+            "zap",
+            [
+                "npm: @a/b is deleted with nodejs",
+                "npm: since is deleted with nodejs",
+                "npm: t3 is deleted with nodejs, and it is installed again for nodejs24",
+            ],
+        ),
+        (
+            "uninstall",
+            [
+                "npm: @a/b goes out of use with nodejs; its files stay",
+                "npm: since goes out of use with nodejs; its files stay",
+                "npm: t3 goes out of use with nodejs; its files stay, and it is installed again for \
+                 nodejs24",
+            ],
+        ),
+    ] {
+        let pc = Pc::with_nodes(&[("nodejs", &["t3", "since", "@a/b"])]);
+        let (told, record, failed) =
+            pc.run_all(&with_node(&pc, cleanup, &["nodejs24"]), Goal::Switch);
+        let named: Vec<_> = told.iter().filter(|l| l.contains("with nodejs")).collect();
+        assert_eq!(named, lines, "{told:?}");
+        assert!(
+            told.last().unwrap().contains("will have t3 1.0.0"),
+            "{told:?}"
+        );
+        assert_eq!(failed, [""; 0]);
+        assert_eq!(pc.packages_of("nodejs24"), ["t3 1.0.0", "npm 12.0.0"]);
+        assert_eq!(
+            pc.path("scoop/persist/nodejs").exists(),
+            cleanup == "uninstall"
+        );
+
+        // Going back takes neither what was there before, nor hides what is gone.
+        let since = [record];
+        let (told, _, failed) =
+            pc.run_all(&pc.scoop("none", &[]), Goal::Rollback { since: &since });
+        assert_eq!(failed, [""; 0]);
+        assert!(!pc.path("scoop/apps/nodejs24").exists());
+        let told = told.join("\n");
+        assert!(
+            told.contains("npm: t3 goes out of use with nodejs24"),
+            "{told}"
+        );
+        assert_eq!(
+            told.contains("npm: since was there"),
+            cleanup == "zap",
+            "{told}"
+        );
+        assert!(!told.contains("npm: t3 was there"), "{told}");
+    }
+}
+
+#[test]
+fn a_node_beside_another_gets_the_declared_packages_too() {
+    let pc = Pc::with_nodes(&[("nodejs", &["t3", "since"])]);
+    let entries = with_node(&pc, "none", &NODES);
+    let (told, record, failed) = pc.run_all(&entries, Goal::Switch);
+    assert!(
+        told.last()
+            .unwrap()
+            .contains("nodejs24 has packages of its own"),
+        "{told:?}"
+    );
+    assert_eq!(failed, [""; 0]);
+    assert_eq!(pc.packages_of("nodejs24"), ["t3 1.0.0", "npm 12.0.0"]);
+    let old = ["t3 1.0.0", "since 1.0.0", "npm 12.0.0"];
+    assert_eq!(pc.packages_of("nodejs"), old);
+
+    // It was the user's before, and is so in the first Node still.
+    let since = [record];
+    let back = pc.scoop("none", &["main/nodejs"]);
+    let (_, _, failed) = pc.run_all(&back, Goal::Rollback { since: &since });
+    assert_eq!(failed, [""; 0]);
+    assert!(!pc.path("scoop/apps/nodejs24").exists());
+    assert_eq!(pc.packages_of("nodejs"), old);
+}
+
+#[test]
+fn a_rollback_puts_the_packages_back_into_the_node_that_comes_back() {
+    let pc = Pc::with_nodes(&[("nodejs24", &["t3", "vim", "since"])]);
+    let since = [added(&[("scoop", "nodejs24"), ("npm", "vim")])];
+    let goal = Goal::Rollback { since: &since };
+    let (told, _, failed) = pc.run_all(&with_node(&pc, "zap", &["nodejs"]), goal);
+    assert_eq!(failed, [""; 0]);
+    let named: Vec<_> = told.iter().filter(|l| l.starts_with("npm")).collect();
+    assert_eq!(
+        named[..3],
+        [
+            "npm: uninstall vim",
+            "npm: since goes out of use with nodejs24; its files stay",
+            "npm: t3 goes out of use with nodejs24; its files stay, and it is installed again for nodejs"
+        ]
+    );
+    assert_eq!(pc.packages_of("nodejs"), ["t3 1.0.0", "npm 12.0.0"]);
+    let left = ["t3 1.0.0", "since 1.0.0", "npm 12.0.0"];
+    assert_eq!(pc.packages_of("nodejs24"), left);
+}
+
+#[test]
+fn what_nix_win_may_not_have_put_into_another_node_stays_there() {
+    let pc = Pc::with_nodes(&[("nodejs", &["vim"]), ("nodejs24", &["vim"])]);
+    let var = |name: &str| match name {
+        "USERPROFILE" => Some(pc.path("home").display().to_string()),
+        "SCOOP" => Some(pc.path("scoop").display().to_string()),
+        "PATH" => Some(pc.path("scoop/apps/nodejs24/current").display().to_string()),
+        _ => None,
+    };
+    let since = [added(&[("scoop", "nodejs24"), ("npm", "vim")])];
+    let held = RunLock::new(&pc.path("cache")).hold(&|_| {}).unwrap();
+    let packages = Packages::new(&pc.path("cache"), &pc, &var, &held);
+    let back = wanted(&pc.scoop("none", &["main/nodejs"]));
+    let changes = packages.compare(&back, Goal::Rollback { since: &since });
+    let lines = changes.lines();
+    assert!(lines.contains(&"npm: uninstall vim".into()), "{lines:?}");
+    let left = "npm: leave vim: another Node has it too";
+    assert!(lines.iter().any(|line| line.starts_with(left)), "{lines:?}");
+    packages.apply(&changes, &|_| {});
+    assert_eq!(pc.packages_of("nodejs"), ["vim 1.0.0", "npm 12.0.0"]);
+    assert_eq!(pc.packages_of("nodejs24"), ["npm 12.0.0"]);
+}
+
+#[test]
+fn what_goes_with_the_last_node_is_named() {
+    let pc = Pc::with_nodes(&[("nodejs", &["t3", "since"])]);
+    let changes = pc.compare(&with_node(&pc, "zap", &["one"]), Goal::Switch);
+    let lines = changes.lines();
+    let named = [
+        "npm: since is deleted with nodejs",
+        "npm: t3 is deleted with nodejs",
+    ];
+    assert_eq!(lines[lines.len() - 2..], named);
+    let told = problems(&changes).concat();
+    assert!(told.contains("npm goes with nodejs"), "{told}");
+}
+
+#[test]
+fn a_node_stays_when_what_goes_with_it_is_not_what_was_listed() {
+    // The next one couldn't be installed, and someone installed a package meanwhile.
+    for is_new in [false, true] {
+        let pc = Pc::with_nodes(&[("nodejs", &["t3"])]);
+        let event: Event = match is_new {
+            true => Box::new(|pc| pc.put_package("nodejs", "since", "1.0.0")),
+            false => Box::new(|pc| pc.write("broken", "")),
+        };
+        // The download is the first.
+        pc.event.replace(Some((1, event)));
+        let entries = with_node(&pc, "zap", &["nodejs24"]);
+        let (_, _, failed) = pc.run_all(&entries, Goal::Switch);
+        assert!(pc.packages_of("nodejs").contains(&"t3 1.0.0".into()));
+        let failed = failed.join("\n");
+        let why = match is_new {
+            true => "scoop: nodejs: it stays, because its npm package since came after",
+            false => "scoop: nodejs: it stays with its npm packages, because nodejs24 couldn't",
+        };
+        assert!(failed.contains(why), "{failed}");
+    }
+}
+
 #[test]
 fn npm_can_come_with_the_same_switch() {
     for node in ["nodejs", "nodejs24"] {
@@ -576,7 +1107,7 @@ fn npm_can_come_with_the_same_switch() {
 
 fn npm_comes_with(node: &'static str) {
     let mut pc = Pc::new(&[]);
-    pc.scoop_brings = Some((node, "npm.cmd"));
+    pc.scoop_brings = Some(node);
     let npm = [npm_settings(None), npm_app("t3", Some("2.0.0"))];
     let with_node = [pc.scoop("none", &[&format!("main/{node}")]), npm.to_vec()].concat();
     let changes = pc.compare(&with_node, Goal::Switch);
@@ -610,8 +1141,9 @@ fn npm_comes_with(node: &'static str) {
 
 #[test]
 fn an_app_that_is_only_found_during_the_run_stays_until_the_next_one_lists_it() {
-    let mut pc = Pc::new(&[]);
-    pc.scoop_brings = Some(("nodejs", "npm.cmd"));
+    // The data of a Node that was uninstalled before.
+    let pc = Pc::with_nodes(&[]);
+    pc.put_package("nodejs", "since", "1.0.0");
     let node = pc.scoop("none", &["main/nodejs"]);
     let mut settings = npm_settings(None);
     settings.value["settings"]["cleanup"] = "uninstall".into();

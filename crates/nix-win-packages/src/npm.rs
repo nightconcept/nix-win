@@ -16,7 +16,8 @@ use crate::{
 
 const NPM: Manager = Manager::Npm;
 
-const BUNDLED_WITH_NODE: [&str; 2] = ["npm", "corepack"];
+/// The global packages that aren't the user's.
+pub const BUNDLED_WITH_NODE: [&str; 2] = ["npm", "corepack"];
 
 /// What the config asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,7 +315,7 @@ fn wanted_version(change: &Change) -> Result<Option<&str>> {
 
 impl Observed {
     /// Whether a package is there. `None` when the list may lack it.
-    fn has(&self, name: &str) -> Option<bool> {
+    pub fn has(&self, name: &str) -> Option<bool> {
         if self.packages.iter().any(|package| package.name == name) {
             return Some(true);
         }
@@ -344,11 +345,26 @@ pub struct Npm<'a> {
     pub runner: &'a dyn Runner,
     /// The `npm.cmd` to use.
     pub program: PathBuf,
+    /// Extra environment for every command.
+    pub env: Vec<(String, String)>,
 }
 
 impl Npm<'_> {
     fn command<'s>(&self, args: impl IntoIterator<Item = &'s str>) -> Cmd {
-        Cmd::new(&self.program).args(args)
+        let cmd = Cmd::new(&self.program).args(args);
+        let env = self.env.iter();
+        env.fold(cmd, |cmd, (name, value)| cmd.env(name, value.as_str()))
+    }
+
+    /// Where this npm has its global packages, below `node_modules`. The user's own npm settings count.
+    pub fn global_folder(&self) -> Result<PathBuf> {
+        const WHAT: &str = "npm prefix";
+        let output = run_ok(self.runner, &self.command(["prefix", "-g"]), WHAT)?;
+        let folder = PathBuf::from(output.text().trim());
+        if !folder.is_absolute() {
+            bail!("{WHAT} gave no folder");
+        }
+        Ok(folder)
     }
 
     /// Look at the global packages. Changes nothing.
@@ -504,6 +520,7 @@ mod tests {
         Npm {
             runner,
             program: "npm".into(),
+            env: Vec::new(),
         }
     }
 

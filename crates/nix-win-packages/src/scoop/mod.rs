@@ -37,7 +37,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::{clean, redact};
-use crate::{Action, AppRecord, Cmd, Runner};
+use crate::{Action, AppRecord, Cmd, Manager, Runner};
 
 pub use cache::Architecture;
 pub use compare::compare;
@@ -248,6 +248,29 @@ impl Deref for Plan {
 }
 
 impl Plan {
+    /// Don't remove an app after all, and nothing that it needs.
+    pub fn keep(&mut self, app: &str, why: &str) {
+        let needed = self
+            .observed
+            .needed_by([app.to_ascii_lowercase()], |_| false);
+        let stays = |name: &str| match &needed {
+            Ok(needed) => needed.contains(&name.to_ascii_lowercase()),
+            Err(_) => true,
+        };
+        let changes = std::mem::take(&mut self.plan.changes);
+        for change in changes {
+            let removes = matches!(change.action, Action::Uninstall | Action::Purge);
+            if !removes || !stays(&change.name) {
+                self.plan.changes.push(change);
+            } else if change.action == Action::Uninstall && !change.name.eq_ignore_ascii_case(app) {
+                let why = format!("{app}, which stays, may need it");
+                let leave = Action::Leave { why };
+                self.plan.push(Manager::Scoop, &change.name, None, leave);
+            }
+        }
+        self.plan.problem(Manager::Scoop, app, why);
+    }
+
     /// As [`crate::Plan::expected`], without the installs that a user began and nix-win would finish.
     pub fn expected(&self) -> AppRecord {
         let mut record = AppRecord::default();

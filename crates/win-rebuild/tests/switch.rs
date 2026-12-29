@@ -68,6 +68,7 @@ exit /b 0
 const NPM: &str = r#"@echo off
 if "%~1"=="ls" goto ls
 if "%~1"=="view" echo "1.0.0"& exit /b 0
+if "%~1"=="prefix" echo %~dp0.& exit /b 0
 for /f "tokens=1,2 delims=@" %%a in ("%~3") do set name=%%a& set version=%%b
 if not exist "%~dp0hold" goto go_on
 echo x > "%~dp0begun"

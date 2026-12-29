@@ -21,8 +21,9 @@ use crate::switch::{
 use crate::wanted::Wanted;
 
 /// Names another cache folder, for tests and development. What nix-win did to the PC is then
-/// remembered there too, every administrator step counts as declined, Explorer is left alone, and only
-/// a Scoop or npm in that folder is changed.
+/// remembered there too, every administrator step counts as declined, Explorer is left alone, no winget
+/// app is changed, and a Scoop or npm only when all it writes to is really in that folder. What Scoop does
+/// to the user's Path, variables and Start menu isn't held back.
 pub const CACHE_OVERRIDE: &str = "NIX_WIN_CACHE";
 
 /// The hidden command that carries out the administrator's step.

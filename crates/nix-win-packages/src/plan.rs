@@ -306,6 +306,20 @@ impl AppRecord {
         Some(*fate)
     }
 
+    pub fn has(&self, manager: Manager, name: &str) -> bool {
+        self.get(manager, name).is_some()
+    }
+
+    /// Take over what became of an app that was there before the run, in place of what one of its changes
+    /// told. Another Node that takes over has it installed as new, though it was there all along. `None`
+    /// when it isn't known if it is there now.
+    pub fn note_was_there(&mut self, manager: Manager, name: &str, is_there: Option<bool>) {
+        if let Some(apps) = self.0.get_mut(&manager) {
+            apps.retain(|other, _| key(manager, other) != key(manager, name));
+        }
+        self.note_changed(manager, name, is_there);
+    }
+
     /// An app that turned up without a change of its own. What its own change did counts for more.
     pub(crate) fn add_beside(&mut self, manager: Manager, name: &str) {
         if matches!(self.get(manager, name), None | Some(Fate::Removed)) {

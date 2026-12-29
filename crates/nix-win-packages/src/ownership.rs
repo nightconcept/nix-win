@@ -542,6 +542,7 @@ fn a_rollback_removes_only_npm_packages_that_nix_win_was_seen_to_bring() {
         let npm = npm::Npm {
             runner: &runner,
             program: "npm".into(),
+            env: Vec::new(),
         };
         live(&npm, pc)
     });

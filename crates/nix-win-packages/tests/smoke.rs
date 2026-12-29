@@ -110,6 +110,7 @@ fn read_this_pc() {
     let npm = npm::Npm {
         runner: &SystemRunner,
         program: "npm.cmd".into(),
+        env: Vec::new(),
     };
     let observed = npm.read().unwrap();
     println!(
