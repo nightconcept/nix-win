@@ -25,7 +25,7 @@ const FOUND_WITH_APPS: [u64; 8] = [
 ];
 
 /// The same of those with more of the desktop.
-const FOUND_WITH_THE_DESKTOP: [u64; 2] = [541, 33_928_673];
+const FOUND_WITH_THE_DESKTOP: [u64; 3] = [541, 33_928_673, 33_977_632];
 
 const TARGETS: usize = 24;
 
@@ -1336,10 +1336,12 @@ impl Story<'_> {
         });
         let mut edited: BTreeSet<&String> = edited.map(|(name, _)| name).collect();
         edited.retain(|name| !force && truth.written.contains(*name));
-        // When its place was free by then, it is the original of what has the place now.
+        // When its place was free by then, it is the original of what has the place now. Nobody can
+        // see that someone wrote what nix-win had left there.
         let lost = truth.overwritten.iter().filter(|(name, theirs)| {
+            let is_ours = truth.files.get(*name).is_some_and(|of| of.contains(theirs));
             let theirs = theirs.as_deref();
-            theirs.is_some_and(|theirs| !self.is_original(name, theirs))
+            !is_ours && theirs.is_some_and(|theirs| !self.is_original(name, theirs))
         });
         edited.extend(lost.map(|(name, _)| name));
         edited.extend(&truth.lost_tasks);
