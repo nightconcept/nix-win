@@ -1,28 +1,10 @@
 # The gate, on the forge's Windows runner. Its jobs run as SYSTEM in a VM that stays between jobs, without a
 # desktop, winget or Scoop. So in `gate` the tests that copy the PC's Scoop do nothing, and `e2e` brings one.
+# There is no run for pull requests: the repo is public and the runner is ours. Start one by hand for a branch.
 name: Windows
 
 on:
   push:
-    branches: [main]
-    paths:
-      - .forgejo/workflows/windows.yml
-      - .gitattributes
-      - .mise.toml
-      - Cargo.lock
-      - Cargo.toml
-      - crates/**
-      - data/**
-      - example/**
-      - flake.lock
-      - flake.nix
-      - install.ps1
-      - justfile
-      - lib/**
-      - modules/**
-      - scripts/**
-      - tests/**
-  pull_request:
     branches: [main]
     paths:
       - .forgejo/workflows/windows.yml
@@ -56,8 +38,7 @@ defaults:
 jobs:
   gate:
     name: Format, lint and tests
-    # The repo is public and the runner is ours, so code from a fork doesn't run here.
-    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
