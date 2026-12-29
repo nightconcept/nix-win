@@ -18,6 +18,11 @@ const FOUND: [u64; 19] = [
     33_086_969, 33_184_089, 33_186_364,
 ];
 
+/// The same of those that have apps.
+const FOUND_WITH_APPS: [u64; 8] = [
+    33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151, 33_508_744, 33_622_976, 33_633_162,
+];
+
 const TARGETS: usize = 24;
 
 const APPROVED: &str =
@@ -29,6 +34,12 @@ const FOLDERS: &str = "HKCU\\Software\\Classes\\Folder\\shell\\open\\command";
 
 const CLASS: &str =
     "HKCU\\Software\\Classes\\CLSID\\{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}\\LocalServer32";
+
+/// Where another program keeps its startup entry `Late`, for every user.
+const LATE_RUN: &str = "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+const LATE_APPROVED: &str =
+    "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32";
 
 const LINK: &str = "D:\\data\\new\\h.lnk";
 
@@ -168,6 +179,36 @@ fn a_comer(random: &mut Random, number: usize) -> Setting {
     }
 }
 
+/// The number in `come_or_go` of what happens to the startup entry of another program.
+const LATE: usize = 100;
+
+// More of the desktop: that entry, and pins with a generation or by a shortcut of the same plan, which
+// the plan has only after them.
+fn more_of_the_desktop(random: &mut Random, wanted: &mut Vec<Setting>) {
+    if random.chance() {
+        let value = json!({ "name": "Late", "enable": random.chance(), "from": "hklm32" });
+        wanted.push(setting("startup", value));
+    }
+    let mut taskbars = wanted.iter_mut();
+    let taskbar = taskbars.find(|setting| is_taskbar(setting));
+    if let Some(taskbar) = taskbar.filter(|_| random.below(4) > 0) {
+        let own = "C:\\menu\\own\\Own.lnk";
+        let generation = 1 + random.below(2);
+        let pin = |target| json!({ "target": target, "generation": generation });
+        let by_shortcut = random.chance();
+        let pins = match by_shortcut {
+            true => vec![pin(own), json!("MSEdge")],
+            false => vec![pin("MSEdge")],
+        };
+        *taskbar = setting("taskbar", json!({ "pins": pins }));
+        if by_shortcut {
+            let id = *random.pick(&["", "Arke.1"]);
+            let link = json!({ "target": "C:\\arke.exe", "appId": id });
+            wanted.push(setting("shortcut", json!({ "path": own, "link": link })));
+        }
+    }
+}
+
 /// What an app, an update or Windows does, whoever uses the PC. The version of a Store app is new.
 fn come_or_go(fake: &FakePc, what: usize, number: usize) {
     let pc = fake.pc();
@@ -210,6 +251,22 @@ fn come_or_go(fake: &FakePc, what: usize, number: usize) {
             let path = pc.registry.get(&key, "Path").unwrap().unwrap();
             let path = format!("{};C:\\{text}", path.as_text().unwrap());
             put(&pc, ENVIRONMENT, "Path", &path);
+        }
+        LATE => {
+            drop(world);
+            let run = Key::parse(LATE_RUN).unwrap();
+            let is_there = pc.registry.get(&run, "Late").unwrap().is_some();
+            match is_there && number.is_multiple_of(2) {
+                true => pc.registry.delete_value(&run, "Late").unwrap(),
+                false => put(&pc, LATE_RUN, "Late", &text),
+            }
+            // Windows keeps the time of its "on" or "off".
+            let approved = Key::parse(LATE_APPROVED).unwrap();
+            let value = pc.registry.get(&approved, "Late").unwrap();
+            if let Some(mut value) = value.filter(|_| number.is_multiple_of(3)) {
+                value.bytes[4] = number as u8;
+                pc.registry.set(&approved, "Late", &value).unwrap();
+            }
         }
         _ => {}
     }
@@ -365,12 +422,9 @@ fn asks(setting: &Setting) -> Vec<(String, String)> {
         Setting::File(file) => all(file_atom(&file.path)),
         Setting::Shortcut(shortcut) => all(file_atom(&shortcut.path)),
         Setting::Service(service) => all(format!("service {}", service.name)),
-        Setting::Startup(startup) => {
-            let run = (value_atom(RUN, "App"), format!("the command of {target}"));
-            let on = format!("the on or off of {target}");
-            let mut asks = vec![(value_atom(APPROVED, "App"), on)];
-            asks.extend(startup.command.is_some().then_some(run));
-            asks
+        Setting::Startup(_) => {
+            let names = ["the on or off", "the command"].map(|what| format!("{what} of {target}"));
+            setting.places().into_iter().zip(names).collect()
         }
         Setting::FileManager(manager) => {
             let values = manager.values().unwrap().into_iter();
@@ -401,7 +455,9 @@ fn asks(setting: &Setting) -> Vec<(String, String)> {
 fn may_ask(setting: &Setting) -> Vec<(String, String)> {
     let mut widest = setting.clone();
     match &mut widest {
-        Setting::Startup(startup) => startup.command = Some("any.exe".into()),
+        Setting::Startup(startup) if startup.from == StartupSource::Hkcu => {
+            startup.command = Some("any.exe".into());
+        }
         Setting::FileManager(manager) => manager.program = "C:\\arke.exe".into(),
         Setting::ScheduledTask(task) if task.create.is_none() => {
             let create = json!({ "program": "any.exe", "triggers": [] });
@@ -734,8 +790,8 @@ struct Story<'a> {
     lost_a_word: bool,
     /// What such runs asked for.
     unfinished: BTreeSet<String>,
-    /// nix-win said that it replaces the "on" or "off" of a startup entry.
-    replaced_approval: bool,
+    /// The startup entries of which nix-win said that it replaces the "on" or "off".
+    replaced_approval: BTreeSet<String>,
     /// What the runs that ended like that said they replace. Their step may do it later.
     told: BTreeSet<String>,
     /// The same of an Explorer that it restarted for its layout.
@@ -747,6 +803,8 @@ struct Story<'a> {
     /// Nothing fails and nobody edits, so nothing may be in a switch's way.
     is_calm: bool,
     finds_more: bool,
+    /// The seeds with more of the desktop have random numbers of their own for it.
+    desktop: Option<Random>,
     /// The apps, in the seeds that have some.
     apps: Option<AppsStory>,
     /// How many runs got as far as the apps.
@@ -802,6 +860,7 @@ impl Story<'_> {
         let truth = self.truth.clone();
         let original = file_of(&place).and_then(|path| self.before.get(&file_atom(path)));
         let original = original.cloned();
+        let unpins = self.desktop.is_some() && number.is_multiple_of(2);
         let puts_back = self.finds_more && number.is_multiple_of(2);
         let makes_again = self.finds_more && !number.is_multiple_of(2);
         Some(move || {
@@ -824,7 +883,13 @@ impl Story<'_> {
                     Some(original) => fake.pc().files.write(path, original.as_bytes()).unwrap(),
                     None => fake.pc().files.remove(path).unwrap(),
                 },
-                _ => drop(hands.edit(&place, number)),
+                _ => {
+                    if unpins && is_taskbar(&place) {
+                        let pc = fake.pc();
+                        set_pins(&pc, pins_of(&pc).get(1..).unwrap_or_default());
+                    }
+                    drop(hands.edit(&place, number));
+                }
             });
             if let Setting::Registry(_) = place {
                 for (name, _) in asks(&place) {
@@ -870,6 +935,15 @@ impl Story<'_> {
     }
 
     fn come_and_go(&mut self) {
+        if let Some(desktop) = &mut self.desktop
+            && desktop.chance()
+        {
+            self.edits += 1;
+            let fake = self.bench.fake.of_windows();
+            let mut truth = self.truth.borrow_mut();
+            truth.unseen = self.bench.unseen.get();
+            truth.changes_by_itself(&fake, LATE, self.edits);
+        }
         let Some(comers) = &mut self.comers else {
             return;
         };
@@ -943,7 +1017,11 @@ impl Story<'_> {
             if random.below(4) == 0 {
                 let bench = self.bench;
                 self.note("the user signs in".into());
-                self.lost_the_pins |= bench.state().settings.iter().any(is_taskbar);
+                self.lost_the_pins |= bench
+                    .state()
+                    .settings
+                    .iter()
+                    .any(|kept| is_taskbar(&kept.setting));
                 self.others_work("with that", false, |_| bench.explorer_starts());
                 self.truth.borrow_mut().unseen = bench.unseen.get();
             }
@@ -1018,7 +1096,7 @@ impl Story<'_> {
         let book = self.bench.user.book.borrow();
         held.any(|place| place == name || place == whole)
             || book.iter().any(|(held, _)| held.key() == name)
-            || (name == "pins" && state.settings.iter().any(is_taskbar))
+            || (name == "pins" && state.settings.iter().any(|kept| is_taskbar(&kept.setting)))
     }
 
     // A run ended before it told what it did with it, so nix-win may take its own work for that of
@@ -1192,12 +1270,16 @@ impl Story<'_> {
                 }
             }
             // An "on" or "off" of nix-win and one with a time of Windows look the same here.
-            let approved = value_atom(APPROVED, "App");
-            self.replaced_approval |= is_told(&approved);
-            if let Some(of) = truth.ours.get_mut(&approved)
-                && self.replaced_approval
-            {
-                of.extend([None, Some("off".into())]);
+            let approved = [(APPROVED, "App"), (LATE_APPROVED, "Late")];
+            for approved in approved.map(|(key, name)| value_atom(key, name)) {
+                if is_told(&approved) {
+                    self.replaced_approval.insert(approved.clone());
+                }
+                if let Some(of) = truth.ours.get_mut(&approved)
+                    && self.replaced_approval.contains(&approved)
+                {
+                    of.extend([None, Some("off".into())]);
+                }
             }
         }
         let replaced = std::mem::take(&mut self.truth.borrow_mut().replaced);
@@ -1507,10 +1589,6 @@ fn asked(wanted: &Wanted) -> BTreeSet<String> {
     asked.map(|(name, _)| name).collect()
 }
 
-fn is_taskbar(kept: &Kept) -> bool {
-    matches!(kept.setting, Setting::Taskbar(_))
-}
-
 impl std::fmt::Display for Story<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Who asks may be changing it.
@@ -1559,10 +1637,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
         }
         Err(_) => (0..200)
             .chain(FOUND)
-            .chain([
-                33_203_398, 33_206_753, 33_210_478, 33_232_216, 33_234_151, 33_508_744, 33_622_976,
-                33_633_162,
-            ])
+            .chain(FOUND_WITH_APPS)
             .collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
@@ -1605,6 +1680,16 @@ fn run_seed(seed: u64) {
             come_or_go(&bench.fake, what, 0);
         }
     }
+    let is_known = FOUND.contains(&seed) || FOUND_WITH_APPS.contains(&seed);
+    let mut desktop = (seed / 20 % 2 == 1 && !is_known).then(|| Random::new(seed ^ 0xde5c));
+    if desktop.is_some() {
+        // Windows has the first of these keys, and the other stays when the program goes.
+        for key in [LATE_APPROVED, LATE_RUN] {
+            put(&pc, key, "Late", "");
+            let key = Key::parse(key).unwrap();
+            pc.registry.delete_value(&key, "Late").unwrap();
+        }
+    }
     let mut last_comers: BTreeMap<usize, Setting> = BTreeMap::new();
     for number in 0..2 + random.below(3) {
         if let Some(comers) = &mut comers {
@@ -1623,12 +1708,12 @@ fn run_seed(seed: u64) {
             };
             last.insert(target, random_settings(random, target));
         }
-        plans.push((
-            number.to_string(),
-            (last.values().flatten().chain(last_comers.values()))
-                .cloned()
-                .collect(),
-        ));
+        let wanted = last.values().flatten().chain(last_comers.values());
+        let mut wanted: Vec<Setting> = wanted.cloned().collect();
+        if let Some(desktop) = &mut desktop {
+            more_of_the_desktop(desktop, &mut wanted);
+        }
+        plans.push((number.to_string(), wanted));
     }
     for (_, wanted) in &plans {
         for part in wanted.iter().flat_map(|s| s.clone().parts(&pc).unwrap()) {
@@ -1660,7 +1745,7 @@ fn run_seed(seed: u64) {
         edits: 0,
         lost_a_word: false,
         unfinished: BTreeSet::new(),
-        replaced_approval: false,
+        replaced_approval: BTreeSet::new(),
         told: BTreeSet::new(),
         lost_the_pins: false,
         runs: runs.collect(),
@@ -1668,6 +1753,7 @@ fn run_seed(seed: u64) {
         comers,
         is_calm,
         finds_more,
+        desktop,
         apps,
         runs_of_apps: 0,
     };

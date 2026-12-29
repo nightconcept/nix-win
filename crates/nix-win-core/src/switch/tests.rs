@@ -8,7 +8,7 @@ use nix_win_system::elevate::{Pretend, pretend};
 use nix_win_system::testing::{
     FakePc, FakeService, Pinning, Random, World, band, pins_of, set_pins,
 };
-use nix_win_system::{Contents, Key, RawValue, StartType, nova_nix_takes};
+use nix_win_system::{Contents, Key, RawValue, StartType, StartupSource, nova_nix_takes};
 use serde_json::json;
 
 use self::apps::{FakeApps, npm_entries};
@@ -584,10 +584,14 @@ impl Hands {
                 Some(json!(start))
             }
             // Also when the config of today doesn't ask for it.
-            Setting::Startup(startup) if number.is_multiple_of(2) => value(RUN, &startup.name),
+            Setting::Startup(startup)
+                if number.is_multiple_of(2) && startup.from == StartupSource::Hkcu =>
+            {
+                value(RUN, &startup.name)
+            }
             Setting::Startup(startup) => {
                 let mut other = startup.clone();
-                (other.enable, other.command) = (number % 4 == 1, None);
+                (other.enable, other.command) = (number % 4 < 2, None);
                 let other = Setting::Startup(other);
                 let mut record = other.record(&pc, None).unwrap();
                 other.apply(&pc, &mut record).unwrap();

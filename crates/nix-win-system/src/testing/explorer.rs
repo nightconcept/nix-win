@@ -38,6 +38,7 @@ pub struct Pinning {
 
 #[derive(Default)]
 struct Now {
+    /// The lines of the pins in the layout that Explorer read last.
     read: Option<Vec<String>>,
     /// What the Explorer that runs now has, and for how many waits.
     trouble: Option<(Fault, usize)>,
@@ -110,22 +111,26 @@ impl Pinning {
             band(&pc, "", READ_TIME, &time.to_le_bytes());
         }
         let layout = String::from_utf8(layout)?;
-        let named: Vec<String> = layout
-            .lines()
-            .filter(|line| line.contains("PinGeneration"))
-            .filter_map(|line| line.split('"').nth(1).map(str::to_string))
-            .collect();
+        // With its generation, since a pin with another one is new.
+        let lines = layout.lines().filter(|line| line.contains("PinGeneration"));
+        let lines: Vec<String> = lines.map(str::to_string).collect();
+        let names = |lines: &[String]| -> Vec<String> {
+            let names = lines.iter().filter_map(|line| line.split('"').nth(1));
+            names.map(str::to_string).collect()
+        };
         if band_value(&pc, "EnterprisePinData").is_none() {
             now.read = None;
         }
-        if now.read.as_ref() == Some(&named) {
+        if now.read.as_ref() == Some(&lines) {
             return Ok(true);
         }
-        let users = match now.read.replace(named.clone()) {
-            Some(last) => pins_of(&pc)
-                .into_iter()
-                .filter(|p| !last.contains(p))
-                .collect(),
+        let named = names(&lines);
+        let users = match now.read.replace(lines) {
+            Some(last) => {
+                let ours = [names(&last), named.clone()].concat();
+                let pins = pins_of(&pc).into_iter();
+                pins.filter(|pin| !ours.contains(pin)).collect()
+            }
             None => Vec::new(),
         };
         set_pins(&pc, &[named, users].concat());
