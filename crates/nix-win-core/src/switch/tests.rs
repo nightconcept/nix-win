@@ -331,7 +331,7 @@ impl UserPart for FakeNova {
             .collect();
         self.go_to(&[])?;
         if self.fails.get() {
-            bail!("these stay as they are: {left:?}");
+            bail!("these stay as they are: {}", left.join("; "));
         }
         Ok(left.join("\n"))
     }

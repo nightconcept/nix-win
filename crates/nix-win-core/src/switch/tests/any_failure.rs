@@ -25,7 +25,7 @@ const FOUND_WITH_APPS: [u64; 8] = [
 ];
 
 /// The same of those with more of the desktop.
-const FOUND_WITH_THE_DESKTOP: [u64; 1] = [33_928_673];
+const FOUND_WITH_THE_DESKTOP: [u64; 2] = [541, 33_928_673];
 
 const TARGETS: usize = 24;
 
@@ -1513,7 +1513,10 @@ impl Story<'_> {
         }
         let stays =
             |text: &&String| text.contains("stays as it is") || text.contains("stay as they are");
-        for told in said.iter().filter(stays) {
+        // nova-nix tells it in the error with which a removal ends.
+        let problems = done.iter().flat_map(|done| &done.problems);
+        let problems = problems.filter(|why| why.starts_with("nova-nix: "));
+        for told in said.iter().chain(problems).filter(stays) {
             for name in self.named(told) {
                 let mut truth = self.truth.borrow_mut();
                 let was_gone = [&truth.at_first, &truth.last];
