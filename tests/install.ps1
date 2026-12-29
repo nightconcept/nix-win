@@ -42,7 +42,10 @@ function Invoke-Git([string]$Folder) {
 function New-Pc([string]$Name) {
     $pc = Join-Path $root $Name
     $null = New-Item -ItemType Directory -Force "$pc\start", "$pc\profile", "$pc\releases\download\v0.2.0"
-    foreach ($key in 'user', 'machine') { $null = New-Item "HKCU:\$registry\$Name\$key" -Force }
+    foreach ($key in 'user', 'machine') {
+        # New-Item -Force lists the keys on the way, which can fail while another part of the tests deletes one.
+        [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$registry\$Name\$key").Dispose()
+    }
     Set-ItemProperty "HKCU:\$registry\$Name\user" Path '%SystemRoot%\mine;' -Type ExpandString
 
     Write-File "$pc\start\winget.cmd" (@"
@@ -67,6 +70,9 @@ exit /b 0
 param([string]`$ScoopDir)
 Add-Content '$pc\log.txt' 'scoop'
 if (Test-Path '$pc\slow-scoop') { & '$pc\wait.ps1' scoop }
+if (Test-Path '$pc\slow-helper') {
+    Start-Process '$realPwsh' '-NoProfile -File "$pc\wait.ps1" helper' -NoNewWindow -RedirectStandardOutput '$pc\helper.txt'
+}
 if (Test-Path '$pc\fail-scoop-early') { exit 1 }
 if (Test-Path `$ScoopDir\*) { 'the folder is not empty'; exit 1 }
 `$null = New-Item -ItemType Directory "`$ScoopDir\apps\scoop\current\bin"
@@ -75,6 +81,7 @@ if (Test-Path '$pc\fail-scoop') { exit 3 }
 `$null = New-Item -ItemType Directory "`$ScoopDir\shims"
 Set-Content "`$ScoopDir\shims\scoop.ps1" ''
 if (Test-Path '$pc\fail-scoop-at-shims') { exit 3 }
+if (Test-Path '$pc\fail-scoop-in-shim') { `$null = New-Item "`$ScoopDir\shims\scoop.cmd"; exit 3 }
 Set-Content "`$ScoopDir\shims\scoop.cmd" ''
 if (Test-Path '$pc\fail-scoop-at-path') { exit 3 }
 `$key = Get-Item 'HKCU:\$registry\$Name\user'
@@ -128,7 +135,7 @@ exit `$ExitCode
 }
 
 # With KillAt, only the install.ps1 itself is killed once that file is there, and what it started goes on.
-function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [string]$Script = 'run.ps1', [string]$Scoop, [string]$KillAt) {
+function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [string]$Script = 'run.ps1', [string]$Scoop, [string]$KillAt, [switch]$Unread) {
     $set = @{
         Path = "$Pc\start;$env:SystemRoot\System32;$env:SystemRoot"
         USERPROFILE = "$Pc\profile"
@@ -146,8 +153,16 @@ function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [str
     Remove-Item "$Pc\log.txt" -ErrorAction Ignore
     $ErrorActionPreference = 'Continue'
     try {
-        if ($KillAt) {
+        if ($KillAt -or $Unread) {
             $run = Start-Process $shell "-NoProfile -ExecutionPolicy Bypass -File `"$Pc\$Script`" $Arguments" -PassThru -WindowStyle Hidden
+            # Makes ExitCode work in Windows PowerShell.
+            $null = $run.Handle
+        }
+        if ($Unread) {
+            $run.WaitForExit()
+            $script:said = ''
+            $script:code = $run.ExitCode
+        } elseif ($KillAt) {
             foreach ($try in 1..600) { if ((Test-Path $KillAt) -or $run.HasExited) { break }; Start-Sleep -Milliseconds 100 }
             Assert-That (Test-Path $KillAt) "it came to $KillAt"
             $run.Kill()
@@ -192,7 +207,7 @@ try {
         Assert-That ($path -eq "$pc\profile\scoop\shims;%SystemRoot%\mine;$program") "the user's Path is kept and extended, not '$path'"
         Assert-That ([IO.File]::ReadAllText("$pc\profile\repo\flake.nix") -eq "{ }`n") 'the clone has the line ends of the repo'
         $left = (Get-ChildItem "$program\setup" | Sort-Object Name).Name -join ' '
-        Assert-That ($left -eq 'children.lock keys-done.txt lock') "only the notes and locks of the setup are left, not '$left'"
+        Assert-That ($left -eq 'keys-done.txt lock') "only the notes and locks of the setup are left, not '$left'"
 
         Invoke-Install $pc '' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"
@@ -273,6 +288,7 @@ try {
             @{ Fail = ''; Missing = 'apps\scoop\current\bin\scoop.ps1, shims\scoop.ps1, shims\scoop.cmd' }
             @{ Fail = 'fail-scoop'; Missing = 'shims\scoop.ps1, shims\scoop.cmd' }
             @{ Fail = 'fail-scoop-at-shims'; Missing = 'shims\scoop.cmd' }
+            @{ Fail = 'fail-scoop-in-shim'; Missing = 'shims\scoop.cmd' }
         )
         foreach ($stop in $stops) {
             if ($stop.Fail) {
@@ -312,7 +328,7 @@ try {
         $far = "$pc\far $([char]0x141)"
         foreach ($file in 'apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd') {
             $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$far\$file"))
-            [IO.File]::WriteAllText("$far\$file", '')
+            [IO.File]::WriteAllText("$far\$file", '#')
         }
         # Someone who has the variable needs no setting.
         Set-ItemProperty "HKCU:\$registry\other-scoop\user" SCOOP $far
@@ -321,8 +337,12 @@ try {
         Assert-That (-not (Test-Path $settings)) 'the variable is enough'
         Remove-ItemProperty "HKCU:\$registry\other-scoop\user" SCOOP
 
-        Write-File $settings '{ "aria2-enabled": false, "alias": { "up": "x" } }'
+        $mine = '{ "aria2-enabled": false, "alias": { "up": "x" } }'
+        Write-File $settings $mine
+        $null = New-Item -ItemType HardLink "$pc\same-file.json" -Target $settings
         Invoke-Install $pc '' $arguments -Scoop "$far\"
+        Assert-That ([IO.File]::ReadAllText("$pc\same-file.json") -eq $mine) 'the settings are replaced as a whole, not written over'
+        Assert-That (@(Get-ChildItem (Split-Path $settings)).Count -eq 1) 'nothing is left beside the settings'
         $written = [IO.File]::ReadAllText($settings)
         $config = $written | ConvertFrom-Json
         Assert-That ($config.root_path -eq $far -and $config.'aria2-enabled' -eq $false -and $config.alias.up -eq 'x') "the folder is added to the settings, not '$written'"
@@ -349,19 +369,38 @@ try {
 
             Remove-Item "$pc\slow-$name"
             foreach ($try in 1..200) {
-                try { [IO.File]::Open("$setup\children.lock", 'Open', 'Read', 'None').Dispose(); break } catch { Start-Sleep -Milliseconds 100 }
+                try { Get-Item "$setup\child-*.lock" | ForEach-Object { $_.Open('Open', 'Read', 'None').Dispose() }; break } catch { Start-Sleep -Milliseconds 100 }
             }
         }
         Invoke-Install $pc '' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"
         Assert-Said "Scoop is here already, in $pc\profile\scoop"
+        Assert-That (-not (Test-Path "$setup\child-*")) 'the locks of the killed ones are gone'
+    }
+
+    Test-Case 'a helper that lives on after its work keeps nobody away' {
+        $pc = New-Pc helper
+        $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri
+        Write-File "$pc\slow-helper" ''
+        # Unread, since the helper would keep the output open too, and so stopped before the question at the end.
+        Write-File "$pc\fail-dry-activate" ''
+        Invoke-Install $pc '' $arguments -Unread
+        Assert-That ($code -eq 1 -and $log[-1] -like 'win-rebuild dry-activate*') "it came to the end, not to '$($log -join '|')'"
+        foreach ($try in 1..100) { if (Test-Path "$pc\waits-helper") { break }; Start-Sleep -Milliseconds 100 }
+        Assert-That (Test-Path "$pc\waits-helper") 'the helper runs'
+        Invoke-Install $pc '' '-Update'
+        Assert-That ($code -eq 0) "exit code 0, not $code"
+        $helper = "$pc\helper.txt"
+        $isOpen = try { [IO.File]::Open($helper, 'Open', 'Read', 'None').Dispose(); $false } catch { $true }
+        Assert-That $isOpen 'the helper still ran then'
+        Remove-Item "$pc\slow-helper"
     }
 
     Test-Case 'Scoop is found where its settings say it is' {
         $pc = New-Pc scoop-settings
         $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri, '-Folder', "$pc\flake\"
         $settings = "$pc\profile\.config\scoop\config.json"
-        foreach ($file in 'apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd') { Write-File "$pc\far\$file" '' }
+        foreach ($file in 'apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd') { Write-File "$pc\far\$file" '#' }
         Write-File $settings (ConvertTo-Json @{ root_path = "$pc\far" })
         Invoke-Install $pc '' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"

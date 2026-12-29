@@ -165,21 +165,23 @@ function Open-Lock([string]$Name, [IO.FileShare]$Share, [string]$Busy) {
     }
 }
 
-function Open-ChildLock {
-    Open-Lock 'children.lock' 'Inheritable' ("Scoop's installer or git, started by an install.ps1 that was stopped, is still at work.`n" +
-        'Wait until it is done, or end it in the Task Manager.')
-}
-
 function Enter-Turn {
     $null = [IO.Directory]::CreateDirectory($SetupFolder)
     Open-Lock 'lock' 'None' 'Another install.ps1 of yours is at work. Wait until it is done.'
-    (Open-ChildLock).Dispose()
+    foreach ($left in Get-ChildItem -LiteralPath $SetupFolder -Filter 'child-*.lock') {
+        (Open-Lock $left.Name 'None' ("Scoop's installer or git, started by an install.ps1 that was stopped, is still at work.`n" +
+            'Wait until it is done, or end its pwsh.exe or git.exe in the Task Manager.')).Dispose()
+        Remove-Item -LiteralPath $left.FullName
+    }
 }
 
-# What this starts inherits the open file, which so stays locked until the last of it ends, also when this run is killed.
+# What this starts inherits the open file. When this run is killed, the file stays, and is locked until the last of it ends.
 function Invoke-Locked([scriptblock]$Start) {
-    $lock = Open-ChildLock
+    $name = "child-$([guid]::NewGuid().ToString('N')).lock"
+    $lock = Open-Lock $name 'Delete, Inheritable'
     try { & $Start } finally { $lock.Dispose() }
+    # The work is done. A helper that it left running can still have the file open, but locks nobody out any more.
+    [IO.File]::Delete((Join-Path $SetupFolder $name))
 }
 
 function Install-WithWinget([string]$Name, [string]$Id, [scriptblock]$IsHere) {
@@ -236,8 +238,11 @@ function Find-ScoopRoot {
 function Get-ScoopObstacle([string]$Root) {
     if (Test-MissingOrEmpty $Root) { return }
     # Scoop's installer writes the shims after its downloads, in this order.
-    $missing = @('apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd' |
-        Where-Object { -not (Test-Path -LiteralPath (Join-Path $Root $_)) })
+    $missing = @('apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd' | Where-Object {
+            # One that was stopped while it was written is there, but empty.
+            $file = [IO.FileInfo](Join-Path $Root $_)
+            -not $file.Exists -or -not $file.Length
+        })
     if ($missing) {
         "$Root has files in it but no complete Scoop. Missing: $($missing -join ', ').`n" +
             "Look for files of yours in it, also in its folder persist, where Scoop keeps the data of your apps. Then rename $Root."
@@ -254,7 +259,11 @@ function Register-Scoop([string]$Root) {
     $config = Read-ScoopConfig
     if (Get-RootPath $config) { return }
     $config | Add-Member -NotePropertyName root_path -NotePropertyValue $Root -Force
-    Write-Note (Get-ScoopConfigFile) (ConvertTo-Json $config -Depth 20)
+    # A stop while the file itself is written would lose the user's settings.
+    $file = Get-ScoopConfigFile
+    $new = "$file.nix-win-new"
+    Write-Note $new (ConvertTo-Json $config -Depth 20)
+    if (Test-Path -LiteralPath $file) { [IO.File]::Replace($new, $file, [NullString]::Value) } else { [IO.File]::Move($new, $file) }
 }
 
 function Install-Scoop {
