@@ -63,7 +63,7 @@ fn goes_with_its_app(bench: &Bench, plan: &Wanted, program: &'static str) -> Rc<
 fn is_named(done: &Done, program: &str) -> bool {
     let is_it = |problem: &String| {
         problem.contains(&format!("{program} isn't there"))
-            && problem.contains("change shell.fileManager")
+            && problem.contains("install its app, or change shell.fileManager")
     };
     done.problems.iter().filter(|p| is_it(p)).count() == 1
 }
@@ -127,8 +127,9 @@ fn folders_open_in_what_they_did_before_once_their_program_is_gone() {
                 assert_eq!(done.problems.len(), 1, "{done:?}");
                 assert_eq!(opens(&bench), before.unwrap_or("explorer"));
                 let state = bench.state();
+                // `status` names these problems.
                 let ended = &state.generations.last().unwrap().ended;
-                assert!(matches!(ended, Ended::Partial(_)), "{ended:?}");
+                assert_eq!(*ended, Ended::Partial(done.problems));
             }
             // It comes back, and so do its folders. Nothing of that is an edit by someone else.
             bench.fake.pc().files.write(ARKE.as_ref(), b"").unwrap();

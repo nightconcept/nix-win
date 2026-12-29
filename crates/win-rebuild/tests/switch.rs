@@ -257,9 +257,11 @@ impl Bench {
         open.read(true).share_mode(1).open(self.at(name)).unwrap()
     }
 
-    /// One for nova-nix that Explorer reads when it starts. The stand-in never writes it.
+    /// One for nova-nix that Explorer reads when it starts. The stand-in never writes it, and its key
+    /// is one that Windows doesn't know, should win-rebuild take it for its own.
     fn explorer_value(&self) -> Value {
-        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+        let advanced = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+        let key = format!("{advanced}\\{}", self.key.rsplit('\\').next().unwrap());
         let value = json!({ "key": key, "name": "NixWinTest", "value": 1 });
         entry("registry", "explorer value", value)
     }
@@ -689,25 +691,34 @@ fn the_desktop_is_listed_set_and_put_back() {
     assert!(!link.exists() && !layout.exists());
 }
 
-// Such a switch leaves alone what opens folders on this PC. It isn't restored, since that would look
-// at the handler of this PC.
+// The commands that only look. A switch would write in the registry of this PC, so the tests of the
+// engine have that, and `status` looks at a state that no switch made.
 #[test]
-fn a_file_manager_that_is_not_there_is_named_by_each_command() {
+fn a_file_manager_that_is_not_there_is_named_by_each_command_that_looks() {
     let bench = bench();
     let program = json!({ "program": "C:\\nix-win-test\\none.exe" });
     let manager = entry("fileManager", "shell.fileManager", program);
     bench.config(json!([manager]));
-    let line = "none.exe isn't there; unless an app of the config brings it";
-    for command in ["dry-activate", "check"] {
-        let said = bench.works(&[command]);
+    let names_it = |said: &str| {
+        let line = "none.exe isn't there; unless an app of the config brings it";
         assert!(said.contains(line), "{said}");
         assert!(said.contains("(shell.fileManager)"), "{said}");
+    };
+    for command in ["dry-activate", "check"] {
+        names_it(&bench.works(&[command]));
     }
-    let said = bench.fails(&["switch"]);
-    let way_out = "install its app, or change shell.fileManager";
-    assert!(said.contains(way_out), "{said}");
+    std::fs::create_dir_all(bench.at("cache/state")).unwrap();
+    std::fs::rename(bench.at("cache/plans"), bench.at("cache/state/plans")).unwrap();
+    let mut plans = std::fs::read_dir(bench.at("cache/state/plans")).unwrap();
+    let plan = plans.next().unwrap().unwrap().file_name();
+    let generation = json!({ "number": 1, "made": 1, "plan": plan.to_str().unwrap(),
+        "ended": { "partial": ["why it failed"] } });
+    let state = json!({ "version": 1, "generations": [generation], "current": 1, "settings": [],
+        "runs": [], "novaNix": false, "explorer": false });
+    std::fs::write(bench.at("cache/state/state.json"), state.to_string()).unwrap();
     let said = bench.fails(&["status"]);
-    assert!(said.contains(line) && said.contains(way_out), "{said}");
+    names_it(&said);
+    assert!(said.contains("why it failed"), "{said}");
 }
 
 #[test]
