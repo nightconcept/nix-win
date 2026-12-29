@@ -164,7 +164,7 @@ impl LiveScripts {
         path_now(&*self.registry, &at_start)
     }
 
-    fn powershells(&self) -> Result<Vec<PathBuf>> {
+    pub(crate) fn powershells(&self) -> Result<Vec<PathBuf>> {
         let mut found = vec![program_files(&*self.registry)?.join("PowerShell\\7\\pwsh.exe")];
         if !self.admin {
             let path = self.path()?;

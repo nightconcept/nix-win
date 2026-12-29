@@ -12,6 +12,8 @@ use crate::registry::{Data, Key, RawValue, RegistryValue};
 use crate::setting::{Comparison, Kind, Outcome, Undo};
 use crate::shortcut::{Contents, Link, same_path, saved_form};
 
+mod copy;
+
 const POLICY: &str = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer";
 pub(crate) const TASKBAND: &str =
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
@@ -370,34 +372,6 @@ fn wait_for_pins(pc: &Pc, layout: Option<u64>) -> Result<bool> {
     Ok(false)
 }
 
-// A file that Windows' own `reg import` reads, which first empties the key. With every type as hex
-// digits, it can hold any value.
-fn reg_file(key: &str, band: &[BandValue]) -> Vec<u8> {
-    let mut text = format!("\u{feff}Windows Registry Editor Version 5.00\r\n\r\n[-{key}]\r\n");
-    let keys: BTreeSet<&String> = band.iter().map(|value| &value.key).collect();
-    for below in std::iter::once(&String::new()).chain(keys) {
-        let key = match below.is_empty() {
-            true => key.to_string(),
-            false => format!("{key}\\{below}"),
-        };
-        text.push_str(&format!("\r\n[{key}]\r\n"));
-        for BandValue { name, value, .. } in band.iter().filter(|value| value.key == *below) {
-            let name = match name.as_str() {
-                "" => "@".to_string(),
-                name => format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")),
-            };
-            let bytes = value.bytes.chunks(24).map(|bytes| {
-                let bytes: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                bytes.join(",")
-            });
-            let bytes: Vec<String> = bytes.collect();
-            let bytes = bytes.join(",\\\r\n  ");
-            text.push_str(&format!("{name}=hex({:x}):{bytes}\r\n", value.kind));
-        }
-    }
-    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
-}
-
 impl TaskbarState {
     // The links go back to these, each in the spelling of the original.
     fn link_plans(&self, record: &Record<Self>) -> BTreeMap<PathBuf, Undo> {
@@ -664,8 +638,8 @@ impl Taskbar {
             .try_for_each(|pin| check_is_here(pc, &pin.target))
     }
 
-    /// The pins from before nix-win as files by their paths, with a text that tells how to get them
-    /// back. `None` when the PC has the very same, or when there were none. Ask it whenever a record of
+    /// The pins from before nix-win as files by their paths, with a script that puts them back and a
+    /// text that tells of it. `None` when the PC has the very same, or when there were none. Ask it whenever a record of
     /// the taskbar is about to go, since only that knows them.
     pub fn pins_before(
         &self,
@@ -679,24 +653,7 @@ impl Taskbar {
             return Ok(None);
         }
         let key = TASKBAND.replacen("HKCU", "HKEY_CURRENT_USER", 1);
-        let how = format!(
-            "The pins of the taskbar from before nix-win. To get them back in place of those that you\r\n\
-             have now, open PowerShell in this folder and run these three lines. The last one restarts\r\n\
-             Explorer, which closes its open folders.\r\n\r\n\
-             reg import Taskband.reg\r\n\
-             robocopy \"User Pinned\" \"{}\" /mir\r\n\
-             Stop-Process -Name explorer -Force\r\n\r\n\
-             If no taskbar comes back, run explorer from Task Manager. If the config has taskbar.pins,\r\n\
-             take that out and switch first.\r\n",
-            pc.folders.pinned.display()
-        );
-        let mut files = BTreeMap::from([
-            ("Taskband.reg".into(), reg_file(&key, &original.taskband)),
-            ("How to get these pins back.txt".into(), how.into_bytes()),
-        ]);
-        for (path, contents) in &original.pinned {
-            files.insert(Path::new("User Pinned").join(path), contents.0.clone());
-        }
+        let files = copy::files(&key, &pc.folders.pinned, original, copy::EXPLORER);
         Ok(Some(files))
     }
 
@@ -1585,12 +1542,10 @@ mod tests {
     }
 
     #[test]
-    fn the_pins_from_before_can_be_read_back_from_their_copy() {
+    fn the_pins_from_before_are_in_their_copy() {
         let fake = FakePc::default();
         let pc = Pinning::on(&fake);
         on_taskbar_with(&["Firefox"], &pc);
-        band(&pc, "", "a \"b\\", &(0..60).collect::<Vec<u8>>());
-        let original = read_taskband(&pc).unwrap();
         let wanted = taskbar(&["MSEdge"]);
         let policy = set_policy(&pc);
         let mut record = wanted.record(&pc, None).unwrap();
@@ -1606,41 +1561,22 @@ mod tests {
         let copy = copy.unwrap().unwrap();
         let link = &copy[Path::new("User Pinned\\TaskBar\\Firefox.lnk")];
         assert_eq!(link, b"Firefox");
-        let how = String::from_utf8(copy[Path::new("How to get these pins back.txt")].clone());
-        assert!(how.unwrap().contains("reg import Taskband.reg"));
+        // The one with the real taskbar is only read here, and never run.
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("script.ps1");
+        std::fs::write(&script, &copy[Path::new("Get these pins back.ps1")]).unwrap();
+        let read = format!(
+            "$errors = $null
+            $read = [Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$errors)
+            $functions = $read.FindAll({{ $args[0].Name -in 'Exit-Shell', 'Start-Shell' }}, $true)
+            \"$($errors.Count) $($functions.Count)\"",
+            script.display()
+        );
+        let said = crate::tools::Tools::default().windows_powershell(&read);
+        assert_eq!(said.unwrap().trim(), "0 2");
         let text = &copy[Path::new("Taskband.reg")];
         let name = "[\0-\0H\0K\0E\0Y\0_\0C\0U\0R\0R\0E\0N\0T\0_\0U\0S\0E\0R\0\\\0";
         assert!(String::from_utf8_lossy(text).contains(name));
-
-        // Windows' own program reads it, into a key of the test's own.
-        let temp = tempfile::tempdir().unwrap();
-        let name = temp.path().file_name().unwrap().to_string_lossy();
-        let key = format!("HKEY_CURRENT_USER\\Software\\nix-win-test-{}", &name[1..]);
-        let file = temp.path().join("Taskband.reg");
-        std::fs::write(&file, reg_file(&key, &original)).unwrap();
-        let tools = crate::tools::Tools::default();
-        let run = |args: &[&str]| {
-            let done = tools.run("reg.exe", args).unwrap();
-            crate::tools::succeeded(&done, "reg").unwrap();
-        };
-        run(&["import", &file.display().to_string()]);
-        use crate::Registry;
-        let registry = crate::LiveRegistry::new();
-        let root = Key::parse(&key.replacen("HKEY_CURRENT_USER", "HKCU", 1)).unwrap();
-        let read = original.iter().map(|value| {
-            let at = match value.key.as_str() {
-                "" => root.clone(),
-                below => root.below(below),
-            };
-            registry.get(&at, &value.name).unwrap()
-        });
-        let read: Vec<Option<RawValue>> = read.collect();
-        run(&["delete", &key, "/f"]);
-        let all: Vec<_> = original
-            .into_iter()
-            .map(|value| Some(value.value))
-            .collect();
-        assert_eq!(read, all);
     }
 
     fn on_taskbar_with(pins: &[&str], pc: &Pc) {

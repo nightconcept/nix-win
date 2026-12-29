@@ -151,7 +151,7 @@ impl Explorer for LiveExplorer {
 }
 
 // PowerShell can't call a static method with the name `Process`.
-const TASKBAR: &str = r#"
+pub(crate) const TASKBAR: &str = r#"
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -182,7 +182,7 @@ public static class NixWinTaskbar {
 // `Start-Shell` gives Windows the time to bring a taskbar back by itself, so that there are never
 // two. `Start-Process` hands the new Explorer none of our handles: one that kept our output open
 // would keep a pipe such as `win-rebuild switch | ...` from ending.
-const FUNCTIONS: &str = r#"
+pub(crate) const FUNCTIONS: &str = r#"
 function Measure-Folders($shell) {
     @($shell.Windows() | Where-Object {
         $_.FullName -and [IO.Path]::GetFileName($_.FullName) -ieq 'explorer.exe'
