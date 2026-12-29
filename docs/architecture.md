@@ -343,8 +343,9 @@ their entries into a plan.
   What counts is the version that is linked. An older one tells what an app needs only when nothing is linked, or when the
   plan found an unfinished update there and it still is one. An install that never ended needs nothing.
   When Scoop's manifest of an app that stays is damaged, no app is removed until you repair it. The message says how: copy
-  `buckets\<bucket>\bucket\<app>.json` to `apps\<app>\current\scoop-manifest.json`. `scoop uninstall` fails for such an app
-  if it has saved data. An undeclared app whose install never finished is named at each cleanup until its folder is gone.
+  `buckets\<bucket>\bucket\<app>.json` to `apps\<app>\current\scoop-manifest.json`, in the version that is
+  installed. nix-win can't check that: with a newer one, a cleanup may remove what the installed version still needs.
+  `scoop uninstall` fails for such an app if it has saved data. An undeclared app whose install never finished is named at each cleanup until its folder is gone.
   A `manifest.json` counts as Scoop's only beside an `install.json` and without a `scoop-install.json`, as an older Scoop
   left them. Else it is a file of the app itself.
 - **Only what was listed goes.** An app that is to go and is found only during the run stays and is named, and the next

@@ -800,7 +800,9 @@ pub(super) fn way_out(app: &Installed) -> String {
     };
     format!(
         "the installed manifest of {name} is missing or damaged. In Scoop's folder, {manifest} to \
-         `apps\\{name}\\current\\scoop-manifest.json`, and run this again"
+         `apps\\{name}\\current\\scoop-manifest.json`, and run this again. It must be the one of the \
+         installed version: a newer one may not name all that this version needs. The bucket's git history has \
+         the older ones"
     )
 }
 
