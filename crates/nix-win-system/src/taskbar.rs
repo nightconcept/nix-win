@@ -557,7 +557,8 @@ impl Taskbar {
                     folder.join(link).display().to_string(),
                 ),
                 None if is_path(target, ".lnk") => {
-                    ("DesktopApp DesktopApplicationLinkPath", target.clone())
+                    let link = saved_form(&target.replace('/', "\\"));
+                    ("DesktopApp DesktopApplicationLinkPath", link)
                 }
                 None if target.contains('!') => ("UWA AppUserModelID", target.clone()),
                 None => ("DesktopApp DesktopApplicationID", target.clone()),
@@ -1051,6 +1052,20 @@ mod tests {
         );
         let none = taskbar(&[]).render(Path::new("C:\\t"));
         assert!(none.contains("#leaveempty"));
+    }
+
+    // Windows' own parser of paths refuses the others.
+    #[test]
+    fn the_layout_names_a_shortcut_with_backslashes() {
+        for (target, written) in [
+            ("C:/menu/Arke.lnk", "C:\\menu\\Arke.lnk"),
+            ("C:\\menu\\\\in/../Arke.lnk", "C:\\menu\\Arke.lnk"),
+            ("%APPDATA%/menu/Arke.lnk", "%APPDATA%\\menu\\Arke.lnk"),
+        ] {
+            let layout = taskbar(&[target]).render(Path::new("C:\\t"));
+            let line = format!("DesktopApplicationLinkPath=\"{written}\"");
+            assert!(layout.contains(&line), "{line} in {layout}");
+        }
     }
 
     #[test]
