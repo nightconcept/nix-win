@@ -1,5 +1,5 @@
 # The gate, on the forge's Windows runner. Its jobs run as SYSTEM in a VM that stays between jobs, without a
-# desktop, winget or Scoop. So `gate` skips the tests that copy the PC's Scoop, and `e2e` brings one.
+# desktop, winget or Scoop. So in `gate` the tests that copy the PC's Scoop do nothing, and `e2e` brings one.
 name: Windows
 
 on:

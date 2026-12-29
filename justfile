@@ -8,9 +8,10 @@ test *args="--workspace":
     sh scripts/cargo-test.sh {{ args }}
 
 # Tests install.ps1 and the scripts of this repo with stand-ins for every download and installer.
+# Windows PowerShell finds the wrong modules with the PSModulePath of a PowerShell 7 that started this.
 test-scripts:
     sh tests/cargo-test.sh
-    powershell -NoProfile -ExecutionPolicy Bypass -File tests/run.ps1
+    env -u PSModulePath powershell -NoProfile -ExecutionPolicy Bypass -File tests/run.ps1
     pwsh -NoProfile -File tests/publish-release.ps1
 
 fmt:
