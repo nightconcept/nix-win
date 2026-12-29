@@ -224,6 +224,19 @@ function Get-ProductVersion([string]$File) {
     if ([version]::TryParse((Get-Item $File).VersionInfo.ProductVersion, [ref]$version)) { $version }
 }
 
+function Find-RunningWinRebuild([string]$Program) {
+    foreach ($try in 1..10) {
+        $all = @(Get-Process win-rebuild -ErrorAction Ignore)
+        $same = @($all | Where-Object Path -EQ $Program)
+        if ($same) { return $same[0] }
+        # Windows hides the path of an administrator's process, and for a moment that of one that starts or ends.
+        $hidden = @($all | Where-Object { -not $_.Path })
+        if (-not $hidden) { return }
+        Start-Sleep -Milliseconds 300
+    }
+    $hidden[0]
+}
+
 function Install-WinRebuild {
     $program = Join-Path $ProgramFolder 'win-rebuild.exe'
     if (Test-Path $program) {
@@ -247,9 +260,8 @@ function Install-WinRebuild {
         Save-Download "$ReleasePage/download/v$WinRebuildVersion/win-rebuild.exe" $WinRebuildSha256 $new
     }
     # A switch starts this file once more for its administrator's step, so it has to be the same until the end.
-    # Windows doesn't tell the path of an administrator's process.
-    $running = @(Get-Process win-rebuild -ErrorAction Ignore | Where-Object { -not $_.Path -or $_.Path -eq $program })
-    if ($running) { throw "win-rebuild is running (process $($running[0].Id)), so it can't be replaced.`nWait until it is done." }
+    $running = Find-RunningWinRebuild $program
+    if ($running) { throw "win-rebuild is running (process $($running.Id)), so it can't be replaced.`nWait until it is done." }
     try {
         if (Test-Path $program) { [IO.File]::Replace($new, $program, [NullString]::Value) }
         else { Move-Item $new $program }

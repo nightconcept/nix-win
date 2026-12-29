@@ -96,6 +96,13 @@ param([string]`$Flake, [string]`$Folder, [string]`$HostName, [string]`$KeySetup,
 `$MachineEnvironment = 'HKCU:\$registry\$Name\machine'
 `$VcRuntime = 'HKCU:\$registry\$Name\vc'
 function Test-Administrator { Test-Path '$pc\is-administrator' }
+# A win-rebuild whose path Windows hides, for as many looks as the file says.
+function Get-Process {
+    `$looks = [int](Get-Content '$pc\hidden.txt' -ErrorAction Ignore)
+    if (-not `$looks) { return Microsoft.PowerShell.Management\Get-Process @args }
+    Set-Content '$pc\hidden.txt' (`$looks - 1)
+    [pscustomobject]@{ Id = 4711; Path = `$null }
+}
 function Send-EnvironmentChange { Add-Content '$pc\log.txt' 'path' }
 Start-Setup
 exit `$ExitCode
@@ -233,12 +240,21 @@ try {
             $running.WaitForExit()
         }
 
+        Write-File "$pc\hidden.txt" '99'
+        Invoke-Install $pc '' '-Update'
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said 'win-rebuild is running (process 4711)'
+        Assert-That ((Get-Hash $program) -eq $old) "one of an administrator's step stays"
+        Remove-Item "$pc\hidden.txt"
+
         $open = [IO.File]::Open($program, 'Open', 'Read', 'Read')
         try { Invoke-Install $pc '' '-Update' } finally { $open.Dispose() }
         Assert-That ($code -eq 1) "exit code 1, not $code"
         Assert-Said "can't be replaced"
         Assert-That ((Get-Hash $program) -eq $old) 'the open one stays'
 
+        # One that is just ending is no reason to stop.
+        Write-File "$pc\hidden.txt" '2'
         Invoke-Install $pc '' '-Update'
         Assert-That ($code -eq 0) "exit code 0, not $code"
         Assert-Log 'path'
