@@ -973,8 +973,13 @@ fn a_run_that_is_killed_at_the_apps_forgets_none_of_them() {
         }
         child.kill().unwrap();
         child.wait().unwrap();
-        // As if npm had got that far.
         std::fs::remove_file(at("hold")).unwrap();
+        if then == "switch" {
+            // An npm that was still at work would install it now.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert_eq!(bench.apps(), [""; 0]);
+        }
+        // As if npm had got that far.
         std::fs::write(at("apps/one"), ",\"one\":{\"version\":\"1.0.0\"}\r\n").unwrap();
         let status = bench.fails(&["status"]);
         assert!(status.contains("ended before it was done"), "{status}");
@@ -991,6 +996,24 @@ fn a_run_that_is_killed_at_the_apps_forgets_none_of_them() {
         let is_named = said.contains("npm: leave one: a run that was to change it was stopped");
         assert_eq!(is_named, then == "--rollback", "{said}");
     }
+}
+
+#[test]
+fn after_a_rollback_the_status_asks_no_more_than_the_rollback_did() {
+    let bench = bench().with_npm("cache/npm", &[]);
+    for (cleanup, apps) in [
+        ("uninstall", &[("one", "1.0.0")][..]),
+        ("none", &[("one", "1.0.0"), ("two", "1.0.0")]),
+    ] {
+        bench.config(json!(npm(cleanup, apps)));
+        bench.works(&["switch"]);
+    }
+    let by_hand = bench.at("cache/npm/apps/mine");
+    std::fs::write(by_hand, ",\"mine\":{\"version\":\"1.0.0\"}\r\n").unwrap();
+    bench.works(&["--rollback"]);
+    assert_eq!(bench.apps(), ["mine 1.0.0", "one 1.0.0"]);
+    let status = bench.works(&["status"]);
+    assert!(!status.contains("npm"), "{status}");
 }
 
 #[test]

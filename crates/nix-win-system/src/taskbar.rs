@@ -1272,6 +1272,31 @@ mod tests {
     }
 
     #[test]
+    fn pins_of_the_user_are_named_also_with_a_layout_that_someone_edited_to_what_is_wanted() {
+        let fake = FakePc::default();
+        let pc = Pinning::on(&fake);
+        on_taskbar_with(&["Firefox"], &pc);
+        set_policy(&pc);
+        let first = taskbar(&["MSEdge"]);
+        let mut record = first.record(&pc, None).unwrap();
+        first.apply(&pc, &mut record).unwrap();
+        assert_eq!(restart(&first, &pc, &mut record), None);
+        let pins = [pins_of(&pc), vec!["Mine".into()]].concat();
+        set_pins(&pc, &pins);
+        let next = taskbar(&["MSEdge", "Other"]);
+        let root = &pc.folders.taskbar;
+        let layout = next.render(root);
+        pc.files
+            .write(&root.join(LAYOUT), layout.as_bytes())
+            .unwrap();
+        let mut record = next.record(&pc, Some(&record)).unwrap();
+        assert!(!next.apply(&pc, &mut record).unwrap().changed);
+        let undone = next.undo(&pc, &mut record).unwrap();
+        assert_eq!(pins_of(&pc), pins);
+        assert!(undone.changed_by_hand.is_some());
+    }
+
+    #[test]
     fn pins_that_explorer_reads_after_a_wait_go_back() {
         let fake = FakePc::default();
         let pc = Pinning::on(&fake);

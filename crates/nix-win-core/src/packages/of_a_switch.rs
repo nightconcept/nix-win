@@ -104,3 +104,71 @@ impl AppChanges for Compared {
         (record, problems.iter().map(ToString::to_string).collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{File, TryLockError};
+    use std::path::Path;
+
+    use nix_win_packages::{Cmd, Output};
+    use serde_json::json;
+
+    use super::*;
+    use crate::plan::{Entry, Level};
+
+    fn is_held(cache: &Path) -> bool {
+        let lock = File::options().write(true).open(cache.join("lock"));
+        matches!(lock.unwrap().try_lock(), Err(TryLockError::WouldBlock))
+    }
+
+    /// An npm without a package. It checks that no other run could be at work.
+    struct Npm(PathBuf);
+
+    impl Runner for Npm {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            assert!(is_held(&self.0), "{:?}", cmd.args);
+            let answer = match cmd.args[0].as_str() {
+                "view" => "\"1.0.0\"",
+                _ => r#"{"dependencies":{}}"#,
+            };
+            Ok(Output {
+                code: 0,
+                stdout: answer.into(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn no_other_run_comes_between_the_look_at_the_apps_and_their_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().to_path_buf();
+        std::fs::write(cache.join("npm.cmd"), "").unwrap();
+        let path = cache.display().to_string();
+        let managers = Rc::new(Managers {
+            var: Box::new(move |name| (name == "PATH").then(|| path.clone())),
+            runner: Box::new(Npm(cache.clone())),
+            ..Managers::of_this_pc(cache.clone(), None)
+        });
+        let entries = [
+            json!({ "settings": { "cleanup": "none", "versionsFile": null } }),
+            json!({ "app": { "name": "t3", "version": "1.0.0" } }),
+        ];
+        let entries = entries.map(|value| Entry {
+            kind: "npm".into(),
+            level: Level::System,
+            option: "npm".into(),
+            needs_admin: false,
+            value,
+        });
+        let wanted = Wanted::of_entries(&entries).0;
+        let changes = managers.compare(&wanted, AppsGoal::Switch, &|_| {});
+        let changes = changes.unwrap().unwrap();
+        assert!(changes.has_changes());
+        assert!(is_held(&cache));
+        changes.apply(&|_| {});
+        assert!(is_held(&cache));
+        drop(changes);
+        assert!(!is_held(&cache));
+    }
+}

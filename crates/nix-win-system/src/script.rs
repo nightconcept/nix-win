@@ -112,6 +112,7 @@ impl Kind for ActivationScript {
 /// Runs scripts with PowerShell 7, or with Windows PowerShell where it isn't installed.
 pub struct LiveScripts {
     tools: Tools,
+    registry: Box<dyn Registry>,
     folder: PathBuf,
     admin: bool,
 }
@@ -152,6 +153,7 @@ impl LiveScripts {
     pub(crate) fn new(tools: Tools, folder: PathBuf, admin: bool) -> Self {
         Self {
             tools,
+            registry: Box::new(LiveRegistry::new()),
             folder,
             admin,
         }
@@ -159,11 +161,11 @@ impl LiveScripts {
 
     fn path(&self) -> Result<OsString> {
         let at_start = std::env::var_os("PATH").unwrap_or_default();
-        path_now(&LiveRegistry::new(), &at_start)
+        path_now(&*self.registry, &at_start)
     }
 
     fn powershells(&self) -> Result<Vec<PathBuf>> {
-        let mut found = vec![program_files(&LiveRegistry::new())?.join("PowerShell\\7\\pwsh.exe")];
+        let mut found = vec![program_files(&*self.registry)?.join("PowerShell\\7\\pwsh.exe")];
         if !self.admin {
             let path = self.path()?;
             found.extend(std::env::split_paths(&path).map(|folder| folder.join("pwsh.exe")));
@@ -220,7 +222,7 @@ impl LiveScripts {
     fn starter(&self, script: &Path) -> Result<String> {
         let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
         let modules = if self.admin {
-            let shared = program_files(&LiveRegistry::new())?;
+            let shared = program_files(&*self.registry)?;
             let system = system32()?.join("WindowsPowerShell\\v1.0\\Modules");
             format!(
                 "$env:PSModulePath = \"$PSHOME\\Modules;\" + {} + ';' + {}\n",
@@ -313,6 +315,34 @@ mod tests {
             "C:\\scoop\\shims",
         ];
         assert_eq!(path.to_str().unwrap(), wanted.join(";"));
+    }
+
+    #[test]
+    fn a_powershell_and_a_program_that_came_with_this_switch_are_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let pc = FakePc::default().pc();
+        let new = temp.path().join("new");
+        for (key, name, folder) in [
+            (
+                "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+                "ProgramFilesDir",
+                &temp.path().join("programs"),
+            ),
+            ("HKCU\\Environment", "Path", &new),
+        ] {
+            let value = crate::registry::RawValue::text(&folder.display().to_string());
+            let key = Key::parse(key).unwrap();
+            pc.registry.set(&key, name, &value).unwrap();
+        }
+        let folder = temp.path().join("scripts");
+        let mut scripts = LiveScripts::new(Tools::default(), folder, false);
+        scripts.registry = pc.registry;
+        let powershells = scripts.powershells().unwrap();
+        assert!(powershells.contains(&new.join("pwsh.exe")));
+        let powershell = powershells.last().unwrap();
+        let path = scripts.run_with(powershell, "$env:PATH").unwrap().output;
+        let new = new.display().to_string();
+        assert!(path.split(';').any(|folder| folder == new), "{path}");
     }
 
     fn each_powershell(check: impl Fn(&dyn Fn(&str) -> ScriptRun, &Path)) {
