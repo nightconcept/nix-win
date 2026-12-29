@@ -1433,3 +1433,27 @@ fn a_restart_for_the_pins_that_was_put_off_is_known_until_it_is_done() {
     assert_eq!(pins_of(&bench.fake.pc()), ["Two"]);
     assert!(!is_due(&bench));
 }
+
+#[test]
+fn a_pin_that_the_user_adds_after_a_killed_restore_is_there_after_the_next() {
+    let mut kills = 0;
+    for writes in 0.. {
+        let bench = with_a_taskbar();
+        bench.switch(&bench.plan("1", vec![pinned(&["One"])]));
+        bench.fake.refuse_after(writes, true);
+        bench.run(|engine, open| drop(engine.restore(open, None)));
+        if !bench.fake.refuse_none() {
+            break;
+        }
+        if pins_of(&bench.fake.pc()) != ["Firefox"] {
+            continue;
+        }
+        set_pins(&bench.fake.pc(), &["Mine".into()]);
+        bench.switch(&bench.plan("2", vec![pinned(&["Two"])]));
+        bench.restore();
+        let pins = pins_of(&bench.fake.pc());
+        assert!(pins.contains(&"Mine".into()), "{writes}: {pins:?}");
+        kills += 1;
+    }
+    assert!(kills > 4);
+}

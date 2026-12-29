@@ -15,6 +15,8 @@ use crate::shortcut::{Contents, Link, same_path, saved_form};
 const POLICY: &str = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer";
 pub(crate) const TASKBAND: &str =
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
+/// The value with the pins.
+const PINS: &str = "Favorites";
 /// Explorer saves here when the layout file that it read was last written, as a FILETIME.
 pub(crate) const READ_TIME: &str = "LayoutXMLLastModified";
 const MARK: &str = "<!-- Written by nix-win; edits are overwritten. -->";
@@ -245,7 +247,8 @@ fn read_taskband(pc: &Pc) -> Result<Vec<BandValue>> {
 }
 
 // The values of `Taskband` itself belong together and go back together. Those of its subkeys are
-// notes of their own, such as a mail program that was pinned once.
+// notes of their own, such as a mail program that was pinned once. The pins come first, and right
+// after them the mark by which `catch_up` tells after a kill that they are back.
 fn put_taskband(pc: &Pc, live: &[BandValue], record: &Record<Vec<BandValue>>) -> Result<()> {
     let root = Key::parse(TASKBAND)?;
     let at = |value: &BandValue| {
@@ -265,14 +268,20 @@ fn put_taskband(pc: &Pc, live: &[BandValue], record: &Record<Vec<BandValue>>) ->
         value.key.is_empty() || Undo::of(&find(live, value), &part) == Undo::PutBack
     };
     let original = &record.original;
-    for value in original.iter().filter(|value| goes_back(value)) {
-        pc.registry.set(&at(value), &value.name, &value.value)?;
-    }
-    let extra = live
-        .iter()
-        .filter(|value| find(original, value).is_none() && goes_back(value));
-    for value in extra {
-        pc.registry.delete_value(&at(value), &value.name)?;
+    let extra = live.iter().filter(|value| find(original, value).is_none());
+    let all = original.iter().chain(extra);
+    let mut all: Vec<&BandValue> = all.filter(|value| goes_back(value)).collect();
+    all.sort_by_key(|value| {
+        let first = [PINS, READ_TIME]
+            .iter()
+            .position(|name| *name == value.name);
+        first.filter(|_| value.key.is_empty()).unwrap_or(2)
+    });
+    for value in all {
+        match find(original, value) {
+            Some(value) => pc.registry.set(&at(&value), &value.name, &value.value)?,
+            None => pc.registry.delete_value(&at(value), &value.name)?,
+        }
     }
     Ok(())
 }
@@ -327,7 +336,7 @@ impl TaskbarState {
     // What says which pins there are. Explorer also keeps counters and caches in its key, and
     // makes shortcuts of its own beside those of the pins.
     fn pins(&self) -> (Option<&RawValue>, Vec<&PathBuf>) {
-        let list = |value: &&BandValue| value.key.is_empty() && value.name == "Favorites";
+        let list = |value: &&BandValue| value.key.is_empty() && value.name == PINS;
         let pinned = self
             .pinned
             .keys()
