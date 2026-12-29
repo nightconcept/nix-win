@@ -203,7 +203,7 @@ struct Pc {
     temp: tempfile::TempDir,
     installed: Vec<(&'static str, &'static str)>,
     npm: Vec<&'static str>,
-    /// The one app that Scoop can download, and then doesn't install fully.
+    /// The one app that Scoop can install.
     scoop_brings: Option<&'static str>,
     /// The ids winget lists, or none when it fails.
     winget: Vec<&'static str>,
@@ -248,8 +248,13 @@ impl Runner for Pc {
                 // The end is Scoop's hash of the address in the bucket.
                 self.write(&format!("scoop/cache/{app}#2.0#323b4c9.zip"), "");
             } else if line.contains("'install'") {
-                for file in ["npm.cmd", "node.exe"] {
-                    self.write(&format!("scoop/apps/{app}/current/{file}"), "");
+                for (file, text) in [
+                    ("npm.cmd", ""),
+                    ("node.exe", ""),
+                    ("scoop-manifest.json", r#"{"version":"2.0"}"#),
+                    ("scoop-install.json", "{}"),
+                ] {
+                    self.write(&format!("scoop/apps/{app}/current/{file}"), text);
                 }
             }
         }
@@ -385,6 +390,20 @@ impl Pc {
         self.put_package(node, "npm", "12.0.0");
     }
 
+    /// Its npm runs. The file `half` says what else there is: a record, for the version before, or none.
+    fn put_half_a_node(&self, node: &str) {
+        self.put_node(node);
+        let folder = format!("scoop/apps/{node}/current");
+        if std::fs::read_to_string(self.path("half")).unwrap() == "older" {
+            let file = format!("{folder}/scoop-manifest.json");
+            self.write(&file, r#"{"version":"1.0"}"#);
+        } else {
+            for file in ["scoop-install.json", "scoop-manifest.json"] {
+                std::fs::remove_file(self.path(&format!("{folder}/{file}"))).unwrap();
+            }
+        }
+    }
+
     /// The scripts of a package run the first `node` in the Path.
     fn assert_has_its_node(&self, cmd: &Cmd) {
         let path = cmd.env.iter().find(|(name, _)| name == "PATH");
@@ -459,8 +478,17 @@ impl Pc {
                 let apps = std::fs::read_dir(self.path("scoop/apps")).unwrap();
                 let names = apps.map(|app| app.unwrap().file_name().into_string().unwrap());
                 let apps = names.filter(|name| name != "scoop");
-                let app =
-                    |name| json!({ "Name": name, "Version": "2.0", "Source": "main", "Info": "" });
+                let app = |name: String| {
+                    let folder = self.path(&format!("scoop/apps/{name}/current"));
+                    let manifest = std::fs::read(folder.join("scoop-manifest.json"));
+                    let manifest: Option<Value> = manifest
+                        .ok()
+                        .map(|text| serde_json::from_slice(&text).unwrap());
+                    let version = manifest.map(|manifest| manifest["version"].clone());
+                    let is_whole = folder.join("scoop-install.json").exists();
+                    let info = if is_whole { "" } else { "Install failed" };
+                    json!({ "Name": name, "Version": version, "Source": "main", "Info": info })
+                };
                 let apps: Vec<_> = apps.map(app).collect();
                 ok(json!({ "apps": apps }).to_string())
             }
@@ -470,6 +498,10 @@ impl Pc {
                 ok(String::new())
             }
             (None, ["install", ..]) if self.path("broken").exists() => None,
+            (None, ["install", app, ..]) if self.path("half").exists() => {
+                self.put_half_a_node(app.trim_start_matches("main/"));
+                ok("ERROR broken script".into())
+            }
             (None, ["install", app, ..]) => {
                 self.put_node(app.trim_start_matches("main/"));
                 ok(String::new())
@@ -1205,26 +1237,100 @@ fn a_node_whose_packages_cannot_be_listed_stays_and_is_named() {
 
 #[test]
 fn the_npm_that_is_there_is_used_when_the_new_node_does_not_come() {
-    for is_beside in [false, true] {
-        let pc = Pc::with_nodes(&[("nodejs", &["since"])]);
-        pc.write("broken", "");
-        let nodes = if is_beside { &NODES[..] } else { &NODES[1..] };
-        let entries = with_node(&pc, "zap", nodes);
-        let (_, record, failed) = pc.run_all(&entries, Goal::Switch);
-        assert!(failed.iter().any(|why| why.starts_with("scoop: nodejs24")));
-        assert!(
-            !failed.iter().any(|why| why.starts_with("npm")),
-            "{failed:?}"
-        );
-        let all = ["t3 1.0.0", "since 1.0.0", "npm 12.0.0"];
-        assert_eq!(pc.packages_of("nodejs"), all);
-
-        // It was nix-win that brought t3 there.
-        let since = [record];
-        let bare = pc.scoop("none", &["main/nodejs"]);
-        pc.run_all(&bare, Goal::Rollback { since: &since });
-        assert_eq!(pc.packages_of("nodejs"), all[1..]);
+    for leaves in ["nothing", "older", "no record"] {
+        for is_beside in [false, true] {
+            stays_with_the_npm_that_is_there("nodejs", "nodejs24", leaves, is_beside, false);
+            stays_with_the_npm_that_is_there("nodejs24", "nodejs", leaves, is_beside, true);
+        }
     }
+}
+
+/// The install of `new` fails and `leaves` something.
+fn stays_with_the_npm_that_is_there(
+    old: &'static str,
+    new: &'static str,
+    leaves: &str,
+    is_beside: bool,
+    goes_back: bool,
+) {
+    let at = format!("{new} for {old}, {leaves}, {is_beside}");
+    let mut pc = Pc::with_nodes(&[(old, &["since"])]);
+    match leaves {
+        "nothing" => pc.write("broken", ""),
+        _ => pc.write("half", leaves),
+    }
+    // Scoop puts the folder of a new Node into the Path before its install ends.
+    let path = [new, old].map(|node| pc.path(&format!("scoop/apps/{node}/current")));
+    pc.vars = vec![("PATH", std::env::join_paths(path).unwrap().into())];
+    let nodes = [old, new];
+    let entries = with_node(&pc, "zap", &nodes[usize::from(!is_beside)..]);
+    let earlier = [added(&[("scoop", old)])];
+    let goal = match goes_back {
+        true => Goal::Rollback { since: &earlier },
+        false => Goal::Switch,
+    };
+    let all = ["t3 1.0.0", "since 1.0.0", "npm 12.0.0"];
+    // The next run finds what the first left. One that has an older version left can use that.
+    let runs = if leaves == "older" { 1 } else { 2 };
+    let records: Vec<_> = (0..runs)
+        .map(|run| {
+            let (_, record, failed) = pc.run_all(&entries, goal);
+            assert_eq!(pc.packages_of(old), all, "{at}, {run}: {failed:?}");
+            let others = pc.packages_of(new);
+            assert!(
+                !others.iter().any(|name| name.starts_with("t3")),
+                "{at}: {others:?}"
+            );
+            let told = |manager: &str| failed.iter().any(|why| why.starts_with(manager));
+            assert!(told(&format!("scoop: {new}")), "{at}: {failed:?}");
+            assert!(!told("npm"), "{at}: {failed:?}");
+            record
+        })
+        .collect();
+
+    // It was nix-win that brought t3 there.
+    if leaves == "older" {
+        pc.vars = vec![("PATH", pc.path(&format!("scoop/apps/{old}/current")))];
+    }
+    let bare = pc.scoop("none", &[&format!("main/{old}")]);
+    let changes = pc.compare(&bare, Goal::Rollback { since: &records });
+    pc.with(|packages| packages.apply(&changes, &|_| {}));
+    assert_eq!(pc.packages_of(old), all[1..], "{at}");
+}
+
+#[test]
+fn a_node_that_scoop_did_not_finish_gets_no_packages_when_it_is_the_only_one() {
+    let pc = Pc::with_nodes(&[]);
+    pc.write("half", "no record");
+    let (_, _, failed) = pc.run_all(&with_node(&pc, "none", &["nodejs"]), Goal::Switch);
+    assert_eq!(pc.packages_of("nodejs"), ["npm 12.0.0"]);
+    let told = "npm: nothing is changed: nodejs couldn't be installed, and there is no other npm";
+    assert_eq!(failed.last().unwrap(), told);
+}
+
+#[test]
+fn a_node_stays_when_the_one_that_stays_could_not_be_updated() {
+    let pc = Pc::with_nodes(&[("nodejs", &["since"]), ("nodejs24", &["t3"])]);
+    let older = r#"{"version":"1.0"}"#;
+    pc.write("scoop/apps/nodejs24/current/scoop-manifest.json", older);
+    let entries = with_node(&pc, "zap", &["nodejs24"]);
+    let lines = pc.compare(&entries, Goal::Switch).lines().join("\n");
+    assert!(
+        lines.contains("scoop: update nodejs24 1.0 -> 2.0"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("npm: since is deleted with nodejs"),
+        "{lines}"
+    );
+    // The stand-in for Scoop can't update.
+    let (_, _, failed) = pc.run_all(&entries, Goal::Switch);
+    assert_eq!(pc.packages_of("nodejs"), ["since 1.0.0", "npm 12.0.0"]);
+    let why = "scoop: nodejs: it stays with its npm packages, because nodejs24 couldn't be";
+    assert!(
+        failed.iter().any(|told| told.starts_with(why)),
+        "{failed:?}"
+    );
 }
 
 #[test]

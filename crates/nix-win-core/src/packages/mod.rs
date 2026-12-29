@@ -26,7 +26,7 @@ mod wanted;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use nix_win_packages::npm::Npm;
 use nix_win_packages::scoop::{Scoop, Setup};
 use nix_win_packages::winget::{SystemApps, Winget};
@@ -174,7 +174,7 @@ impl Changes {
             let packages = desired.packages.iter();
             let packages = packages.map(|package| format!("{} {}", package.name, package.version));
             let packages: Vec<_> = packages.collect();
-            let mut line = match &self.nodes.coming {
+            let mut line = match self.nodes.coming.last() {
                 Some(coming) if self.is_replaced => format!(
                     "npm: {coming} has packages of its own, and which is unknown until Scoop has \
                      installed it"
@@ -319,13 +319,16 @@ impl<'a> Packages<'a> {
     fn compare_npms(&self, desired: &npm::Desired, changes: &mut Changes) -> Result<()> {
         const TOO: &str =
             "another Node has it too, and it is unknown if nix-win installed it there";
-        let now = self.find_npm(&Nodes::default());
+        // What an install that failed before left of a Node that comes is no npm to use.
+        let now = self.find_npm(&|node| changes.nodes.comes(node));
         // A new Node of Scoop's goes before its others in the Path of a new terminal.
         let is_scoops = now.as_ref().is_none_or(|now| self.node_of(now).is_some());
-        let comes = is_scoops && changes.nodes.coming.is_some();
+        let comes = is_scoops && !changes.nodes.coming.is_empty();
         let next = match comes || now.is_none() {
             true => None,
-            false => self.find_npm(&changes.nodes),
+            false => self.find_npm(&|node| {
+                changes.nodes.comes(node) || changes.nodes.leaving(node).is_some()
+            }),
         };
         let is_later = comes || now.is_none() && changes.brings_npm();
         let mut desired = desired.clone();
@@ -405,7 +408,8 @@ impl<'a> Packages<'a> {
             });
         }
         let later = changes.npm_later.as_ref();
-        let later = later.map(|desired| self.compare_later(desired, &changes.nodes, say));
+        let later =
+            later.map(|desired| self.compare_later(desired, &changes.nodes, &report.done, say));
         match later.transpose() {
             Ok(later) => {
                 let npm = later.as_ref().or(changes.npm.as_ref());
@@ -456,19 +460,30 @@ impl<'a> Packages<'a> {
         npm.apply(plan, say)
     }
 
-    /// The npm that Scoop has just brought, or the one that is there when it didn't come. A package that it
-    /// has and that would be removed wasn't listed before the run, so it stays.
+    /// The npm that Scoop has just brought, by what it reported in `done`, or the one that is there when it
+    /// didn't come. A package that it has and that would be removed wasn't listed before the run, so it stays.
     fn compare_later(
         &self,
         desired: &npm::Desired,
         nodes: &Nodes,
+        done: &[Change],
         say: &dyn Fn(&str),
     ) -> Result<OfNpm> {
-        let coming = nodes.coming.as_ref();
-        let coming = coming.and_then(|node| self.npm_of_node(node).ok());
-        let program = match coming.filter(|npm| npm.is_file()) {
-            Some(program) => program,
-            None => self.npm()?.program,
+        let has_come = |node: &str| {
+            let mut done = done.iter();
+            done.any(|change| {
+                change.manager == Manager::Scoop
+                    && matches!(change.action, Action::Install { .. })
+                    && change.name.eq_ignore_ascii_case(node)
+            })
+        };
+        let mut come = nodes.coming.iter().rev().filter(|node| has_come(node));
+        let program = match (come.next(), nodes.coming.last()) {
+            (Some(node), _) => self.npm_of_node(node)?,
+            (None, None) => self.npm()?.program,
+            (None, Some(node)) => self.find_npm(&|node| nodes.comes(node)).with_context(|| {
+                format!("{node} couldn't be installed, and there is no other npm")
+            })?,
         };
         let plan = self.compare_npm(desired, &program)?.without_removals();
         let left = plan.changes.iter().filter(|change| !change.is_change());
@@ -530,15 +545,15 @@ impl<'a> Packages<'a> {
     }
 
     fn npm(&self) -> Result<Npm<'_>> {
-        let program = self.find_npm(&Nodes::default()).ok_or_else(|| {
+        let program = self.find_npm(&|_| false).ok_or_else(|| {
             anyhow!("npm isn't on this PC; Node brings it, such as the Scoop app main/nodejs-lts")
         })?;
         Ok(self.npm_at(program))
     }
 
-    /// The npm that this terminal would run once the Nodes that go are gone. A Node that Scoop has just
-    /// installed isn't on this process's Path yet.
-    fn find_npm(&self, nodes: &Nodes) -> Option<PathBuf> {
+    /// The npm that this terminal would run without the Nodes of Scoop's to pass over, and without those
+    /// whose install didn't end. A Node that Scoop has just installed isn't on this process's Path yet.
+    fn find_npm(&self, pass_over: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
         let path = (self.var)("PATH").unwrap_or_default();
         let on_path = std::env::split_paths(&path).collect::<Vec<_>>();
         let apps = self.setup().map(|setup| setup.root.join("apps"));
@@ -552,8 +567,9 @@ impl<'a> Packages<'a> {
         let folders = on_path.into_iter().chain(in_scoop);
         let mut programs = folders.map(|folder| folder.join("npm.cmd"));
         programs.find(|program| {
-            let goes = |node: String| nodes.leaving(&node).is_some();
-            program.is_file() && !self.node_of(program).is_some_and(goes)
+            let node = self.node_of(program);
+            program.is_file()
+                && node.is_none_or(|node| self.is_installed(&node) && !pass_over(&node))
         })
     }
 }

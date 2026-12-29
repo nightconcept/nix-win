@@ -22,8 +22,9 @@ pub(super) fn is_node(app: &str) -> bool {
 /// What a Scoop plan does to the Nodes.
 #[derive(Debug, Default)]
 pub(super) struct Nodes {
-    /// The one that comes last. Scoop puts that first in the Path of new terminals.
-    pub coming: Option<String>,
+    /// Those that Scoop is to install, in that order. It puts the last one first in the Path of new
+    /// terminals.
+    pub coming: Vec<String>,
     pub going: Vec<Leaving>,
 }
 
@@ -42,6 +43,11 @@ impl Nodes {
         going.find(|leaving| leaving.name.eq_ignore_ascii_case(node))
     }
 
+    pub fn comes(&self, node: &str) -> bool {
+        let mut coming = self.coming.iter();
+        coming.any(|coming| coming.eq_ignore_ascii_case(node))
+    }
+
     /// One line for each package that goes with its Node. `removed` are those that npm uninstalls before.
     pub fn lines(&self, removed: &BTreeSet<&str>, again: &[npm::Package]) -> Vec<String> {
         let mut lines = Vec::new();
@@ -54,7 +60,7 @@ impl Nodes {
                     false => format!("npm: {name} goes out of use with {node}; its files stay"),
                 };
                 if again.iter().any(|package| package.name == *name) {
-                    line += &match &self.coming {
+                    line += &match self.coming.last() {
                         Some(coming) => format!(", and it is installed again for {coming}"),
                         None => ", and it is installed again".into(),
                     };
@@ -106,7 +112,7 @@ impl Packages<'_> {
         for change in &of_nodes {
             let name = change.name.clone();
             match change.action {
-                Action::Install { .. } => nodes.coming = Some(name),
+                Action::Install { .. } => nodes.coming.push(name),
                 Action::Uninstall => match self.packages_that_go_with(&name) {
                     Ok(packages) => {
                         let is_purge = |c: &Change| c.action == Action::Purge && c.name == name;
@@ -154,6 +160,13 @@ impl Packages<'_> {
         Ok(apps.join(node).join("current").join("npm.cmd"))
     }
 
+    /// Whether Scoop finished the install of a Node: it writes a record last.
+    pub(super) fn is_installed(&self, node: &str) -> bool {
+        let mut records = ["scoop-install.json", "install.json"].iter();
+        let npm = self.npm_of_node(node);
+        npm.is_ok_and(|npm| records.any(|file| npm.with_file_name(file).is_file()))
+    }
+
     /// The folder with the `node.exe` that an npm belongs to. An npm that updated itself is in a folder of
     /// its own: `bin` in the Node's, which Scoop keeps in `persist`.
     pub(super) fn folder_of_node(&self, npm: &Path) -> Option<PathBuf> {
@@ -174,8 +187,8 @@ impl Packages<'_> {
         Some(node.to_string_lossy().into_owned()).filter(|node| is_node(node))
     }
 
-    /// Asked right before Scoop removes a Node. It stays when the one that takes its place didn't come, and
-    /// when it has a package that wasn't listed. `failed` are the apps that aren't as planned.
+    /// Asked right before Scoop removes a Node. It stays when one that is to stay isn't as planned, and when
+    /// it has a package that wasn't listed. `failed` are the apps that aren't as planned.
     pub(super) fn refuse_node(
         &self,
         nodes: &Nodes,
@@ -185,11 +198,11 @@ impl Packages<'_> {
         let Some(leaving) = nodes.leaving(node) else {
             return Ok(());
         };
-        if let Some(coming) = &nodes.coming
-            && (failed.contains(&coming.to_ascii_lowercase())
-                || !self.npm_of_node(coming)?.is_file())
-        {
-            bail!("it stays with its npm packages, because {coming} couldn't be installed");
+        let mut others = failed.iter().filter(|app| is_node(app));
+        if let Some(other) = others.find(|other| nodes.leaving(other).is_none()) {
+            bail!(
+                "it stays with its npm packages, because {other} couldn't be installed or updated"
+            );
         }
         let now = self.packages_that_go_with(node)?;
         if let Some(name) = now.difference(&leaving.packages).next() {
