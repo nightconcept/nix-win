@@ -358,6 +358,10 @@ impl Wanted {
             (desired.retired, desired.left) = (since.ours, since.left);
             self.npm_folders = since.folders;
         }
+        if gone.iter().any(|(manager, _)| *manager == Manager::Winget) {
+            // They are only told if winget doesn't have them again.
+            self.winget.get_or_insert_default();
+        }
         self.gone = gone;
         self
     }

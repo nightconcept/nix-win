@@ -395,7 +395,8 @@ their entries into a plan.
   (`Fate::Moved`). A rollback leaves and names an app of which that isn't known, such as after a killed run or a failed read,
   and one that winget installed beside another.
   It also names each app that a cleanup removed since and that the older generation doesn't declare: nix-win doesn't
-  install that one again. Scoop rollbacks omit the purge flag. Other uninstallers control what happens to their app data.
+  install that one again. winget doesn't tell if a failed install left something, so an app of winget's is only named if
+  winget doesn't list it now. Scoop rollbacks omit the purge flag. Other uninstallers control what happens to their app data.
 - **Whose a winget app is.** winget can miss an app that is installed until it runs that app's installer over it.
   So `winget/windows.rs` reads Windows' own lists right before and after each install: the Uninstall keys and
   the Store apps. An app is nix-win's only when its entry is new, no other entry went, and none from before has
@@ -408,7 +409,8 @@ their entries into a plan.
     name, unless both have the same folder or uninstall program, written alike; an app that comes by hand while an
     install runs; and one that was removed and installed again by hand while no switch looked. A font has no
     entry, so it always stays. An app that came beside another is named only if winget has an id for it by the
-    end of the run.
+    end of the run. If another copy of a winget app appears later with the same id, a rollback may not be able to tell the
+    copies apart, and winget chooses which one goes.
 - **Scoop's downloads.** A cached file saves a download only if it has the hash of the locked manifest. An app
   without a download for this PC is a problem in the plan. A need named with its bucket moves the app there.
 - **The lock.** A `Session` has one `RunLock`, in its `Managers`. Whoever looks at the apps or changes them holds it.

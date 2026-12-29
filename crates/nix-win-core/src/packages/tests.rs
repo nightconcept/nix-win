@@ -927,6 +927,20 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
 }
 
 #[test]
+fn a_winget_app_that_a_cleanup_removed_is_named_unless_it_is_there_again() {
+    let mut pc = Pc::new(&[]);
+    pc.winget = vec!["A.Other"];
+    // Whether the later install of it worked isn't known.
+    let since = ["removed", "unread"].map(|fate| record(&[("winget", "A.Lost", fate)]));
+    let lines = |pc: &Pc| pc.compare(&[], Goal::Rollback { since: &since }).lines();
+    let told = lines(&pc);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("winget: A.Lost was there, and nix-win uninstalled it since"));
+    pc.winget.push("A.Lost");
+    assert_eq!(lines(&pc), [""; 0]);
+}
+
+#[test]
 fn a_rollback_removes_only_from_the_scoop_of_the_record() {
     let mut pc = Pc::new(&[("one", "2.0"), ("Two", "1.0")]);
     let since = added(&[("scoop", "one"), ("scoop", "Two")]);

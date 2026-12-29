@@ -336,7 +336,15 @@ impl<'a> Packages<'a> {
             let winget = self.winget();
             let plan = winget
                 .read(desired)
-                .and_then(|observed| winget::compare(desired, &observed))
+                .and_then(|observed| {
+                    let is_there = |name: &str| {
+                        let mut there = observed.packages.iter();
+                        there.any(|package| package.id.eq_ignore_ascii_case(name))
+                    };
+                    let gone = &mut changes.gone;
+                    gone.retain(|(manager, name)| *manager != Manager::Winget || !is_there(name));
+                    winget::compare(desired, &observed)
+                })
                 .map(|plan| winget.without_unavailable(plan));
             changes.winget = kept(Manager::Winget, plan, &mut changes.unread);
         }

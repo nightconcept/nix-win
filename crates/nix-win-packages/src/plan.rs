@@ -295,7 +295,7 @@ pub struct Since {
     pub folders: BTreeMap<String, BTreeSet<String>>,
     /// To be left, each with the reason, since it isn't certain that nix-win put them there.
     pub left: BTreeMap<String, String>,
-    /// On the PC before, and nix-win took them away last.
+    /// On the PC before, and nix-win took them away last. One of winget can be there again: ask winget.
     pub gone: Vec<String>,
 }
 
@@ -519,8 +519,10 @@ impl AppRecord {
         } in all.into_values()
         {
             if matches!(first, Fate::Removed | Fate::MaybeRemoved) {
-                // A later install of it can have failed.
-                if matches!(last, Fate::Removed | Fate::Absent) {
+                // A later install of it can have failed. For winget that is not known.
+                let is_winget = manager == Manager::Winget;
+                if matches!(last, Fate::Removed | Fate::Absent) || is_winget && last == Fate::Unread
+                {
                     since.gone.push(name.clone());
                 }
                 continue;
@@ -667,7 +669,14 @@ mod tests {
                 ("new", New),
                 ("tried", Unchanged),
             ]),
-            record(&[("then", New), ("tried", New), ("last", Unchanged)]),
+            record(&[
+                ("then", New),
+                ("tried", New),
+                ("last", Unchanged),
+                ("gone", Removed),
+                ("back", Removed),
+            ]),
+            record(&[("gone", Unread), ("back", New)]),
         ];
         let records = records.map(|record| {
             let apps = record.apps.into_values();
@@ -679,6 +688,7 @@ mod tests {
         let since = AppRecord::since(&records, Manager::Winget);
         assert_eq!(since.ours, ["new", "tried"]);
         assert!(since.left.keys().eq(["last", "old", "then"]), "{since:?}");
+        assert_eq!(since.gone, ["gone"]);
         let none = Since::default();
         assert_eq!(AppRecord::since(&records, Manager::Scoop), none);
         assert_eq!(AppRecord::since(&[], Manager::Npm), none);
