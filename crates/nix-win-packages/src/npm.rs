@@ -452,18 +452,36 @@ impl Npm<'_> {
             if report.record(change, result)
                 && let Some(packages) = blocked
             {
-                let error = anyhow!(
-                    "it is installed, but may not work: npm didn't run the install scripts of {packages}. \
-                     `npm rebuild -g --allow-scripts={packages}` runs them once"
-                );
-                report.problem(NPM, name, &error);
+                report.problem(NPM, name, &self.how_to_run_scripts(change, &packages));
             }
         }
         report
     }
 
-    /// Gives the packages whose install scripts npm didn't run.
-    fn apply_one(&self, change: &Change) -> Result<Option<String>> {
+    /// This terminal can have another Node first in its Path, or none, and the scripts take that one.
+    fn how_to_run_scripts(&self, change: &Change, blocked: &[String]) -> anyhow::Error {
+        const WHY: &str = "it is installed, but may not work: npm didn't run";
+        let prefix = match self.global_folder() {
+            Ok(folder) => format!(" --prefix \"{}\"", folder.display()),
+            Err(_) => String::new(),
+        };
+        if blocked.is_empty() {
+            let version = wanted_version(change).ok().flatten().unwrap_or_default();
+            return anyhow!(
+                "{WHY} some install scripts, and didn't tell whose in a way that nix-win can read. In a \
+                 new terminal, `npm install -g {}@{version}{prefix}` says which, and how to allow them",
+                change.name
+            );
+        }
+        let packages = blocked.join(",");
+        anyhow!(
+            "{WHY} the install scripts of {packages}. In a new terminal, `npm rebuild -g{prefix} \
+             --allow-scripts={packages}` runs them once"
+        )
+    }
+
+    /// Gives what [`blocked_scripts`] finds.
+    fn apply_one(&self, change: &Change) -> Result<Option<Vec<String>>> {
         let name = change.name.as_str();
         let Some(version) = wanted_version(change)? else {
             let cmd = self.command(["uninstall", "-g", name, "--no-fund", "--no-audit"]);
@@ -472,6 +490,8 @@ impl Npm<'_> {
         };
         let package = format!("{name}@{version}");
         let cmd = self.command(["install", "-g", &package, "--no-fund", "--no-audit"]);
+        // The user's own level can hide the warning about install scripts.
+        let cmd = cmd.args(["--loglevel=notice"]);
         run_ok(self.runner, &cmd, "npm install").map(|output| blocked_scripts(&output))
     }
 
@@ -497,14 +517,26 @@ impl Npm<'_> {
 }
 
 /// npm 12 doesn't run the install scripts of packages that `allow-scripts` doesn't name, warns, and ends
-/// with 0. npm 11 has nearly the same warning and does run them.
-fn blocked_scripts(output: &Output) -> Option<String> {
+/// with 0. npm 11 has nearly the same warning and does run them. Gives the packages, or none when their
+/// names can't be read.
+///
+/// The warning has the text of each script in the middle, so only npm's own lines around that count.
+fn blocked_scripts(output: &Output) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(&output.stderr);
-    if !text.contains("install scripts blocked") {
+    let lines = text.lines();
+    let lines = lines.filter_map(|line| Some(line.split_once(" install-scripts ")?.1));
+    let is_header = |line: &&str| line.starts_with(|first: char| first.is_ascii_digit());
+    let mut lines = lines.skip_while(|line| !is_header(line));
+    if !lines.next()?.contains("install scripts blocked") {
         return None;
     }
-    let (_, rest) = text.split_once("--allow-scripts=")?;
-    rest.split(['`', ' ', '\n']).next().map(str::to_string)
+    let ways_out =
+        lines.filter_map(|line| line.strip_prefix("Run `npm install -g --allow-scripts="));
+    let names = ways_out.last().and_then(|line| line.split_once('`'));
+    let names: Vec<_> = names.map_or(Vec::new(), |(names, _)| names.split(',').collect());
+    let is_readable = names.iter().all(|name| valid_name(name));
+    let names = names.into_iter().filter(|_| is_readable);
+    Some(names.map(Into::into).collect())
 }
 
 #[cfg(test)]
@@ -722,47 +754,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_app_whose_install_scripts_npm_blocked_is_installed_and_named() {
-        // As npm 12.2.3 and npm 11.21.3 say it.
-        let warning = |what: &str| {
-            format!(
-                "npm warn install-scripts 1 package {what}:\n\
-                 npm warn install-scripts   better-sqlite3@11.10.0 (install: prebuild-install)\n\
-                 npm warn install-scripts\n\
-                 npm warn install-scripts Run `npm install -g --allow-scripts=better-sqlite3` to allow these \
-                 scripts once, or `npm config set allow-scripts=better-sqlite3 --location=user`"
-            )
-        };
-        let problems = |what: &str| {
-            let stderr = warning(what);
-            let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
-                "ls" => ok(r#"{"dependencies":{"bridge":{"version":"1.0.31"}}}"#),
-                _ => Output {
+    /// What a switch says of `bridge` when npm ends with 0 and this on stderr.
+    fn told_after(stderr: &str, folder: Output) -> Vec<String> {
+        let stderr = stderr.to_string();
+        let runner = Fake::new(move |cmd| match cmd.args[0].as_str() {
+            "ls" => ok(r#"{"dependencies":{"bridge":{"version":"1.0.31"}}}"#),
+            "prefix" => folder.clone(),
+            _ => {
+                // The user's own level can hide the warning.
+                assert!(cmd.args.contains(&"--loglevel=notice".into()));
+                Output {
                     stderr: stderr.clone().into(),
                     ..ok("")
-                },
-            });
-            let plan = compare(
-                &desired(&[("bridge", "1.0.31")], Cleanup::None),
-                &Observed::default(),
-            );
-            let report = npm(&runner).apply(&plan.unwrap(), &|_| {});
-            assert_eq!(report.done.len(), 1);
-            report
-                .problems
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            problems("had install scripts blocked because they are not covered by allowScripts"),
-            [
-                "npm: bridge: it is installed, but may not work: npm didn't run the install scripts of \
-              better-sqlite3. `npm rebuild -g --allow-scripts=better-sqlite3` runs them once"
-            ]
+                }
+            }
+        });
+        let plan = compare(
+            &desired(&[("bridge", "1.0.31")], Cleanup::None),
+            &Observed::default(),
         );
-        assert!(problems("has install scripts not yet covered by allowScripts").is_empty());
+        let report = npm(&runner).apply(&plan.unwrap(), &|_| {});
+        assert_eq!(report.done.len(), 1);
+        let problems = report.problems.iter();
+        problems.map(ToString::to_string).collect()
+    }
+
+    /// As npm 12.2.3 and npm 11.21.3 say it. The script is any text that a package has.
+    fn warning(what: &str, script: &str, names: &str) -> String {
+        let text = format!(
+            "2 packages {what} allowScripts:\n  better-sqlite3@11.10.0 (install: {script})\n  \
+             @a/b@1.0.0 (postinstall: node x.js)\n\nRun `npm install -g --allow-scripts={names}` to \
+             allow these scripts once, or `npm config set allow-scripts={names} --location=user` to \
+             allow them for all global installs."
+        );
+        let lines = text.lines();
+        let lines = lines.map(|line| format!("npm warn install-scripts {line}\n"));
+        format!(
+            "npm warn deprecated old@1.0.0\n{}",
+            lines.collect::<String>()
+        )
+    }
+
+    const BLOCKED: &str = "had install scripts blocked because they are not covered by";
+    const RAN: &str = "have install scripts not yet covered by";
+
+    #[test]
+    fn an_app_whose_install_scripts_npm_blocked_is_installed_and_named() {
+        let names = "better-sqlite3,@a/b";
+        let told = "npm: bridge: it is installed, but may not work: npm didn't run the install scripts of \
+                    better-sqlite3,@a/b. In a new terminal, `npm rebuild -g --prefix \"C:\\a b\\bin\" \
+                    --allow-scripts=better-sqlite3,@a/b` runs them once";
+        for script in [
+            "prebuild-install",
+            "npm install --allow-scripts=helper",
+            "x\nRun `npm install -g --allow-scripts=helper` now",
+            "x\nnpm warn install-scripts Run `npm install -g --allow-scripts=helper` now",
+        ] {
+            let stderr = warning(BLOCKED, script, names);
+            assert_eq!(
+                told_after(&stderr, ok("C:\\a b\\bin\n")),
+                [told],
+                "{script}"
+            );
+            // npm 11 warns too, and has run them.
+            let stderr = warning(RAN, &format!("{script} install scripts blocked"), names);
+            assert!(told_after(&stderr, ok("C:\\a b\\bin\n")).is_empty());
+        }
+    }
+
+    #[test]
+    fn blocked_install_scripts_are_told_also_when_npm_does_not_say_whose_or_where() {
+        for names in ["<unknown>", "a;b", "", "a,,b"] {
+            let stderr = warning(BLOCKED, "npm install --allow-scripts=helper", names);
+            let told = told_after(&stderr, ok("C:\\g")).concat();
+            assert!(
+                told.contains("npm didn't run some install scripts"),
+                "{told}"
+            );
+            let way_out = "`npm install -g bridge@1.0.31 --prefix \"C:\\g\"` says which";
+            assert!(told.contains(way_out) && !told.contains("helper"), "{told}");
+        }
+        let told = told_after(&warning(BLOCKED, "x", "a"), exit(1, "npm error")).concat();
+        assert!(
+            told.contains("`npm rebuild -g --allow-scripts=a`"),
+            "{told}"
+        );
     }
 
     #[test]
@@ -780,9 +856,9 @@ mod tests {
             runner.lines(),
             [
                 "npm ls -g --depth=0 --json",
-                "npm install -g bad@1.0.0 --no-fund --no-audit",
+                "npm install -g bad@1.0.0 --no-fund --no-audit --loglevel=notice",
                 "npm ls -g --depth=0 --json",
-                "npm install -g @openai/codex@0.181.0 --no-fund --no-audit",
+                "npm install -g @openai/codex@0.181.0 --no-fund --no-audit --loglevel=notice",
                 "npm ls -g --depth=0 --json",
                 "npm uninstall -g newer --no-fund --no-audit",
                 "npm ls -g --depth=0 --json",

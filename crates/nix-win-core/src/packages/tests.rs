@@ -1268,7 +1268,7 @@ fn npm_comes_with(node: &'static str) {
         .filter(|line| line.starts_with("npm.cmd install"));
     assert_eq!(
         installs.collect::<Vec<_>>(),
-        ["npm.cmd install -g t3@2.0.0 --no-fund --no-audit"]
+        ["npm.cmd install -g t3@2.0.0 --no-fund --no-audit --loglevel=notice"]
     );
     drop(ran);
 
