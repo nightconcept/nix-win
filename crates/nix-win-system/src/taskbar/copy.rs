@@ -277,37 +277,58 @@ function Start-Shell {
         String::from_utf8_lossy(&[&output.stdout[..], &output.stderr].concat()).into_owned()
     }
 
+    fn assert_is_back(bench: &Bench, original: TaskbarState, wanted: BTreeMap<PathBuf, String>) {
+        for BandValue { key, name, value } in original.taskband {
+            assert_eq!(bench.get(&key, &name), Some(value), "{key} {name}");
+        }
+        assert_eq!(bench.get("", "Later"), None);
+        assert_eq!(bench.links(), wanted);
+    }
+
+    // Each start of PowerShell takes a while, so one place shows several things.
     #[test]
     fn the_script_of_a_copy_puts_back_what_the_copy_has_and_nothing_else() {
+        use std::os::windows::fs::OpenOptionsExt;
         with_each_powershell(|powershell| {
-            for links in [
-                &[
-                    "TaskBar\\Firefox.lnk",
-                    "ImplicitAppShortcuts\\a1\\Notes.lnk",
-                ][..],
-                &["TaskBar\\Firefox.lnk"],
-                &[],
-            ] {
-                let bench = Bench::new();
-                let original = original(links);
-                let mut wanted = bench.links();
-                wanted.extend(links.iter().map(|link| (link.into(), "of before".into())));
-                bench.copy(&original, 0);
-                let done = bench.run(powershell);
-                assert!(done.status.success(), "{}", shown(&done));
-                for BandValue { key, name, value } in original.taskband {
-                    assert_eq!(bench.get(&key, &name), Some(value), "{key} {name}");
-                }
-                assert_eq!(bench.get("", "Later"), None);
-                assert_eq!(bench.links(), wanted);
-                assert_eq!(bench.starts(), "1 2");
-            }
+            let bench = Bench::new();
+            let links = [
+                "TaskBar\\Firefox.lnk",
+                "ImplicitAppShortcuts\\a1\\Notes.lnk",
+            ];
+            let original = original(&links);
+            let mut wanted = bench.links();
+            wanted.extend(links.map(|link| (link.into(), "of before".into())));
+            bench.copy(&original, 0);
+            // Someone has a link open. Once they don't, the same again does it.
+            let mut open = std::fs::File::options();
+            let link = bench.temp.path().join("pinned\\TaskBar\\Firefox.lnk");
+            let open = open.read(true).share_mode(1).open(link).unwrap();
+            let done = bench.run(powershell);
+            assert!(!done.status.success(), "{}", shown(&done));
+            assert!(!shown(&done).contains("are back"));
+            assert_eq!(bench.starts(), "1 2");
+            drop(open);
+            let done = bench.run(powershell);
+            assert!(done.status.success(), "{}", shown(&done));
+            assert_is_back(&bench, original, wanted);
+        });
+    }
+
+    #[test]
+    fn a_copy_without_links_puts_back_the_list() {
+        with_each_powershell(|powershell| {
+            let bench = Bench::new();
+            let (original, before) = (original(&[]), bench.links());
+            bench.copy(&original, 0);
+            let done = bench.run(powershell);
+            assert!(done.status.success(), "{}", shown(&done));
+            assert_eq!(bench.starts(), "1 2");
+            assert_is_back(&bench, original, before);
         });
     }
 
     #[test]
     fn a_step_that_fails_stops_the_script_of_a_copy_and_explorer_comes_back() {
-        use std::os::windows::fs::OpenOptionsExt;
         with_each_powershell(|powershell| {
             let original = original(&["TaskBar\\Firefox.lnk"]);
             // Explorer stays while a folder is open, and nothing changes.
@@ -316,11 +337,8 @@ function Start-Shell {
             bench.copy(&original, 2);
             let done = bench.run(powershell);
             assert!(!done.status.success());
-            assert!(
-                shown(&done).contains("close every folder"),
-                "{}",
-                shown(&done)
-            );
+            let said = shown(&done);
+            assert!(said.contains("close every folder"), "{said}");
             assert_eq!(bench.get("", "Favorites"), Some(RawValue::binary(&[7])));
             assert_eq!((bench.links(), bench.starts()), (before, "7".into()));
 
@@ -332,21 +350,6 @@ function Start-Shell {
             let done = bench.run(powershell);
             assert!(!done.status.success(), "{}", shown(&done));
             assert_eq!((bench.links(), bench.starts()), (before, "9".into()));
-
-            // Someone has a link open. Once they don't, the same again does it.
-            let bench = Bench::new();
-            bench.copy(&original, 0);
-            let link = bench.temp.path().join("pinned\\TaskBar\\Firefox.lnk");
-            let mut open = std::fs::File::options();
-            let open = open.read(true).share_mode(1).open(&link).unwrap();
-            let done = bench.run(powershell);
-            assert!(!done.status.success(), "{}", shown(&done));
-            assert!(!shown(&done).contains("are back"));
-            assert_eq!(bench.starts(), "1 2");
-            drop(open);
-            let done = bench.run(powershell);
-            assert!(done.status.success(), "{}", shown(&done));
-            assert_eq!(std::fs::read(&link).unwrap(), b"of before");
         });
     }
 }

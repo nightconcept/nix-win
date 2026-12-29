@@ -1561,19 +1561,10 @@ mod tests {
         let copy = copy.unwrap().unwrap();
         let link = &copy[Path::new("User Pinned\\TaskBar\\Firefox.lnk")];
         assert_eq!(link, b"Firefox");
-        // The one with the real taskbar is only read here, and never run.
-        let temp = tempfile::tempdir().unwrap();
-        let script = temp.path().join("script.ps1");
-        std::fs::write(&script, &copy[Path::new("Get these pins back.ps1")]).unwrap();
-        let read = format!(
-            "$errors = $null
-            $read = [Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$errors)
-            $functions = $read.FindAll({{ $args[0].Name -in 'Exit-Shell', 'Start-Shell' }}, $true)
-            \"$($errors.Count) $($functions.Count)\"",
-            script.display()
-        );
-        let said = crate::tools::Tools::default().windows_powershell(&read);
-        assert_eq!(said.unwrap().trim(), "0 2");
+        // The one with the real taskbar is never run in a test.
+        let script = copy[Path::new("Get these pins back.ps1")].clone();
+        let script = String::from_utf8(script).unwrap().replace('\r', "");
+        assert!(copy::EXPLORER.iter().all(|part| script.contains(part)));
         let text = &copy[Path::new("Taskband.reg")];
         let name = "[\0-\0H\0K\0E\0Y\0_\0C\0U\0R\0R\0E\0N\0T\0_\0U\0S\0E\0R\0\\\0";
         assert!(String::from_utf8_lossy(text).contains(name));
