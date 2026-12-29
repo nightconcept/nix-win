@@ -102,15 +102,19 @@ It does these steps, and skips each one that is done:
 
 winget gives the newest version of the programs in step 1 and checks them against its own catalogue.
 
-When it stops, it says at which step and why. Fix that and run the same command again. Only one `install.ps1` runs at a time.
-What a stop can leave:
+When it stops, it says at which step and why. Fix that and run the same command again. Only one `install.ps1` of yours runs at a
+time, and a new one also refuses while the Scoop installation or the clone of a killed one still runs. Each user has a lock of their
+own, so two users setting up one Scoop folder at the same time isn't supported. What a stop can leave:
 
-- **Half a Scoop.** The next run moves it to `scoop.unfinished-<time>` beside it, if the last run made that folder and it has no
-  app and no saved data in it. Otherwise it stops and names the folder. Before you delete any Scoop folder, look into its
-  `persist` folder: Scoop keeps the settings and data of your apps there.
+- **Half a Scoop.** The next run stops, and names the folder and what is missing in it. It never moves or deletes a Scoop folder,
+  since it can't know whose files are in it. Look for files of yours, also in its `persist` folder, where Scoop keeps the settings
+  and data of your apps. Then rename the folder and run the command again. If only the last bit is missing, the entry in your Path or
+  `root_path` in Scoop's `config.json`, the next run adds it.
 - **Half a clone,** in `<folder>.nix-win-partial-<letters>`, only when the run was killed. You can delete it.
-- **A newer win-rebuild than this `install.ps1` knows.** The setup doesn't start it, since only the file itself says what it is. Take
-  the `install.ps1` of that release.
+- **A newer win-rebuild than this `install.ps1` knows.** The setup stops before it installs anything, since only the file
+  itself says what it is. Take the `install.ps1` of that release. If there is none, such as for one that you built yourself, keep a copy of
+  `win-rebuild.exe` in another folder and delete it. The setup then installs its own, older one, which may not read what the newer
+  one wrote down.
 
 ## 3. Change something
 

@@ -56,7 +56,8 @@ if %3==Microsoft.PowerShell (
 )
 if %3==Git.Git (
   mkdir "$pc\git\cmd"
-  echo @"$realGit" %%*>"$pc\git\cmd\git.cmd"
+  >"$pc\git\cmd\git.cmd" echo @if %%1==clone if exist "$pc\slow-git" "$realPwsh" -NoProfile -File "$pc\wait.ps1" git
+  >>"$pc\git\cmd\git.cmd" echo @"$realGit" %%*
   reg add "HKCU\$registry\$Name\machine" /v Path /d "$pc\ps;$pc\git\cmd" /f >nul
 )
 if %3==Microsoft.VCRedist.2015+.x64 reg add "HKCU\$registry\$Name\vc" /v Installed /t REG_DWORD /d 1 /f >nul
@@ -65,6 +66,7 @@ exit /b 0
     Write-File "$pc\scoop-installer.ps1" @"
 param([string]`$ScoopDir)
 Add-Content '$pc\log.txt' 'scoop'
+if (Test-Path '$pc\slow-scoop') { & '$pc\wait.ps1' scoop }
 if (Test-Path '$pc\fail-scoop-early') { exit 1 }
 if (Test-Path `$ScoopDir\*) { 'the folder is not empty'; exit 1 }
 `$null = New-Item -ItemType Directory "`$ScoopDir\apps\scoop\current\bin"
@@ -72,6 +74,18 @@ Set-Content "`$ScoopDir\apps\scoop\current\bin\scoop.ps1" ''
 if (Test-Path '$pc\fail-scoop') { exit 3 }
 `$null = New-Item -ItemType Directory "`$ScoopDir\shims"
 Set-Content "`$ScoopDir\shims\scoop.ps1" ''
+if (Test-Path '$pc\fail-scoop-at-shims') { exit 3 }
+Set-Content "`$ScoopDir\shims\scoop.cmd" ''
+if (Test-Path '$pc\fail-scoop-at-path') { exit 3 }
+`$key = Get-Item 'HKCU:\$registry\$Name\user'
+`$old = `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+Set-ItemProperty 'HKCU:\$registry\$Name\user' Path "`$ScoopDir\shims;`$old" -Type ExpandString
+"@
+    # Says that it is there, and ends when its slow- file is gone.
+    Write-File "$pc\wait.ps1" @"
+param([string]`$Name)
+Set-Content "$pc\waits-`$Name" ''
+while (Test-Path "$pc\slow-`$Name") { Start-Sleep -Milliseconds 50 }
 "@
     # As Git for Windows is set up.
     Write-File "$pc\gitconfig" "[core]`n`tautocrlf = true`n"
@@ -113,7 +127,8 @@ exit `$ExitCode
     $pc
 }
 
-function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [string]$Script = 'run.ps1', [string]$Scoop) {
+# With KillAt, only the install.ps1 itself is killed once that file is there, and what it started goes on.
+function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [string]$Script = 'run.ps1', [string]$Scoop, [string]$KillAt) {
     $set = @{
         Path = "$Pc\start;$env:SystemRoot\System32;$env:SystemRoot"
         USERPROFILE = "$Pc\profile"
@@ -131,8 +146,16 @@ function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [str
     Remove-Item "$Pc\log.txt" -ErrorAction Ignore
     $ErrorActionPreference = 'Continue'
     try {
-        $script:said = ($Answer | & $shell -NoProfile -ExecutionPolicy Bypass -File "$Pc\$Script" @Arguments 2>&1 | Out-String)
-        $script:code = $LASTEXITCODE
+        if ($KillAt) {
+            $run = Start-Process $shell "-NoProfile -ExecutionPolicy Bypass -File `"$Pc\$Script`" $Arguments" -PassThru -WindowStyle Hidden
+            foreach ($try in 1..600) { if ((Test-Path $KillAt) -or $run.HasExited) { break }; Start-Sleep -Milliseconds 100 }
+            Assert-That (Test-Path $KillAt) "it came to $KillAt"
+            $run.Kill()
+            $run.WaitForExit()
+        } else {
+            $script:said = ($Answer | & $shell -NoProfile -ExecutionPolicy Bypass -File "$Pc\$Script" @Arguments 2>&1 | Out-String)
+            $script:code = $LASTEXITCODE
+        }
     } finally {
         foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
     }
@@ -166,10 +189,10 @@ try {
             "win-rebuild dry-activate --flake $config", "win-rebuild switch --flake $config"))
         $program = "$pc\profile\AppData\Local\Programs\nix-win"
         $path = (Get-Item "HKCU:\$registry\fresh\user").GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-        Assert-That ($path -eq "%SystemRoot%\mine;$program") "the user's Path is kept and extended, not '$path'"
+        Assert-That ($path -eq "$pc\profile\scoop\shims;%SystemRoot%\mine;$program") "the user's Path is kept and extended, not '$path'"
         Assert-That ([IO.File]::ReadAllText("$pc\profile\repo\flake.nix") -eq "{ }`n") 'the clone has the line ends of the repo'
         $left = (Get-ChildItem "$program\setup" | Sort-Object Name).Name -join ' '
-        Assert-That ($left -eq 'keys-done.txt lock') "only the notes of the setup are left, not '$left'"
+        Assert-That ($left -eq 'children.lock keys-done.txt lock') "only the notes and locks of the setup are left, not '$left'"
 
         Invoke-Install $pc '' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"
@@ -199,7 +222,7 @@ try {
             }
             @{ Fail = 'fail-Git.Git'; Says = 'If it asks for a restart, restart Windows'; Log = $powershell7 + $git }
             @{ Fail = 'fail-Microsoft.VCRedist.2015+.x64'; Says = "winget didn't install the Visual C++ runtime"; Log = @($git, $runtime) }
-            @{ Fail = 'fail-scoop'; Says = "Scoop's installer failed (exit code 3)"; Log = @($runtime, 'scoop') }
+            @{ Fail = 'fail-scoop'; Says = "Scoop's installer failed (exit code 3)"; Log = @($runtime, 'scoop'); Rename = "$pc\profile\scoop" }
             @{ Move = "$pc\repo"; Says = "Git couldn't clone the repo"; Log = @('scoop') }
             @{ Fail = 'fail-keys'; Says = 'The key setup failed (exit code 4)'; Log = @($keys) }
             @{ Move = $release; Says = 'win-rebuild.exe failed: '; Log = @($keys) }
@@ -218,9 +241,8 @@ try {
             if ($stop['Fail']) { Remove-Item "$pc\$($stop.Fail)" }
             if ($stop['Move']) { Move-Item "$pc\moved" $stop.Move }
             if ($stop['Damage']) { Copy-Item "$WinRebuilds\0.2.0.exe" $stop.Damage -Force }
+            if ($stop['Rename']) { Rename-Item $stop.Rename 'renamed' }
         }
-        $aside = @(Get-Item "$pc\profile\scoop.unfinished-*")
-        Assert-That ($aside.Count -eq 1) 'the unfinished Scoop is kept beside the new one'
         Assert-That ([IO.File]::Exists($someoneElses)) "a folder beside the clone that isn't ours stays"
         Assert-That (@(Get-ChildItem $pc -Filter 'my *').Count -eq 2) 'a clone that failed leaves nothing'
 
@@ -234,60 +256,112 @@ try {
         Assert-Log @($list, "win-rebuild switch --flake $folder#desk")
     }
 
-    Test-Case 'only what a stopped run made of Scoop is moved aside' {
+    Test-Case 'no folder of Scoop is moved or deleted, and only a complete one is used' {
         $pc = New-Pc scoop
         $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri
         $scoop = "$pc\profile\scoop"
-        $note = "$pc\profile\AppData\Local\Programs\nix-win\setup\scoop-unfinished.txt"
-        $stays = {
-            param([string]$Root)
-            Assert-That (Test-Path $Root) "$Root stays"
-            Assert-That (-not (Get-Item "$Root.unfinished-*")) "$Root isn't moved"
-        }
+        $list = { (Get-ChildItem "$pc\profile" -Recurse -Force -Filter '*scoop*').FullName -join '|' }
 
         Write-File "$pc\fail-scoop-early" ''
         Invoke-Install $pc '' $arguments
         Assert-Said "Scoop's installer failed (exit code 1)"
-        Assert-That (-not (Test-Path $note)) 'an installer that left nothing leaves no note'
+        Assert-That (-not $said.Contains('Then rename')) 'there is nothing to rename'
         Remove-Item "$pc\fail-scoop-early"
 
-        Write-File "$pc\fail-scoop" ''
+        # In a folder with only a user's own file, and after a stop before and after the first shim.
+        $stops = @(
+            @{ Fail = ''; Missing = 'apps\scoop\current\bin\scoop.ps1, shims\scoop.ps1, shims\scoop.cmd' }
+            @{ Fail = 'fail-scoop'; Missing = 'shims\scoop.ps1, shims\scoop.cmd' }
+            @{ Fail = 'fail-scoop-at-shims'; Missing = 'shims\scoop.cmd' }
+        )
+        foreach ($stop in $stops) {
+            if ($stop.Fail) {
+                Write-File "$pc\$($stop.Fail)" ''
+                Invoke-Install $pc '' $arguments
+                Assert-Said "Scoop's installer failed (exit code 3)"
+                Assert-Said "Missing: $($stop.Missing)."
+                Remove-Item "$pc\$($stop.Fail)"
+            } else { Write-File "$scoop\mine.txt" 'mine' }
+            $before = & $list
+            Invoke-Install $pc '' $arguments
+            Assert-That ($code -eq 1) "exit code 1, not $code"
+            Assert-Log @()
+            Assert-Said "$scoop has files in it but no complete Scoop. Missing: $($stop.Missing)."
+            Assert-Said 'also in its folder persist'
+            Assert-Said "Then rename $scoop."
+            Assert-That ((& $list) -eq $before) 'every folder stays as it was'
+            Rename-Item $scoop "$([IO.Path]::GetFileName($scoop))-$($stop.Fail)-aside"
+        }
+
+        # What the installer does after the shims is done by the next run.
+        Write-File "$pc\fail-scoop-at-path" ''
         Invoke-Install $pc '' $arguments
-        Remove-Item "$pc\fail-scoop"
-        Write-File "$scoop\persist\vscode\data.txt" 'mine'
+        Assert-That ($code -eq 1) "exit code 1, not $code"
         Invoke-Install $pc '' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"
         Assert-Said "Scoop is here already, in $scoop"
-        & $stays $scoop
+        $path = (Get-Item "HKCU:\$registry\scoop\user").GetValue('Path')
+        Assert-That (($path -split ';') -contains "$scoop\shims") "its shims are in the Path, not only '$path'"
+        Assert-That (-not (Test-Path "$pc\profile\.config")) "the settings of Scoop don't name the default folder"
+    }
 
-        Write-File $note "$scoop`r`nmade`r`n"
-        Remove-Item "$scoop\apps" -Recurse
-        Invoke-Install $pc '' $arguments
-        Assert-That ($code -eq 1) "exit code 1, not $code"
-        Assert-Said 'has files in it but no working Scoop'
-        & $stays $scoop
-
-        Write-File "$pc\other\apps\scoop\current\bin\scoop.ps1" ''
-        Invoke-Install $pc '' $arguments -Scoop "$pc\other\"
+    Test-Case 'a complete Scoop in another folder is found again without the variable SCOOP' {
+        $pc = New-Pc other-scoop
+        $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri
+        $settings = "$pc\profile\.config\scoop\config.json"
+        $far = "$pc\far $([char]0x141)"
+        foreach ($file in 'apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd') {
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$far\$file"))
+            [IO.File]::WriteAllText("$far\$file", '')
+        }
+        # Someone who has the variable needs no setting.
+        Set-ItemProperty "HKCU:\$registry\other-scoop\user" SCOOP $far
+        Invoke-Install $pc '' $arguments -Scoop "$far\"
         Assert-That ($code -eq 0) "exit code 0, not $code"
-        & $stays "$pc\other"
-        Assert-That (Test-Path $note) "the note about another folder stays"
+        Assert-That (-not (Test-Path $settings)) 'the variable is enough'
+        Remove-ItemProperty "HKCU:\$registry\other-scoop\user" SCOOP
 
-        $null = New-Item -ItemType Directory "$pc\empty"
-        Write-File "$pc\fail-scoop" ''
-        Invoke-Install $pc '' $arguments -Scoop "$pc\empty"
-        Remove-Item "$pc\fail-scoop"
-        Invoke-Install $pc '' $arguments -Scoop "$pc\empty"
-        Assert-That ($code -eq 1) "exit code 1, not $code"
-        Assert-Said 'Empty that folder'
-        & $stays "$pc\empty"
+        Write-File $settings '{ "aria2-enabled": false, "alias": { "up": "x" } }'
+        Invoke-Install $pc '' $arguments -Scoop "$far\"
+        $written = [IO.File]::ReadAllText($settings)
+        $config = $written | ConvertFrom-Json
+        Assert-That ($config.root_path -eq $far -and $config.'aria2-enabled' -eq $false -and $config.alias.up -eq 'x') "the folder is added to the settings, not '$written'"
+        Invoke-Install $pc '' $arguments
+        Assert-That ($code -eq 0) "exit code 0, not $code"
+        Assert-That ($log -notcontains 'scoop') "Scoop's installer isn't started"
+        Assert-That ([IO.File]::ReadAllText($settings) -eq $written) 'settings that name a folder stay'
+    }
+
+    Test-Case 'what a killed run started keeps the next one away' {
+        $pc = New-Pc killed
+        $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri
+        $setup = "$pc\profile\AppData\Local\Programs\nix-win\setup"
+        $list = { (@(Get-ChildItem $setup -Recurse) + @(Get-ChildItem "$pc\profile")).FullName -join '|' }
+        foreach ($name in 'scoop', 'git') {
+            Write-File "$pc\slow-$name" ''
+            Invoke-Install $pc '' $arguments -KillAt "$pc\waits-$name"
+            $before = & $list
+            Invoke-Install $pc '' $arguments
+            Assert-That ($code -eq 1) "exit code 1, not $code"
+            Assert-Said "Scoop's installer or git, started by an install.ps1 that was stopped, is still at work"
+            Assert-Log @()
+            Assert-That ((& $list) -eq $before) "what it uses isn't cleaned up"
+
+            Remove-Item "$pc\slow-$name"
+            foreach ($try in 1..200) {
+                try { [IO.File]::Open("$setup\children.lock", 'Open', 'Read', 'None').Dispose(); break } catch { Start-Sleep -Milliseconds 100 }
+            }
+        }
+        Invoke-Install $pc '' $arguments
+        Assert-That ($code -eq 0) "exit code 0, not $code"
+        Assert-Said "Scoop is here already, in $pc\profile\scoop"
     }
 
     Test-Case 'Scoop is found where its settings say it is' {
         $pc = New-Pc scoop-settings
         $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri, '-Folder', "$pc\flake\"
         $settings = "$pc\profile\.config\scoop\config.json"
-        Write-File "$pc\far\apps\scoop\current\bin\scoop.ps1" ''
+        foreach ($file in 'apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd') { Write-File "$pc\far\$file" '' }
         Write-File $settings (ConvertTo-Json @{ root_path = "$pc\far" })
         Invoke-Install $pc '' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"
@@ -330,7 +404,7 @@ try {
         $other = [IO.File]::Open("$setup\lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
         try { Invoke-Install $pc '' '-Update' } finally { $other.Dispose() }
         Assert-That ($code -eq 1) "exit code 1, not $code"
-        Assert-Said 'Another install.ps1 is at work'
+        Assert-Said 'Another install.ps1 of yours is at work'
         Assert-That (Test-Path "$setup\run-killed") "the other run's files stay"
 
         Write-File "$pc\tamper" ''
@@ -401,7 +475,8 @@ try {
         Invoke-Install $pc 'yes' @('-Flake', ([Uri]"$pc\repo").AbsoluteUri)
         Assert-That ($code -eq 1) "exit code 1, not $code"
         Assert-Said 'Take install.ps1 of the release v0.3.0'
-        Assert-That (-not ($log -like 'win-rebuild *')) "a setup doesn't start one that it can't check"
+        Assert-Said 'keep a copy of that file'
+        Assert-Log @()
     }
 
     Test-Case 'an address that can have a secret in it is refused without showing it' {
@@ -447,7 +522,7 @@ try {
         Write-File "$pc\profile\scoop\mine.txt" 'mine'
         $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri
         Invoke-Install $pc 'yes' $arguments
-        Assert-Said 'has files in it but no working Scoop'
+        Assert-Said 'has files in it but no complete Scoop'
         Remove-Item "$pc\profile\scoop" -Recurse
         Invoke-Install $pc 'yes' $arguments
         Assert-Said 'has files in it but no flake.nix'

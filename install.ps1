@@ -155,15 +155,31 @@ function Save-Download([string]$Url, [string]$Sha256, [string]$File) {
 }
 
 # Windows closes the file when this run ends, however it ends.
-function Enter-Turn {
-    $null = [IO.Directory]::CreateDirectory($SetupFolder)
-    try { [IO.File]::Open((Join-Path $SetupFolder 'lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+function Open-Lock([string]$Name, [IO.FileShare]$Share, [string]$Busy) {
+    try { [IO.File]::Open((Join-Path $SetupFolder $Name), 'OpenOrCreate', 'ReadWrite', $Share) }
     catch {
         $why = $_.Exception.GetBaseException()
         # ERROR_SHARING_VIOLATION
         if ($why.HResult -ne -2147024864) { throw $why }
-        throw 'Another install.ps1 is at work on this PC. Wait until it is done.'
+        throw $Busy
     }
+}
+
+function Open-ChildLock {
+    Open-Lock 'children.lock' 'Inheritable' ("Scoop's installer or git, started by an install.ps1 that was stopped, is still at work.`n" +
+        'Wait until it is done, or end it in the Task Manager.')
+}
+
+function Enter-Turn {
+    $null = [IO.Directory]::CreateDirectory($SetupFolder)
+    Open-Lock 'lock' 'None' 'Another install.ps1 of yours is at work. Wait until it is done.'
+    (Open-ChildLock).Dispose()
+}
+
+# What this starts inherits the open file, which so stays locked until the last of it ends, also when this run is killed.
+function Invoke-Locked([scriptblock]$Start) {
+    $lock = Open-ChildLock
+    try { & $Start } finally { $lock.Dispose() }
 }
 
 function Install-WithWinget([string]$Name, [string]$Id, [scriptblock]$IsHere) {
@@ -188,50 +204,66 @@ function Test-VcRuntime {
     [bool]($found -and $found.PSObject.Properties['Installed'] -and $found.Installed -eq 1)
 }
 
+function Get-ScoopConfigFile {
+    $configs = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
+    Join-Path $configs 'scoop\config.json'
+}
+
+function Read-ScoopConfig {
+    $file = Get-ScoopConfigFile
+    if (-not (Test-Path -LiteralPath $file)) { return New-Object PSObject }
+    # The error of the parser is left out: it can quote the file, which may hold a token.
+    $config = try { [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { $null }
+    if ($config -isnot [Management.Automation.PSCustomObject]) { throw "Scoop's settings in $file aren't valid JSON.`nRepair that file." }
+    $config
+}
+
+function Get-RootPath($ScoopConfig) {
+    $root = $ScoopConfig.PSObject.Properties['root_path']
+    if ($root -and $root.Value -is [string]) { $root.Value }
+}
+
+function Get-DefaultScoopRoot { Resolve-Folder (Join-Path $env:USERPROFILE 'scoop') }
+
 # In the order of win-rebuild, `Setup::locate` in crates/nix-win-packages/src/scoop/mod.rs.
 function Find-ScoopRoot {
     if ($env:SCOOP) { return Resolve-Folder $env:SCOOP }
-    $configs = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
-    $file = Join-Path $configs 'scoop\config.json'
-    if (Test-Path -LiteralPath $file) {
-        # The error of the parser is left out: it can quote the file, which may hold a token.
-        $config = try { [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { $null }
-        if ($config -isnot [Management.Automation.PSCustomObject]) { throw "Scoop's settings in $file aren't valid JSON.`nRepair that file." }
-        $root = $config.PSObject.Properties['root_path']
-        if ($root -and $root.Value -is [string] -and $root.Value) { return Resolve-Folder $root.Value }
-    }
-    Resolve-Folder (Join-Path $env:USERPROFILE 'scoop')
+    $root = Get-RootPath (Read-ScoopConfig)
+    if ($root) { Resolve-Folder $root } else { Get-DefaultScoopRoot }
 }
 
-function Test-ScoopUsed([string]$Root) {
-    $apps = Join-Path $Root 'apps'
-    $others = if (Test-Path -LiteralPath $apps) { Get-ChildItem -LiteralPath $apps -Force | Where-Object Name -NE 'scoop' }
-    [bool]$others -or -not (Test-MissingOrEmpty (Join-Path $Root 'persist'))
+# Why this folder has no Scoop to use and can't get one. Nothing tells whose files are in it, so it stays as it is.
+function Get-ScoopObstacle([string]$Root) {
+    if (Test-MissingOrEmpty $Root) { return }
+    # Scoop's installer writes the shims after its downloads, in this order.
+    $missing = @('apps\scoop\current\bin\scoop.ps1', 'shims\scoop.ps1', 'shims\scoop.cmd' |
+        Where-Object { -not (Test-Path -LiteralPath (Join-Path $Root $_)) })
+    if ($missing) {
+        "$Root has files in it but no complete Scoop. Missing: $($missing -join ', ').`n" +
+            "Look for files of yours in it, also in its folder persist, where Scoop keeps the data of your apps. Then rename $Root."
+    }
+}
+
+# What Scoop's installer does last, so one that was stopped can have left it out.
+function Register-Scoop([string]$Root) {
+    Add-ToUserPath (Join-Path $Root 'shims')
+    if ($Root -eq (Get-DefaultScoopRoot)) { return }
+    foreach ($key in $UserEnvironment, $MachineEnvironment) {
+        if ((Get-Item $key).GetValue('SCOOP')) { return }
+    }
+    $config = Read-ScoopConfig
+    if (Get-RootPath $config) { return }
+    $config | Add-Member -NotePropertyName root_path -NotePropertyValue $Root -Force
+    Write-Note (Get-ScoopConfigFile) (ConvertTo-Json $config -Depth 20)
 }
 
 function Install-Scoop {
     $root = Find-ScoopRoot
-    $program = Join-Path $root 'apps\scoop\current\bin\scoop.ps1'
-    # Is there from the start of an installation to its end: the folder, and whether the installer made it.
-    $note = Join-Path $SetupFolder 'scoop-unfinished.txt'
-    $started, $made = Read-Note $note
-    $isOurs = $started -eq $root
-    # Scoop's installer makes the shim after all of its downloads.
-    $isHalf = $isOurs -and -not (Test-ScoopUsed $root) -and -not (Test-Path -LiteralPath (Join-Path $root 'shims\scoop.ps1'))
-    if ((Test-Path -LiteralPath $program) -and -not $isHalf) {
-        if ($isOurs) { Remove-Item -LiteralPath $note }
-        return Write-Step "Scoop is here already, in $root"
-    }
+    $obstacle = Get-ScoopObstacle $root
+    if ($obstacle) { throw $obstacle }
     if (-not (Test-MissingOrEmpty $root)) {
-        if (-not $isHalf) {
-            throw "$root has files in it but no working Scoop, and Scoop only installs into an empty folder.`nLook what is in it, and move it away."
-        }
-        if ($made -ne 'made') {
-            throw "The last installation of Scoop didn't finish, and $root was there before it.`nEmpty that folder."
-        }
-        $aside = "$root.unfinished-$(Get-Date -Format yyyyMMdd-HHmmss)"
-        Write-Step "The last installation of Scoop didn't finish. Moving what it left to $aside"
-        [IO.Directory]::Move($root, $aside)
+        Register-Scoop $root
+        return Write-Step "Scoop is here already, in $root"
     }
     $other = Get-Command scoop -ErrorAction Ignore | Select-Object -First 1
     if ($other) {
@@ -240,15 +272,13 @@ function Install-Scoop {
     Write-Step "Installing Scoop in $root"
     $installer = Join-Path $Staging 'scoop-installer.ps1'
     Save-Download $ScoopInstallerUrl $ScoopInstallerSha256 $installer
-    Write-Note $note $root, $(if (Test-Path -LiteralPath $root) { 'was there' } else { 'made' })
-    & (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $installer -ScoopDir $root
+    Invoke-Locked { & (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $installer -ScoopDir $root }
     $code = $LASTEXITCODE
-    if (Test-MissingOrEmpty $root) { Remove-Item -LiteralPath $note }
-    if ($code -or -not (Test-Path -LiteralPath $program)) {
-        throw "Scoop's installer failed (exit code $code). Its own message is above."
+    $obstacle = Get-ScoopObstacle $root
+    if ($code -or $obstacle -or (Test-MissingOrEmpty $root)) {
+        throw "Scoop's installer failed (exit code $code). Its own message is above.`n$obstacle".TrimEnd()
     }
-    Remove-Item -LiteralPath $note
-    Update-ProcessPath
+    Register-Scoop $root
 }
 
 function Get-Flake {
@@ -264,7 +294,7 @@ function Get-Flake {
     $null = [IO.Directory]::CreateDirectory($partial)
     try {
         # Git for Windows would change the line ends, and with them the files that the config makes.
-        & (Find-Program git) clone --config core.autocrlf=false -- $Flake $partial
+        Invoke-Locked { & (Find-Program git) clone --config core.autocrlf=false -- $Flake $partial }
         if ($LASTEXITCODE) {
             throw "Git couldn't clone the repo. Its own message is above.`nCheck the address and that you may read it."
         }
@@ -314,23 +344,34 @@ function Find-RunningWinRebuild([string]$Program) {
     $hidden[0]
 }
 
+function Find-NewerWinRebuild {
+    $program = Join-Path $ProgramFolder 'win-rebuild.exe'
+    if (-not (Test-Path -LiteralPath $program) -or (Get-Sha256 $program) -eq $WinRebuildSha256) { return }
+    $installed = Get-ProductVersion $program
+    if ($installed -and $installed -gt [version]$WinRebuildVersion) { $installed }
+}
+
+# Only the file itself says that it is newer, so a setup doesn't start it.
+function Assert-NoNewerWinRebuild {
+    $newer = Find-NewerWinRebuild
+    if ($newer) {
+        throw ("$ProgramFolder\win-rebuild.exe says it is version $newer, and this install.ps1 can only check $WinRebuildVersion.`n" +
+            "Take install.ps1 of the release v$newer, $ReleasePage.`nIf there is none, keep a copy of that file in another folder and delete it.")
+    }
+}
+
 function Install-WinRebuild {
     $program = Join-Path $ProgramFolder 'win-rebuild.exe'
-    if (Test-Path -LiteralPath $program) {
-        if ((Get-Sha256 $program) -eq $WinRebuildSha256) {
-            Add-ToUserPath $ProgramFolder
-            return Write-Step "win-rebuild $WinRebuildVersion is here already"
-        }
-        $installed = Get-ProductVersion $program
-        if ($installed -and $installed -gt [version]$WinRebuildVersion) {
-            # Only the file itself says that it is newer, so a setup doesn't start it.
-            if (-not $Update) {
-                throw ("$program says it is version $installed, and this install.ps1 can only check $WinRebuildVersion.`n" +
-                    "Take install.ps1 of the release v$installed, $ReleasePage. If there is none, delete that file.")
-            }
-            Add-ToUserPath $ProgramFolder
-            return Write-Step "win-rebuild says it is version $installed, which is newer than $WinRebuildVersion. It stays"
-        }
+    if ((Test-Path -LiteralPath $program) -and (Get-Sha256 $program) -eq $WinRebuildSha256) {
+        Add-ToUserPath $ProgramFolder
+        return Write-Step "win-rebuild $WinRebuildVersion is here already"
+    }
+    # The key setup of the user ran since the first look.
+    if (-not $Update) { Assert-NoNewerWinRebuild }
+    $newer = Find-NewerWinRebuild
+    if ($newer) {
+        Add-ToUserPath $ProgramFolder
+        return Write-Step "win-rebuild says it is version $newer, which is newer than $WinRebuildVersion. It stays"
     }
     Write-Step "Installing win-rebuild $WinRebuildVersion in $ProgramFolder"
     $new = Join-Path $Staging 'win-rebuild.exe'
@@ -420,6 +461,7 @@ function Invoke-Setup {
             Install-WinRebuild
             return Write-Step 'Done. Open a new terminal if this one does not find win-rebuild'
         }
+        Assert-NoNewerWinRebuild
         Update-ProcessPath
         Install-WithWinget 'PowerShell 7' 'Microsoft.PowerShell' { Find-Program pwsh }
         Install-WithWinget 'Git' 'Git.Git' { Find-Program git }

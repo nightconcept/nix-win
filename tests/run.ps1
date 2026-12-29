@@ -1,5 +1,5 @@
 <#
-Tests install.ps1 in Windows PowerShell and in PowerShell 7, in three parts each to save time.
+Tests install.ps1 in Windows PowerShell and in PowerShell 7, in four parts each to save time.
 Only Windows PowerShell can build the stand-ins for win-rebuild.exe, so this runs there.
 #>
 $ErrorActionPreference = 'Stop'
@@ -21,8 +21,8 @@ public static class Program {
 "@
     }
     $runs = foreach ($shell in 'powershell.exe', 'pwsh.exe') {
-        foreach ($part in 0..2) {
-            $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install.ps1`" -WinRebuilds `"$folder`" -Part $part -Parts 3"
+        foreach ($part in 0..3) {
+            $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install.ps1`" -WinRebuilds `"$folder`" -Part $part -Parts 4"
             $said = "$folder\$shell-$part"
             $run = Start-Process $shell $arguments -PassThru -NoNewWindow -RedirectStandardOutput "$said.txt" -RedirectStandardError "$said.errors.txt"
             # Without a look at its handle, the exit code is lost.
