@@ -3,7 +3,7 @@
 What nix-win has besides Home Manager's own options. An option that you don't set leaves the PC as it is.
 
 - [The system](#the-system), in the modules of `windowsSystem`
-- [The user](#the-user), in `home-manager.users.<name>`
+- [The user](#the-user), in `home-manager.users.<name>`, with [the desktop](#the-desktop)
 - [Not there yet](#not-there-yet)
 
 ## The system
@@ -172,8 +172,64 @@ Home Manager's `home.file`, `xdg.configFile`, `home.packages`, `home.sessionVari
 - nix-win knows where VS Code, Helix, Neovim and some others read their files on Windows. For a file below `.config` that it knows nothing
   of, the build says so and leaves it there.
 
+### The desktop
+
+**Startup entries.** `startup.<name>` is what starts when you sign in, by its name in the registry or one that you choose:
+
+```nix
+{
+  startup.Arke.command = "\"C:\\Tools\\arke.exe\" --background";    # an entry of your own
+  startup.Steam.enable = false;                                     # one that is there, turned off
+  startup.Updater = { enable = false; from = "hklm32"; };           # one for every user of the PC
+}
+```
+
+`from` says where the entry is in the registry: `"hkcu"` (default) is yours alone, `"hklm"` and `"hklm32"` are for every user, from
+64-bit and 32-bit programs. The last two need an administrator and can only be turned on or off. nix-win doesn't look whether
+the program of a command is there: Windows then starts nothing. If an entry that you turn off isn't there, the switch says so.
+
+**Shortcuts in the Start menu:**
+
+```nix
+startMenu.shortcuts.Arke = {
+  target = "C:/Tools/arke.exe";
+  appId = "Koimsurai.Arke.7c2e6790a9f90911";     # only for a program that gives its windows an ID
+};
+```
+
+With the `appId`, a pin of the shortcut and the program's windows share one button on the taskbar. The shortcut is made also when
+its program is missing.
+
+**Taskbar pins,** in order. The list takes the place of the pins that you have:
+
+```nix
+taskbar.pins = [
+  "308046B0AF4A39CB"                                                        # an app ID, from Get-StartApps
+  "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Arke.lnk"           # a shortcut, or an .exe
+  { target = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"; generation = 2; }
+];
+```
+
+- You can still pin and unpin by hand. An app that you unpin stays away until you raise its `generation`.
+- Windows 11 24H2 needs update KB5060829 for this, and 23H2 needs KB5060826.
+- While the program of one pin is missing, no pin changes. The switch does the rest and names that pin: install its app or take
+  the pin out of the list.
+- The pins need an administrator once.
+
+**The program that opens folders:**
+
+```nix
+shell.fileManager = "C:/Tools/arke.exe";
+```
+
+While that program is missing, folders open in what opened them before, or in File Explorer, and the switch names it.
+
+**Explorer restarts** once at the end of a switch that changes the pins. While a folder window is open it doesn't, and the switch
+says so: close every folder window and switch again. The new pins show after that.
+
+To undo any of these, take it out of the config; [Undo and repair](undo.md) says what happens to pins that you changed since. The
+details and limits are in [Architecture](architecture.md#what-it-cant-do).
+
 ## Not there yet
 
-- `startup.<name>` (startup entries), `taskbar.pins` and `shell.fileManager` (the program that opens folders) exist as
-  options, but this version of win-rebuild can't apply them: the build stops when one is set.
 - The extensions of VS Code and its relatives are read from Home Manager's options and listed, but not installed.

@@ -9,7 +9,7 @@ are loaded where they work on Windows.
 ## Status
 
 Not ready for use. A switch, `restore`, rollbacks and `install.ps1` have only run in tests so far, never on a real PC.
-Startup entries, taskbar pins and another file manager can't be set yet.
+The extensions of VS Code can't be installed yet.
 
 ## Quick start
 

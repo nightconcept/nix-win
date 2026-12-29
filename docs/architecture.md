@@ -221,10 +221,12 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   drops a pin whose link is missing: the original links, the list in `Taskband`, the mark there by which Explorer notes the
   layout that it read, and last nix-win's own links go. They are back once the list and the bytes of the original links are
   right. The mark also tells after a kill that they were back, so pins that someone changes after that are theirs.
-- **Pins that someone changed stay,** and so do those of an Explorer that read the layout while no win-rebuild ran. The ones
-  from before nix-win are then saved in a folder `replaced/…-the taskbar pins`, which the message names. It has the links, a
-  `Taskband.reg` and a text with the three lines that put them back. Only once that copy is there does the record go, so
-  `status` doesn't bring it up again.
+- **Pins that someone changed stay,** and so do those of an Explorer that read the layout while no win-rebuild ran. Whenever the
+  record of the taskbar is about to go (`Work::forget`, for a `restore`, a dropped setting and a rollback alike), the PC is compared
+  with it byte for byte: the list, and each link of `TaskBar` and `ImplicitAppShortcuts`. If anything isn't as it was, also when
+  an app only wrote a link again, the ones from before nix-win are first saved in a folder `replaced/…-the taskbar pins`, which
+  the message names. It has the links, a `Taskband.reg`, a script that puts back these and nothing else while Explorer is down,
+  and a text with the command for it. Only once that copy is there does the record go, so `status` doesn't bring it up again.
 - **Pins** come back by themselves only if Explorer never read nix-win's layout, or read it in a restart by nix-win, which
   saves the pins before and after. So the record says from the save before the layout is written until that restart that
   Explorer may read it.
@@ -265,6 +267,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   then. They stay as they are, and `restore` says so and where the earlier ones are.
 - **An app that goes between two runs** while a restart for its pin is put off: the Explorer of the next sign-in reads the
   layout without that pin. Raise the pin's `generation` once the app is back.
+- **An app that goes while the administrator's prompt is open:** its pin is missing and the switch names it; a new `generation`
+  brings it back.
 - **A pin whose app was uninstalled** later stays without a word until the list of pins changes. From then on each switch ends
   as partial, and the pins stay as they were, until it is taken out of the list. A dry run doesn't look for the apps of pins.
 - **An open folder window** puts off the restart of Explorer. nix-win closes none that it sees. One that opens in the
@@ -284,6 +288,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   off too before you drop `shell.fileManager` or run `restore`.
 - **One file manager for another whose app comes in the same switch:** if the old app goes first, folders open in nothing from
   then until the end of step 4.
+- **A kill during the cleanup of the apps,** when an app and `shell.fileManager` were dropped together and the same program opened
+  folders before nix-win too: folders open in nothing until the next switch mends it.
 - **Windows' services go on after a kill.** Ending `dism.exe` or PowerShell doesn't end what a service of Windows does for it,
   such as with a feature or a Store app. Windows may finish that after the next run has read the PC. The next run then
   shows it. The same goes for a program that a package manager started, such as winget's installer or npm's Node.

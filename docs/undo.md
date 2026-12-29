@@ -27,6 +27,16 @@ Save what you need before such a switch. The dry run names every app that goes.
 
 A setting that you or a program changed since stays as it is, and the switch names it.
 
+## The taskbar pins from before nix-win
+
+When `taskbar.pins` goes, by a switch, a rollback or `restore`, the pins from before nix-win come back. If you pinned or unpinned
+something since, or an app changed one of their shortcuts, what is there now stays. Then the pins from before are in a folder in
+`%LOCALAPPDATA%\nix-win\state\replaced` whose name ends in "the taskbar pins", and the message names it. On newer builds of Windows
+this may be so each time. To get them back:
+
+1. Close every folder window.
+2. Run the command in `How to get these pins back.txt`, which is in that folder. It restarts Explorer.
+
 ## Go back to an older generation
 
 Each new config that you switch to is a generation. `win-rebuild --list-generations` lists them,
@@ -73,7 +83,7 @@ anything. The only copies of what someone had changed and nix-win replaced are i
 | Folder | Has |
 |---|---|
 | `%LOCALAPPDATA%\nova-nix\pc\originals` | Files in your profile, which are nearly all files of Home Manager. Their names there are numbers, such as `7-2` |
-| `%LOCALAPPDATA%\nix-win\state\replaced` | Files in other places, and settings |
+| `%LOCALAPPDATA%\nix-win\state\replaced` | Files in other places, settings, and [the first taskbar pins](#the-taskbar-pins-from-before-nix-win) |
 
 1. Move what you want to keep out of both.
 2. Delete `%LOCALAPPDATA%\nix-win`, and `%LOCALAPPDATA%\nova-nix` if you don't use nova-nix yourself. Never do that before the
