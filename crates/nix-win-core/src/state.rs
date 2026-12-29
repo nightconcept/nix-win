@@ -65,7 +65,8 @@ pub struct Run {
     pub generation: u64,
     /// It went back from a later generation, or goes on with a run that did.
     pub back: bool,
-    /// The package managers did all that this generation asks.
+    /// The package managers did all that this generation asks, and what an earlier run left beside the
+    /// apps is cleaned up.
     pub apps_done: bool,
     pub apps: Option<Value>,
 }

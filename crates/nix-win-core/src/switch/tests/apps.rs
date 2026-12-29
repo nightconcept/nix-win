@@ -80,6 +80,7 @@ pub struct FakeApps {
     pub none: RefCell<BTreeSet<PathBuf>>,
     /// How often it was asked to clean up.
     pub cleaned: Cell<usize>,
+    pub cleanup_fails: Cell<bool>,
     /// What someone does with the apps right before they are applied.
     pub meanwhile: Meanwhile,
     managers: Rc<Managers>,
@@ -100,6 +101,7 @@ impl FakeApps {
             plans: RefCell::default(),
             none: RefCell::default(),
             cleaned: Cell::default(),
+            cleanup_fails: Cell::default(),
             meanwhile: Meanwhile::default(),
             managers: Rc::new(Managers {
                 cache: folder.into(),
@@ -164,6 +166,9 @@ impl Apps for FakeApps {
 
     fn clean_up(&self) -> Result<()> {
         self.cleaned.set(self.cleaned.get() + 1);
+        if self.cleanup_fails.get() {
+            anyhow::bail!("temporary Scoop cleanup failure");
+        }
         Ok(())
     }
 }
@@ -268,5 +273,55 @@ fn what_a_kill_at_the_apps_left_beside_them_is_cleaned_up_also_without_any_app()
         }
         assert_eq!(bench.apps.cleaned.get(), 1);
         assert_eq!(bench.apps.installed(), [""; 0]);
+    }
+}
+
+#[test]
+fn a_cleanup_that_is_due_is_done_by_any_next_run_until_it_works() {
+    enum Next {
+        /// Of a plan that has an app of another manager, or none at all.
+        Switch {
+            has_apps: bool,
+        },
+        Rollback,
+        Restore,
+    }
+    for next in [
+        Next::Switch { has_apps: false },
+        Next::Switch { has_apps: true },
+        Next::Rollback,
+        Next::Restore,
+    ] {
+        let bench = bench();
+        let plans = ["1", "2", "3"].map(|name| bench.plan(name, vec![]));
+        bench.with_apps(&plans[0], "none", &["git 1.0.0"]);
+        bench.switch(&plans[0]);
+        bench.with_apps(&plans[1], "none", &["git 1.0.0", "vim 1.0.0"]);
+        bench.fake.refuse_after(2, true);
+        assert!(bench.try_switch(&plans[1], Target::Config, false).is_err());
+        bench.fake.refuse_none();
+        match next {
+            Next::Switch { has_apps: true } => {
+                bench.with_apps(&plans[2], "none", &["git 1.0.0"]);
+            }
+            _ => drop(bench.apps.none.borrow_mut().insert(plans[2].path.clone())),
+        }
+        let run = || match next {
+            Next::Switch { .. } => bench.switch(&plans[2]).problems,
+            Next::Rollback => bench.rollback(&plans[0], 1).problems,
+            Next::Restore => bench.restore().problems,
+        };
+        bench.apps.cleanup_fails.set(true);
+        for times in 1..3 {
+            assert_eq!(run(), ["temporary Scoop cleanup failure"]);
+            assert_eq!(bench.apps.cleaned.get(), times);
+        }
+        bench.apps.cleanup_fails.set(false);
+        assert_eq!(run(), [""; 0]);
+        assert_eq!(bench.apps.cleaned.get(), 3);
+        if !matches!(next, Next::Restore) {
+            assert_eq!(run(), [""; 0]);
+            assert_eq!(bench.apps.cleaned.get(), 3);
+        }
     }
 }

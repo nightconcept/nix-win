@@ -930,29 +930,32 @@ impl Work<'_, '_> {
     }
 
     // Before the settings, which can need an app: a task its program, a taskbar pin its file.
+    // An earlier run is cleaned up after whatever these changes are about, and the run isn't counted as
+    // done without that, so that the next one tries it again.
     fn apps(&mut self, changes: Option<Box<dyn AppChanges>>, were_stopped: bool) -> Result<()> {
+        let is_clean = !were_stopped || self.clean_up_apps();
         if let Some(changes) = changes {
             self.last_run()?.apps = Some(changes.expected());
             self.open.save()?;
             let (record, problems) = changes.apply(self.engine.say);
             let run = self.last_run()?;
             run.apps = Some(record);
-            run.apps_done = problems.is_empty();
+            run.apps_done = is_clean && problems.is_empty();
             self.done.problems.extend(problems);
         } else {
-            if were_stopped {
-                self.clean_up_apps();
-            }
-            self.last_run()?.apps_done = true;
+            self.last_run()?.apps_done = is_clean;
         }
         self.open.save()
     }
 
-    fn clean_up_apps(&mut self) {
+    /// Tells whether nothing is left to clean up.
+    fn clean_up_apps(&mut self) -> bool {
         let done = self.engine.apps.map(|apps| apps.clean_up());
-        if let Some(Err(error)) = done {
-            self.done.problems.push(format!("{error:#}"));
-        }
+        let error = done.and_then(Result::err);
+        let is_clean = error.is_none();
+        let problem = error.map(|error| format!("{error:#}"));
+        self.done.problems.extend(problem);
+        is_clean
     }
 
     fn last_run(&mut self) -> Result<&mut Run> {
