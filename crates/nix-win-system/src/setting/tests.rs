@@ -443,6 +443,31 @@ fn a_plan_entry_becomes_a_setting_and_back() {
 }
 
 #[test]
+fn a_shortcut_goes_into_the_start_menu_that_windows_has() {
+    let usual = "C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs";
+    let path_of = |real: &str, path: String| {
+        let mut pc = FakePc::default().pc();
+        pc.folders.usual_programs = usual.into();
+        pc.folders.programs = real.into();
+        let shortcut = json!({ "path": path, "link": { "target": "C:\\x.exe" } });
+        let parts = setting("shortcut", shortcut).parts(&pc).unwrap();
+        let [Setting::Shortcut(shortcut)] = &parts[..] else {
+            panic!("{parts:?}");
+        };
+        shortcut.path.display().to_string()
+    };
+    let moved = "D:\\Menu\\Programs";
+    let link = |folder: &str| format!("{folder}\\A.lnk");
+    assert_eq!(path_of(moved, link(usual)), link(moved));
+    let spelled = usual.to_lowercase().replace('\\', "/");
+    assert_eq!(path_of(moved, format!("{spelled}/A.lnk")), link(moved));
+    assert_eq!(path_of(usual, link(usual)), link(usual));
+    for other in ["C:\\menu", &format!("{usual}\\Scoop Apps")] {
+        assert_eq!(path_of(moved, link(other)), link(other));
+    }
+}
+
+#[test]
 fn the_administrators_part_is_split_off() {
     let parts = |kind, value| -> Vec<(String, bool)> {
         let parts = setting(kind, value).parts(&FakePc::default().pc()).unwrap();

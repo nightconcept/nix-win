@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonStartup, FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_Startup,
-    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_CommonStartup, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_Programs,
+    FOLDERID_RoamingAppData, FOLDERID_Startup, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::core::GUID;
 
@@ -19,6 +19,7 @@ use crate::hibernate::{LivePower, Power};
 use crate::registry::{LiveRegistry, Registry};
 use crate::script::{LiveScripts, Scripts};
 use crate::service::{LiveServices, Services};
+use crate::shortcut::same_path;
 use crate::task::{LiveTasks, Tasks};
 use crate::tools::{Tools, administrator_environment};
 use crate::win::own_sid;
@@ -46,6 +47,11 @@ pub struct Folders {
     pub startup: PathBuf,
     /// The Startup folder of every user.
     pub common_startup: PathBuf,
+    /// `Programs` in the Start menu, where Windows has it.
+    pub programs: PathBuf,
+    /// The same folder below the profile, where it is unless someone moved it. A config can only
+    /// know this one.
+    pub usual_programs: PathBuf,
     /// `User Pinned`, with the shortcuts of the taskbar's pins.
     pub pinned: PathBuf,
     /// Where nix-win keeps the taskbar's layout file and shortcuts, and nothing else. It is no
@@ -72,6 +78,9 @@ impl Folders {
         Ok(Self {
             startup: known_folder(&FOLDERID_Startup)?,
             common_startup: known_folder(&FOLDERID_CommonStartup)?,
+            programs: known_folder(&FOLDERID_Programs)?,
+            usual_programs: known_folder(&FOLDERID_Profile)?
+                .join("AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"),
             pinned: known_folder(&FOLDERID_RoamingAppData)?
                 .join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned"),
             taskbar: known_folder(&FOLDERID_LocalAppData)?.join("nix-win\\taskbar"),
@@ -106,6 +115,15 @@ impl Pc {
 }
 
 impl Pc {
+    /// `path` as Windows has it: a file right below `Programs` in the usual Start menu is in the real
+    /// one, which the user or a policy can have moved.
+    pub(crate) fn in_the_start_menu(&self, path: &Path) -> Option<PathBuf> {
+        let (usual, real) = (&self.folders.usual_programs, &self.folders.programs);
+        let folder = path.parent()?.display().to_string();
+        let is_usual = same_path(&folder, &usual.display().to_string());
+        (is_usual && usual != real).then(|| real.join(path.file_name().unwrap_or_default()))
+    }
+
     /// Keep the files that are nix-win's own in another folder.
     pub fn keep_files_in(&mut self, folder: &Path) {
         self.folders.taskbar = folder.join("taskbar");

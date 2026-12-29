@@ -210,6 +210,8 @@ impl FakePc {
             scripts: Box::new(self.clone()),
             announcer: Box::new(self.clone()),
             folders: Folders {
+                programs: "C:\\Users\\Fake\\Programs".into(),
+                usual_programs: "C:\\Users\\Fake\\Programs".into(),
                 startup: "C:\\Users\\Fake\\Startup".into(),
                 common_startup: "C:\\ProgramData\\Startup".into(),
                 pinned: "C:\\Users\\Fake\\User Pinned".into(),

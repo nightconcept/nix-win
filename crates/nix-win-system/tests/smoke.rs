@@ -324,3 +324,11 @@ fn this_pc_already_has_what_yuki_applied() {
     }
     assert!(unreadable.is_empty(), "{unreadable:#?}");
 }
+
+#[test]
+#[ignore = "reads the folders of this PC; run it with `just smoke`"]
+fn the_start_menu_of_this_pc_is_where_it_is_unless_someone_moves_it() {
+    let folders = Pc::live().unwrap().folders;
+    assert!(folders.programs.is_dir(), "{folders:?}");
+    assert_eq!(folders.programs, folders.usual_programs);
+}
