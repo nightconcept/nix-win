@@ -15,7 +15,8 @@ in
     };
     description = ''
       Shortcuts in your Start menu, by name. Scoop makes one for each app that has it in its manifest,
-      in the folder `Scoop Apps`; these stand beside that folder.
+      in the folder `Scoop Apps`; these stand beside that folder, also when the Start menu isn't in its
+      usual place.
     '';
     type = types.attrsOf (
       types.submodule {

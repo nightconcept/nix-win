@@ -80,8 +80,8 @@ script does isn't held back either, nor are the settings of the config: files, r
 ## A switch, and what is saved when
 
 What nix-win remembers about a PC is in one folder, `%LOCALAPPDATA%\nix-win\state`: `state.json`, `plans/` with the plan
-and files of each generation, `replaced/` with a copy of what someone else changed and nix-win replaced, and `lock` and
-`turn`. `state.json` is one file, so that no two parts of it can disagree. It is written beside itself, put on the disk and moved into place.
+and files of each generation, `replaced/` with a copy of what someone else changed and nix-win replaced and of pins that
+it couldn't put back, and `lock` and `turn`. `state.json` is one file, so that no two parts of it can disagree. It is written beside itself, put on the disk and moved into place.
 
 | In `state.json` | Is |
 |---|---|
@@ -105,6 +105,9 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 3. Open the generation as unfinished. **S**
 4. Apps, which step 2 compared and listed by name: save what is expected (**S**), apply, save what was done (**S**). A problem
    with an app is kept for the end. The `lock` of the cache is held from the look at the apps to the end of this step.
+   Before an app changes, folders go back to what opened them before nix-win if the config no longer has
+   `shell.fileManager`, or has another one that is there already. After the apps they go back if their program is gone.
+   Both keep the record. **S** before and after each.
 5. Undo the user's settings that were dropped or whose place another setting takes, the last one first, except the
    taskbar. **S** before each, with its record as begun, and after it.
 6. The user's part, by `nova-nix pc switch`, which is all or nothing. Before it, note that nova-nix may hold something (**S**),
@@ -115,7 +118,8 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
    An apply first puts back the parts that the setting no longer asks for. A file that step 5 left to someone else isn't
    written, also by another setting or nova-nix, and the switch ends as partial.
 8. The administrator's step, with at most one prompt: undo what was dropped, the last one first, apply the rest, then run
-   `system.activationScripts`. **S** before it, with all of these as begun, in records made just then, and with every record
+   `system.activationScripts`. The policies of the taskbar stay out of it while their layout isn't written or a pin in it
+   is missing. **S** before it, with all of these as begun, in records made just then, and with every record
    it gives back. If it did nothing (declined or refused), the records are those from before.
 9. Undo a dropped taskbar, once its policies are gone. That restarts Explorer if the pins go back. **S** before and after.
 10. Restart Explorer if a change needs it, step 9 didn't do it already, and no folder window is open. Else the switch says why,
@@ -207,19 +211,36 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
 - **The taskbar waits** for the administrator's step: Windows would read the layout again while its policies are set.
 - **One restart of Explorer for each run.** When the undo of the pins fails, Explorer may have restarted already, so step 10
   leaves its own restart to the next switch.
-- **Pins need what they point at.** Explorer reads a layout once and leaves out what isn't there, for good. So a pin of an
-  `.exe` or a `.lnk` fails when the file is missing, and one by app ID when `shell:AppsFolder` doesn't have it 15 looks
-  later: Windows lists a new shortcut or Store app a little late. Nothing of the taskbar is written then, and the switch ends
-  as partial.
-- **After a kill while the pins go back,** the mark in `Taskband` by which Explorer notes the layout that it read tells whether
-  they are back, so it goes back right after them. Pins that someone changes after that are theirs.
-- **Pins** come back only if Explorer never read nix-win's layout, or read it in a restart by nix-win, which saves the pins
-  before and after. So the record says from the save before the layout is written until that restart that Explorer may read it.
+- **Pins need what they point at,** since Explorer leaves out what isn't there when it reads a layout. So a pin of an `.exe`
+  or a `.lnk` fails when the file is missing, a `.lnk` also when the file or folder that it starts is, and one by app ID when
+  `shell:AppsFolder` doesn't have it 15 looks later: Windows lists a new shortcut or Store app a little late. A link that
+  names no file, such as one to a Store app, passes. This is asked before the layout is written, before its policies are
+  set, and before each restart of Explorer that would make it read the layout, whatever that restart is for. The switch
+  then ends as partial and names the pin: install its app, or take it out of `taskbar.pins`.
+- **The pins go back** while Explorer is down, in an order in which an Explorer that starts after a kill loses none, since it
+  drops a pin whose link is missing: the original links, the list in `Taskband`, the mark there by which Explorer notes the
+  layout that it read, and last nix-win's own links go. They are back once the list and the bytes of the original links are
+  right. The mark also tells after a kill that they were back, so pins that someone changes after that are theirs.
+- **Pins that someone changed stay,** and so do those of an Explorer that read the layout while no win-rebuild ran. The ones
+  from before nix-win are then saved in a folder `replaced/…-the taskbar pins`, which the message names. It has the links, a
+  `Taskband.reg` and a text with the three lines that put them back. Only once that copy is there does the record go, so
+  `status` doesn't bring it up again.
+- **Pins** come back by themselves only if Explorer never read nix-win's layout, or read it in a restart by nix-win, which
+  saves the pins before and after. So the record says from the save before the layout is written until that restart that
+  Explorer may read it.
+- **A folder window that opens meanwhile:** the script that asks Explorer to exit counts the folder windows again right
+  before that, and puts the restart off if one is open.
+- **Folders always open in something.** `shell.fileManager` is several values, and Windows starts what `DelegateExecute` and
+  the command of a verb say together. Each write is in an order in which no verb leads to nothing in between: what
+  a verb is to call comes before the verb, and goes after it. A program that isn't there touches nothing. When the one in
+  use is gone, folders go back to what opened them before nix-win, and to File Explorer if that is gone too; the switch ends
+  as partial and names the program. `status`, `check` and `dry-activate` name one that isn't there. The record keeps the
+  first original, so it comes back if its program does.
 - **Apps come before settings,** since a task checks its program, a taskbar pin its file and a script its command when they are
   applied. A setting that fails for want of an app that failed is applied by the next switch. The activation scripts of the
   user and the lookup of `pwsh` get the Path as the registry has it by then, so they find a new app.
 - **App removals** happen in step 4 too: the package managers remove and install in an order of their own. A dropped setting
-  that points at a dropped app is undone only after that.
+  that points at a dropped app is undone only after that, except the program that opens folders.
 - **What a killed run left beside the apps,** such as a pause in Scoop's config, is cleaned up by the next switch, rollback or
   `restore`, whatever apps its plan has. When that fails, the run ends as partial and each next one tries again.
 - **The same plan again** continues the current generation and makes no new one.
@@ -239,10 +260,30 @@ The steps, with every save (**S**). A save that fails ends the switch at once, s
   nix-win had never written it. So the next switch writes it again and doesn't stop. The original is in the record.
 - **After a kill in the middle of a write,** a value or a file that someone else then set to just what the config asks counts as
   nix-win's. For a service that is also so for `automatic` and `automatic-delayed`, which Windows writes in two steps.
-- **Explorer read the layout while no win-rebuild ran:** at a sign-in before the restart, or after a kill during it. The earlier
-  pins aren't known then. The pins stay as they are, and `restore` says why.
-- **An open folder window** puts off the restart of Explorer. nix-win closes none. Until then new pins, and what Explorer reads
-  only at its start, don't show.
+- **Explorer read the layout while no win-rebuild ran:** at a sign-in before the restart, after a kill during it, or as soon as
+  the policies are set, which newer builds of Windows do without a restart. nix-win can't tell those pins from the user's
+  then. They stay as they are, and `restore` says so and where the earlier ones are.
+- **An app that goes between two runs** while a restart for its pin is put off: the Explorer of the next sign-in reads the
+  layout without that pin. Raise the pin's `generation` once the app is back.
+- **A pin whose app was uninstalled** later stays without a word until the list of pins changes. From then on each switch ends
+  as partial, and the pins stay as they were, until it is taken out of the list. A dry run doesn't look for the apps of pins.
+- **An open folder window** puts off the restart of Explorer. nix-win closes none that it sees. One that opens in the
+  milliseconds between the last count and Explorer's exit closes. Until the restart new pins, and what Explorer reads only
+  at its start, don't show.
+- **A file manager that is there but doesn't work** isn't noticed. To have folders open in File Explorer again, take
+  `shell.fileManager` out of the config, and run this in PowerShell (Win+X opens a terminal):
+
+  ```powershell
+  $keys = 'Folder\shell\open\command', 'Folder\shell\explore\command',
+    'CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command'
+  $keys | ForEach-Object { Remove-Item "HKCU:\Software\Classes\$_" -ErrorAction Ignore }
+  ```
+
+- **Without `shell.fileManager`** folders open in what opened them when nix-win first set it, which can be another copy of the
+  same program. Arke also registers itself at its start while "Open folders in Arke" is on in its own settings. Turn that
+  off too before you drop `shell.fileManager` or run `restore`.
+- **One file manager for another whose app comes in the same switch:** if the old app goes first, folders open in nothing from
+  then until the end of step 4.
 - **Windows' services go on after a kill.** Ending `dism.exe` or PowerShell doesn't end what a service of Windows does for it,
   such as with a feature or a Store app. Windows may finish that after the next run has read the PC. The next run then
   shows it. The same goes for a program that a package manager started, such as winget's installer or npm's Node.
@@ -318,7 +359,9 @@ older `win-rebuild` would read wrongly. Any other version is refused.
 | `editorExtension` | `editor` (`vscode`, `cursor`, ...), `profile`, `id`, `version` | nobody yet: listed as not implemented |
 
 `startMenu.shortcuts` becomes a `shortcut` right below `Programs` in the Start menu. The shortcuts that Scoop makes are in its
-folder `Scoop Apps`, and Scoop writes them again at each update, so a name with a folder in it is refused.
+folder `Scoop Apps`, and Scoop writes them again at each update, so a name with a folder in it is refused. The plan has the
+usual folder below the profile. If Windows has the Start menu elsewhere, such as with redirected folders, the shortcut goes
+there. A pin of it in `taskbar.pins` has to name that place.
 
 ## Add a kind
 
@@ -334,9 +377,9 @@ folder `Scoop Apps`, and Scoop writes them again at each update, so a name with 
    part: give it in `parts`, with `is_wanted: None` where it isn't asked for, and in `copy_parts`.
    `Record::begin_undo` matters only to a kind whose undo passes through a state that is neither the original nor what was
    applied, such as a service that is `manual` for a moment to be started. Such a kind also needs `after_lost_undo`.
-3. **Register** it: `Appliers::register` replaces the stand-in with the same kind. An applier in a crate that
-   depends on `nix-win-core` is registered in `win-rebuild`'s `main.rs`. One that wraps a crate without that
-   dependency can go in `kinds/`, registered in `Appliers::standard`.
+3. **Register** it with `Appliers::register`. An applier in a crate that depends on `nix-win-core` is registered in
+   `win-rebuild`'s `main.rs`. One that wraps a crate without that dependency can go in `kinds/`, registered in
+   `Appliers::standard`.
 
 ## Apps
 
