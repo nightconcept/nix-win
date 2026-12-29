@@ -77,25 +77,40 @@ Open Windows PowerShell as yourself, not as administrator, in the folder with th
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Flake https://example.com/me/dotfiles -HostName desk
 ```
 
+Your PC needs a normal window for this. In Windows Sandbox, and with UAC turned off, every window is an administrator's, and
+`install.ps1` doesn't run there. If Windows says that scripts are disabled although you typed the line above, a policy of your
+organization blocks them: ask who manages the PC.
+
 | Parameter | Is |
 |---|---|
-| `-Flake` | The address of the repo. Leave a login out of it: Git asks for one |
-| `-HostName` | The name below `windowsConfigurations`. Without it, the name of the computer |
-| `-Folder` | Where the repo goes. Without it, a folder with the repo's name in your profile |
+| `-Flake` | The address of the repo. One with a login, a `?` or a `#` is refused, since it can hold a secret. Git asks for a login; `git@` of an SSH address is fine |
+| `-HostName` | The name below `windowsConfigurations`. Without it, the name of the computer, in capitals or not |
+| `-Folder` | Where the repo goes. Without it, a folder with the repo's name in your profile. In quotes, write it without a backslash at its end |
 | `-KeySetup` | A PowerShell script in the repo that sets up your keys, such as `scripts\keys.ps1`. It runs once, before win-rebuild, with the `gpg` that comes with Git |
 | `-Update` | Only installs or updates win-rebuild |
 
 It does these steps, and skips each one that is done:
 
 1. PowerShell 7, Git and the Visual C++ runtime, with winget. Windows may ask for permission for each.
-2. Scoop, with its own installer at a fixed version and hash. That installer gets the newest Scoop.
+2. Scoop, with its own installer at a fixed version and hash. That installer clones the newest Scoop and its `main` bucket
+   from GitHub, and nothing checks a hash of those. Scoop goes to the folder in the variable `SCOOP`, else to `root_path`
+   in Scoop's `config.json`, else to `scoop` in your profile.
 3. The clone of your repo, with the line ends as they are in the repo.
 4. Your key setup, if you named one.
 5. `win-rebuild.exe` in `%LOCALAPPDATA%\Programs\nix-win`, which it adds to your Path.
-6. The list of what a switch would change. It asks, and switches only when you type `yes`.
+6. The list of what a switch would change. It asks, and switches only when you type `yes` or `y`.
 
-When it stops, it says at which step and why. Fix that and run the same command again. If Scoop's installation was
-stopped halfway, the next run moves what it left to `scoop.unfinished-<time>` beside it, which you can delete.
+winget gives the newest version of the programs in step 1 and checks them against its own catalogue.
+
+When it stops, it says at which step and why. Fix that and run the same command again. Only one `install.ps1` runs at a time.
+What a stop can leave:
+
+- **Half a Scoop.** The next run moves it to `scoop.unfinished-<time>` beside it, if the last run made that folder and it has no
+  app and no saved data in it. Otherwise it stops and names the folder. Before you delete any Scoop folder, look into its
+  `persist` folder: Scoop keeps the settings and data of your apps there.
+- **Half a clone,** in `<folder>.nix-win-partial-<letters>`, only when the run was killed. You can delete it.
+- **A newer win-rebuild than this `install.ps1` knows.** The setup doesn't start it, since only the file itself says what it is. Take
+  the `install.ps1` of that release.
 
 ## 3. Change something
 
@@ -123,7 +138,7 @@ needs it and no folder window is open.
 | `win-rebuild --list-generations` | Lists the generations |
 | `win-rebuild --rollback` | Goes back one generation |
 | `win-rebuild --switch-generation 3` | Goes to generation 3 |
-| `win-rebuild restore` | Puts back everything that nix-win set. Apps stay |
+| `win-rebuild restore` | Puts back what nix-win set, [as far as that is possible](undo.md#what-cant-be-put-back). Apps stay |
 
 `build`, `check`, `dry-activate`, `switch` and `update-versions` take `--flake`, and `--show-trace` to see every step that
 led to an evaluation error.
@@ -146,6 +161,6 @@ the switch names the app at the end.
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Update
 ```
 
-If win-rebuild is running, this stops and changes nothing: wait until it is done. It never puts an older version in place of
-a newer one. Update the `nix-win` input of your flake at the same time, since the two have to understand each other's plan.
-win-rebuild says so when they don't.
+If win-rebuild is running, this stops and changes nothing: wait until it is done. A win-rebuild that says it is newer than this
+release stays; `install.ps1` can't check that one's hash. Update the `nix-win` input of your flake at the same time, since the two have to understand each other's
+plan. win-rebuild says so when they don't.

@@ -4,7 +4,7 @@ nix-win uses the names and the behaviour of nix-darwin and Home Manager where Wi
 
 | Upstream | nix-win |
 |---|---|
-| Files are links to the Nix store | Files are copies. There is no store. You can edit one, but the next switch then stops and asks |
+| Files are links to the Nix store | Files are copies. There is no store. You can edit one, but the next switch then stops and names it |
 | A file in the way stops the switch, or is renamed with `-b` | It is replaced, and what was there is kept |
 | `home.packages` installs from nixpkgs | It installs the Scoop app of that name, at the version of the locked bucket and not nixpkgs' version. nixpkgs only gives the name. A package that nix-win knows no app for stops the build, which says what to set |
 | Files can be built | Nothing is built. Text, TOML, JSON and plain files work. A file that needs a build stops the build and is named |
@@ -12,8 +12,8 @@ nix-win uses the names and the behaviour of nix-darwin and Home Manager where Wi
 | `systemd.user`, `launchd` | They stop the build when you set one |
 | Homebrew installs the newest version | Every version is locked, in `flake.lock` or your versions file |
 | `system.defaults` keeps a value that you drop | It goes back to what it was before nix-win |
-| Homebrew's `zap` | The same for Scoop, but a rollback always keeps the data, and `scoop.keepData` protects an app |
-| Rolling back leaves Homebrew's apps alone | A rollback also brings the apps back to the older generation |
+| Homebrew's `zap` | The same for Scoop, and `scoop.keepData` protects an app. A rollback never zaps, but what a zap deleted doesn't come back, and a winget or Windows uninstaller may delete data by itself |
+| Rolling back leaves Homebrew's apps alone | A rollback also brings the apps back to the older generation, except Store apps that `windows.removeApps` removed |
 | `darwin-rebuild` writes `flake.lock` | `win-rebuild` never does, so you need Nix on another machine |
 | Several users in `home-manager.users` | One: the user who runs win-rebuild |
 | Activation scripts are Bash | They are PowerShell |

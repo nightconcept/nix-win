@@ -68,6 +68,8 @@ The other types for `{ type; value; }` are `expandString` and `qword`.
 }
 ```
 
+- **`windows.removeApps` can't be undone.** It uninstalls the Store app, with its data, and Windows no longer installs it for new users.
+  A rollback, `restore` or taking the name out again doesn't bring it back: get the app from the Store.
 - A service that the PC doesn't have is left out.
 - A task runs as you. It can also have `workingDirectory`, `description`, and `runLevel = "highest"` to run as administrator
   without a prompt. The other triggers are `{ type = "logon"; }`, `{ type = "weekly"; at = "18:00"; days = [ "monday" ]; }` and
