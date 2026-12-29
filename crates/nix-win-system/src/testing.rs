@@ -56,6 +56,8 @@ pub struct World {
     /// The services of which Windows tells only an administrator whether they run.
     pub hidden_services: BTreeSet<String>,
     pub shell: Shell,
+    /// The IDs of apps that Windows doesn't know until Explorer was waited for so many more times.
+    pub unknown_apps: BTreeMap<String, usize>,
     /// The scripts that ran.
     pub scripts: Vec<String>,
 }
@@ -601,7 +603,15 @@ impl Explorer for FakePc {
         self.called("start")
     }
 
-    fn wait(&self) {}
+    fn wait(&self) {
+        let mut world = self.world();
+        world.unknown_apps.values_mut().for_each(|left| *left -= 1);
+        world.unknown_apps.retain(|_, left| *left > 0);
+    }
+
+    fn has_app(&self, id: &str) -> Result<bool> {
+        Ok(!self.world().unknown_apps.contains_key(id))
+    }
 }
 
 impl Announcer for FakePc {

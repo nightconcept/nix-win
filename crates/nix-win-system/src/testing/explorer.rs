@@ -139,6 +139,10 @@ impl Explorer for Pinning {
         self.fake.shell()
     }
 
+    fn has_app(&self, id: &str) -> Result<bool> {
+        self.fake.has_app(id)
+    }
+
     fn exit(&self, process: u32) -> Result<()> {
         if *self.fault.lock().unwrap() == Some(Fault::ExitFails) {
             bail!("Explorer didn't exit");
@@ -163,6 +167,7 @@ impl Explorer for Pinning {
     }
 
     fn wait(&self) {
+        self.fake.wait();
         let mut now = self.now.lock().unwrap();
         let Some((fault, waits)) = &mut now.trouble else {
             return;

@@ -988,8 +988,14 @@ impl Work<'_, '_> {
         if (wanted.by_nova_nix > 0 || self.open.state.nova_nix) && !self.user_part(wanted)? {
             return Ok(false);
         }
-        for want in &wanted.settings {
-            if !want.setting.needs_admin() && !is_script(&want.setting) {
+        // The taskbar last: a pin can need a shortcut.
+        for taskbar in [false, true] {
+            let user = wanted.settings.iter().filter(|want| {
+                !want.setting.needs_admin()
+                    && !is_script(&want.setting)
+                    && is_taskbar(&want.setting) == taskbar
+            });
+            for want in user {
                 self.apply(want, leaving)?;
             }
         }

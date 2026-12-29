@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+use windows::core::HSTRING;
 
 use crate::Pc;
 use crate::tools::Tools;
+use crate::win::Com;
 
 /// The taskbar's Explorer and the folder windows that are open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -23,6 +26,9 @@ pub trait Explorer: Send + Sync {
     fn start(&self) -> Result<()>;
     /// Wait a moment for a new Explorer to pin what the layout names.
     fn wait(&self);
+    /// Whether Windows knows an app by this AppUserModelID, as `Get-StartApps` lists them. It learns
+    /// of a new one a moment after its shortcut in the Start menu.
+    fn has_app(&self, id: &str) -> Result<bool>;
 }
 
 /// Whether Explorer was restarted.
@@ -67,6 +73,14 @@ pub(crate) fn restart_around(pc: &Pc, work: impl FnOnce() -> Result<()>) -> Resu
     Ok(Restart::Done)
 }
 
+fn is_in_apps_folder(id: &str) -> Result<bool> {
+    let _com = Com::start()?;
+    let path = HSTRING::from(format!("shell:AppsFolder\\{id}"));
+    // SAFETY: COM is ready, which `_com` holds, and `path` outlives the call.
+    let found = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&path, None) };
+    Ok(found.is_ok())
+}
+
 /// For a try that is to leave Explorer alone.
 pub struct NoExplorer;
 
@@ -84,6 +98,10 @@ impl Explorer for NoExplorer {
     }
 
     fn wait(&self) {}
+
+    fn has_app(&self, id: &str) -> Result<bool> {
+        is_in_apps_folder(id)
+    }
 }
 
 /// The Explorer of this session.
@@ -115,6 +133,10 @@ impl Explorer for LiveExplorer {
 
     fn wait(&self) {
         std::thread::sleep(Duration::from_secs(1));
+    }
+
+    fn has_app(&self, id: &str) -> Result<bool> {
+        is_in_apps_folder(id)
     }
 }
 
@@ -217,6 +239,14 @@ mod tests {
         let fake = fake(7, 0);
         assert_eq!(restart_explorer(&fake.pc()).unwrap().pending(), None);
         assert_eq!(fake.calls(), ["exit", "start"]);
+    }
+
+    #[test]
+    #[ignore = "asks the Start menu of this PC; run it with `just smoke`"]
+    fn an_app_is_found_by_its_id() {
+        let explorer = LiveExplorer::default();
+        assert!(explorer.has_app("Microsoft.Windows.Explorer").unwrap());
+        assert!(!explorer.has_app("nix-win-test.None").unwrap());
     }
 
     #[test]

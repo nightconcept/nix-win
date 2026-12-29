@@ -1457,3 +1457,45 @@ fn a_pin_that_the_user_adds_after_a_killed_restore_is_there_after_the_next() {
     }
     assert!(kills > 4);
 }
+
+#[test]
+fn a_pin_comes_after_the_shortcut_and_the_app_that_it_points_at() {
+    let bench = with_a_taskbar();
+    let own = "C:\\menu\\Tool.lnk";
+    let link = json!({ "target": "C:\\tool.exe", "appId": "Tool.1" });
+    let settings = || {
+        vec![
+            pinned(&[own, "C:\\tool.exe"]),
+            setting("fileManager", json!({ "program": "C:\\tool.exe" })),
+            setting("startup", json!({ "name": "T", "command": "C:\\tool.exe" })),
+            setting("shortcut", json!({ "path": own, "link": link })),
+        ]
+    };
+    let plan = bench.plan("1", settings());
+    let missing = bench.switch(&plan);
+    assert_eq!(missing.problems.len(), 2, "{missing:?}");
+    assert!(
+        missing
+            .problems
+            .iter()
+            .all(|why| why.contains("isn't there"))
+    );
+
+    let not_there = pinned(&["C:\\menu\\gone.lnk"]);
+    let missing = bench.switch(&bench.plan("2", vec![not_there]));
+    assert!(missing.problems[0].contains("isn't there"), "{missing:?}");
+
+    // A first switch, where the app comes in the same run.
+    let bench = with_a_taskbar();
+    let fake = bench.fake.of_windows();
+    bench.meanwhile.at(Moment::Apps, move || {
+        let pc = fake.pc();
+        pc.files.write("C:\\tool.exe".as_ref(), b"").unwrap();
+    });
+    let plan = bench.plan("1", settings());
+    bench.with_apps(&plan, "none", &["tool 1.0.0"]);
+    let done = bench.switch(&plan);
+    assert_eq!((done.problems, done.waits), (vec![], vec![]));
+    assert_eq!(bench.starts(), 1);
+    assert_eq!(pins_of(&bench.fake.pc())[0], own);
+}

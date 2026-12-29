@@ -588,6 +588,25 @@ impl Taskbar {
     }
 }
 
+// Explorer reads a layout once, and leaves out what isn't there then.
+fn check_is_here(pc: &Pc, target: &str) -> Result<()> {
+    const LONGEST: usize = 15;
+    if is_path(target, ".lnk") {
+        let link = expand(target)?;
+        if !pc.files.is_file(Path::new(&link))? {
+            bail!("the taskbar pin {link} isn't there");
+        }
+        return Ok(());
+    }
+    for _ in 0..LONGEST {
+        if pc.explorer.has_app(target)? {
+            return Ok(());
+        }
+        pc.explorer.wait();
+    }
+    bail!("the taskbar pin {target} isn't there: Get-StartApps lists no app with this ID")
+}
+
 fn has_mark(layout: &Contents) -> bool {
     let mark = MARK.as_bytes();
     layout.0.windows(mark.len()).any(|part| part == mark)
@@ -845,6 +864,7 @@ impl Kind for Taskbar {
         let mut wanted = Vec::new();
         for Pin { target, .. } in &self.pins {
             let Some(link) = link_for(target) else {
+                check_is_here(pc, target)?;
                 continue;
             };
             let program = saved_form(&expand(target)?);
@@ -1191,6 +1211,10 @@ mod tests {
         }
 
         fn wait(&self) {}
+
+        fn has_app(&self, _: &str) -> Result<bool> {
+            Ok(true)
+        }
     }
 
     #[test]
@@ -1242,6 +1266,23 @@ mod tests {
         let fake = FakePc::default();
         assert!(taskbar(&["C:\\gone.exe"]).apply_once(&fake.pc()).is_err());
         assert_eq!(*fake.world(), Default::default());
+    }
+
+    #[test]
+    fn a_pin_waits_for_its_app_and_is_refused_without_it() {
+        for (waits, comes) in [(3, true), (1000, false)] {
+            let fake = FakePc::default();
+            fake.world().unknown_apps.insert("App.1".into(), waits);
+            let done = taskbar(&["MSEdge", "App.1"]).apply_once(&fake.pc());
+            assert_eq!(done.is_ok(), comes, "{done:?}");
+            assert_eq!(fake.world().files.is_empty(), !comes);
+        }
+        let done = taskbar(&["C:\\menu\\gone.lnk"]).apply_once(&FakePc::default().pc());
+        assert!(
+            done.unwrap_err()
+                .to_string()
+                .contains("gone.lnk isn't there")
+        );
     }
 
     fn on_taskbar_with(pins: &[&str], pc: &Pc) {
