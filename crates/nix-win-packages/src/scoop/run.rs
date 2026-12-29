@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::compare::list;
 use super::config::{Paused, TokenConfig, recover};
-use super::read::Record;
+use super::read::{NeedsNow, Record};
 use super::{Download, Installed, Manifest, Plan, Scoop, app_key, cache, is_nightly};
 use crate::run::{check, run};
 use crate::{Action, Change, Manager, Output, Report};
@@ -288,19 +288,18 @@ impl Scoop<'_> {
             if key == app {
                 continue;
             }
-            let folder = self.setup.app_dir(&other);
             let seen = plan.observed.installed(&other);
-            // An update that stopped half way leaves no `current`.
-            let version = seen.and_then(|seen| seen.version.as_deref());
-            let manifest = Manifest::installed(&folder.join("current"))
-                .or_else(|| Manifest::installed(&folder.join(version?)));
-            let depends = match manifest {
-                Some(manifest) => manifest.depends,
-                // What the plan would install needs nothing that the plan removes.
-                None if seen.is_some_and(Installed::never_came) || installs(&key) => continue,
-                None => {
-                    bail!("it stays with its data, because it is unknown what {other} needs now")
+            let depends = match self.needs_now(&other, seen) {
+                NeedsNow::Known(depends) => depends,
+                NeedsNow::NotInstalled
+                    if seen.is_some_and(Installed::never_came) || installs(&key) =>
+                {
+                    continue;
                 }
+                _ => bail!(
+                    "it stays with its data, because it is unknown what {other} needs now: its \
+                     installed manifest can't be read; uninstall {other} or install it again"
+                ),
             };
             for need in &depends {
                 match app_key(need) {
@@ -973,6 +972,101 @@ mod tests {
                 assert!(line.starts_with(&format!("scoop: {name}: ")), "{line}");
             }
             assert!(told[0].contains(app), "{told:?}");
+        }
+    }
+
+    /// `other` is as the plan saw it, and then its files change. An old version of it, which needs nothing, is
+    /// there throughout.
+    #[test]
+    fn what_an_app_needs_is_read_from_the_installation_that_is_there_now() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Seen {
+            Whole,
+            /// An update stopped half way.
+            Broken,
+            /// An install stopped half way.
+            Failed,
+            /// The plan installs it, which fails.
+            Missing,
+        }
+        use Seen::*;
+        let damaged = ("current/scoop-manifest.json", "{");
+        let own = ("current/manifest.json", r#"{"version":"1"}"#);
+        let some = ("current/app.exe", "");
+        let record = ("current/scoop-install.json", "{}");
+        for (seen, now, goes) in [
+            (Whole, &[damaged, record][..], false),
+            // A file of the app itself that has the name from an older Scoop.
+            (Whole, &[damaged, own, record], false),
+            (Whole, &[record], false),
+            (Whole, &[some], false),
+            (Whole, &[], true),
+            (Broken, &[some], true),
+            (Broken, &[], true),
+            (Broken, &[some, damaged], false),
+            (Failed, &[some], true),
+            (Failed, &[], true),
+            (Failed, &[some, damaged, record], false),
+            (Missing, &[damaged, record], false),
+            (Missing, &[some], false),
+            (Missing, &[], true),
+        ] {
+            let mut world = World::new();
+            world.bucket("main", REV);
+            world.offer("main", "app", &[]);
+            world.declare("main", "app");
+            world.install("main", "app", "2.0", Some(&[]));
+            world.install("main", "extra", "1.0", Some(&[]));
+            if seen == Missing {
+                world.offer("main", "other", &[]);
+                world.declare("main", "other");
+            } else {
+                // From a bucket that isn't declared, so the plan leaves it.
+                world.install("theirs", "other", "2.0", Some(&[]));
+                let other = world.observed.apps.last_mut().unwrap();
+                (other.broken, other.failed) = (seen == Broken, seen == Failed);
+                other.held = true;
+                if seen == Failed {
+                    (other.version, other.depends) = (None, None);
+                }
+            }
+            let plan = world.plan();
+            assert!(plan.changes.iter().any(|c| c.action == Action::Purge));
+            let folder = world.path("scoop/apps/other");
+            let _ = std::fs::remove_dir_all(&folder);
+            let put = {
+                let now = now.to_vec();
+                move || {
+                    for (file, text) in
+                        [&[("2.0/manifest.json", r#"{"version":"2.0"}"#)], &now[..]].concat()
+                    {
+                        let file = folder.join(file);
+                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        std::fs::write(file, text).unwrap();
+                    }
+                }
+            };
+            if seen != Missing {
+                put();
+            }
+            let works = world.runner();
+            let runner = &Fake::new(move |cmd| match asked(cmd) {
+                ("install", "main/other") => {
+                    put();
+                    ok("ERROR broken script")
+                }
+                _ => crate::Runner::run(&works, cmd).unwrap(),
+            });
+            let setup = world.setup();
+            let report = Scoop { runner, setup }.apply(&plan, &|_| {});
+            let told = lines(&report).join("\n");
+            assert_eq!(
+                world.version("extra").is_none(),
+                goes,
+                "{seen:?} {now:?}: {told}"
+            );
+            let why = "extra: it stays with its data, because it is unknown what other needs now";
+            assert_eq!(told.contains(why), !goes, "{seen:?} {now:?}: {told}");
         }
     }
 

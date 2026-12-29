@@ -82,6 +82,14 @@ fn running_in(apps: &Path, programs: &str) -> BTreeMap<String, BTreeSet<String>>
     running
 }
 
+/// What Scoop writes when an install has ended, under the names of now and of older versions.
+const WRITTEN_LAST: [&str; 4] = [
+    "scoop-manifest.json",
+    "manifest.json",
+    "scoop-install.json",
+    "install.json",
+];
+
 /// What Scoop writes last into an installed version. An unfinished install has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Record {
@@ -144,7 +152,47 @@ impl Record {
     }
 }
 
+/// What an app on the disk needs.
+pub(super) enum NeedsNow {
+    Known(Vec<String>),
+    /// No install of it ever ended.
+    NotInstalled,
+    Unknown,
+}
+
 impl Scoop<'_> {
+    /// Read what an app needs, which is what its linked version says. An older version counts only when no
+    /// other was installed over it: nothing is linked, or `seen` was unfinished already and still is.
+    pub(super) fn needs_now(&self, app: &str, seen: Option<&Installed>) -> NeedsNow {
+        let folder = self.setup.app_dir(app);
+        let current = folder.join("current");
+        let known = |manifest: Manifest| NeedsNow::Known(manifest.depends);
+        if let Some(manifest) = Manifest::installed(&current) {
+            return known(manifest);
+        }
+        // A link that leads nowhere is there.
+        let is_absent = |path: &Path| {
+            let found = path.symlink_metadata();
+            found.is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        };
+        let is_unfinished = || {
+            seen.is_some_and(|seen| seen.failed || seen.broken)
+                && WRITTEN_LAST
+                    .iter()
+                    .all(|file| is_absent(&current.join(file)))
+        };
+        if !is_absent(&current) && !is_unfinished() {
+            return NeedsNow::Unknown;
+        }
+        match seen.and_then(|seen| seen.version.as_deref()) {
+            None => NeedsNow::NotInstalled,
+            Some(version) => Some(version)
+                .filter(|version| valid_name(version))
+                .and_then(|version| Manifest::installed(&folder.join(version)))
+                .map_or(NeedsNow::Unknown, known),
+        }
+    }
+
     /// Look at the installed apps, the buckets and the running programs. Changes nothing outside
     /// [`Setup::scratch`](super::Setup::scratch).
     ///
@@ -178,9 +226,12 @@ impl Scoop<'_> {
             let record = Record::of_app(&folder);
             app.held |= record == Record::Present { held: true };
             app.unreadable = record == Record::Unreadable;
-            app.depends = self.installed_depends(app);
             app.broken =
                 !app.failed && Record::of_version(&folder.join("current")) == Record::Missing;
+            app.depends = match self.needs_now(&app.name, Some(app)) {
+                NeedsNow::Known(depends) => Some(depends),
+                NeedsNow::NotInstalled | NeedsNow::Unknown => None,
+            };
         }
         let listed = apps.iter().filter(|app| !app.global);
         let listed: BTreeSet<_> = listed.map(|app| &app.name).chain(&unlisted).collect();
@@ -227,12 +278,6 @@ impl Scoop<'_> {
             Ok(names)
         };
         list().with_context(|| format!("scoop: couldn't list {}", folder.display()))
-    }
-
-    fn installed_depends(&self, app: &Installed) -> Option<Vec<String>> {
-        let version = app.version.as_deref().filter(|v| valid_name(v));
-        let folder = self.setup.app_dir(&app.name);
-        Some(Manifest::installed(&folder.join(version.unwrap_or("current")))?.depends)
     }
 
     pub(super) fn running(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {

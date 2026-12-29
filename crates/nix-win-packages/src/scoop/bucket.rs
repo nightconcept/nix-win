@@ -1,6 +1,7 @@
 //! A bucket's git checkout: what it holds, and moving it to the locked commit.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -274,8 +275,13 @@ fn next_object(output: &[u8]) -> Option<(&[u8], &[u8])> {
 impl Manifest {
     /// The one Scoop keeps in the folder of an installed version.
     pub(super) fn installed(folder: &Path) -> Option<Self> {
-        let read = |file| std::fs::read(folder.join(file)).ok();
-        Self::parse(&read("scoop-manifest.json").or_else(|| read("manifest.json"))?)
+        let read = |file| std::fs::read(folder.join(file));
+        // The other name is from an older Scoop, or a file of the app itself.
+        let bytes = match read("scoop-manifest.json") {
+            Err(error) if error.kind() == ErrorKind::NotFound => read("manifest.json"),
+            found => found,
+        };
+        Self::parse(&bytes.ok()?)
     }
 
     pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
