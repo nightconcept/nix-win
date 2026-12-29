@@ -272,6 +272,9 @@ pub struct AppRecord {
     /// the name alone doesn't tell which copy is nix-win's.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     npm_folders: BTreeMap<String, String>,
+    /// The root folder of the Scoop in which an app came or went. A PC can have more than one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    scoop_roots: BTreeMap<String, String>,
 }
 
 /// The same for every way to write one app.
@@ -287,7 +290,8 @@ fn key(manager: Manager, name: &str) -> String {
 pub struct Since {
     /// Not on the PC before, and nix-win put them there last.
     pub ours: Vec<String>,
-    /// The global folders of npm that have those of `ours`. One without a folder isn't in here.
+    /// The global folders of npm, or the roots of Scoop, that have those of `ours`. One without a folder
+    /// isn't in here.
     pub folders: BTreeMap<String, BTreeSet<String>>,
     /// To be left, each with the reason, since it isn't certain that nix-win put them there.
     pub left: BTreeMap<String, String>,
@@ -300,7 +304,7 @@ struct Seen<'a> {
     name: &'a String,
     first: Fate,
     last: Fate,
-    /// The last of each global folder of npm. Without a folder for any other manager.
+    /// The last of each global folder of npm and each root of Scoop. Without a folder for winget.
     copies: BTreeMap<Option<&'a str>, Fate>,
 }
 
@@ -332,16 +336,28 @@ impl AppRecord {
         if let Some(apps) = self.apps.get_mut(&manager) {
             apps.retain(|other, _| key(manager, other) != key(manager, name));
         }
-        if manager == Manager::Npm {
-            self.npm_folders.remove(name);
+        if let Some(folders) = self.folders_of(manager) {
+            folders.retain(|other, _| key(manager, other) != key(manager, name));
         }
     }
 
-    /// Say which global folder of npm this record is about.
-    pub fn note_npm_folder(&mut self, folder: &str) {
-        let packages = self.apps.get(&Manager::Npm).into_iter().flatten();
-        let folders = packages.map(|(name, _)| (name.clone(), folder.into()));
-        self.npm_folders = folders.collect();
+    fn folders_of(&mut self, manager: Manager) -> Option<&mut BTreeMap<String, String>> {
+        match manager {
+            Manager::Npm => Some(&mut self.npm_folders),
+            Manager::Scoop => Some(&mut self.scoop_roots),
+            Manager::Winget => None,
+        }
+    }
+
+    /// Say which global folder of npm, or which root of Scoop, this record is about.
+    pub fn note_folder(&mut self, manager: Manager, folder: &str) {
+        let apps = self.apps.get(&manager).into_iter().flatten();
+        let noted = apps
+            .map(|(name, _)| (name.clone(), folder.into()))
+            .collect();
+        if let Some(folders) = self.folders_of(manager) {
+            *folders = noted;
+        }
     }
 
     /// What is declared of a manager that can only be read during `apply`.
@@ -450,6 +466,7 @@ impl AppRecord {
             }
         }
         self.npm_folders.extend(other.npm_folders);
+        self.scoop_roots.extend(other.scoop_roots);
     }
 
     /// Whose the apps of `manager` are, by `records` in the order they were made.
@@ -473,9 +490,11 @@ impl AppRecord {
                     fate => *fate,
                 };
                 let folder = match manager {
-                    Manager::Npm => record.npm_folders.get(name).map(String::as_str),
-                    _ => None,
+                    Manager::Npm => record.npm_folders.get(name),
+                    Manager::Scoop => record.scoop_roots.get(name),
+                    Manager::Winget => None,
                 };
+                let folder = folder.map(String::as_str);
                 match all.entry(key(manager, name)) {
                     // It was there before all this.
                     Entry::Vacant(_) if fate == Fate::Moved => {}
@@ -674,7 +693,7 @@ mod tests {
                 record.set(Manager::Npm, name, *fate);
             }
             if !folder.is_empty() {
-                record.note_npm_folder(folder);
+                record.note_folder(Manager::Npm, folder);
             }
             record
         };

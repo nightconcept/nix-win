@@ -17,6 +17,8 @@ pub struct Wanted {
     pub(super) private_hosts: Vec<PrivateHost>,
     /// The global folders of npm in which nix-win installed what a rollback removes.
     pub(super) npm_folders: BTreeMap<String, BTreeSet<String>>,
+    /// The same for Scoop, by its root.
+    pub(super) scoop_roots: BTreeMap<String, BTreeSet<String>>,
     /// What a rollback can't bring back, since the older generation doesn't declare it.
     pub(super) gone: Vec<(Manager, String)>,
 }
@@ -339,6 +341,7 @@ impl Wanted {
             let desired = self.scoop.get_or_insert_default();
             desired.cleanup = scoop::Cleanup::None;
             (desired.retired, desired.left) = (since.ours, since.left);
+            self.scoop_roots = since.folders;
         }
         let packages = self.winget.iter().flat_map(|desired| &desired.packages);
         let since = undeclared(Manager::Winget, packages.map(|p| p.id.as_str()).collect());

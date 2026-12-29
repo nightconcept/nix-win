@@ -551,9 +551,17 @@ impl Pc {
     }
 
     /// The same record, of an npm with this global folder.
-    fn npm_in(&self, folder: &str, mut record: AppRecord) -> AppRecord {
+    fn npm_in(&self, folder: &str, record: AppRecord) -> AppRecord {
         let folder = self.with(|packages| packages.known_again(&self.path(folder)));
-        record.note_npm_folder(&folder);
+        let mut record = self.scoop_here(record);
+        record.note_folder(Manager::Npm, &folder);
+        record
+    }
+
+    /// The same record, of the Scoop in use.
+    fn scoop_here(&self, mut record: AppRecord) -> AppRecord {
+        let root = self.with(|packages| packages.known_root()).unwrap();
+        record.note_folder(Manager::Scoop, &root);
         record
     }
 
@@ -910,6 +918,58 @@ fn a_rollback_removes_only_what_nix_win_installed_since() {
 }
 
 #[test]
+fn a_rollback_removes_only_from_the_scoop_of_the_record() {
+    let mut pc = Pc::new(&[("one", "2.0"), ("Two", "1.0")]);
+    let since = added(&[("scoop", "one"), ("scoop", "Two")]);
+    let known = [pc.scoop_here(since.clone())];
+    let changes = pc.compare(&[], Goal::Rollback { since: &known });
+    assert_eq!(
+        changes.lines(),
+        ["scoop: uninstall one", "scoop: uninstall Two"]
+    );
+    let told = pc.compare(&[], Goal::Rollback { since: &[since] }).lines();
+    let why = "it is unknown in which Scoop nix-win installed it";
+    let leave = ["one", "Two"].map(|app| format!("scoop: leave {app}: {why}"));
+    assert_eq!(told, leave);
+
+    // The same apps by hand in another Scoop, which is used from now on.
+    for (app, version) in pc.installed.clone() {
+        for file in ["install.json", "manifest.json"] {
+            let text =
+                std::fs::read_to_string(pc.path(&format!("scoop/apps/{app}/current/{file}")));
+            pc.write(&format!("other/apps/{app}/current/{file}"), &text.unwrap());
+            assert!(!version.is_empty());
+        }
+    }
+    pc.write("other/apps/scoop/current/bin/scoop.ps1", "");
+    pc.vars = vec![("SCOOP", pc.path("other"))];
+    let (_, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+    assert!(
+        failed[0].message.contains("Scoop isn't in the folder"),
+        "{failed:?}"
+    );
+    assert!(!pc.ran.borrow().concat().contains("'uninstall'"));
+    let lines = |pc: &Pc| pc.compare(&[], Goal::Rollback { since: &known }).lines();
+    let told = lines(&pc);
+    assert_eq!(told.len(), 2, "{told:?}");
+    for (line, app) in told.iter().zip(["one", "Two"]) {
+        let start = format!("scoop: leave {app}: nix-win installed it in ");
+        assert!(line.starts_with(&start), "{line}");
+        assert!(line.ends_with("scoop, and not here"), "{line}");
+    }
+
+    // They are named also when the other one doesn't have them, as long as they are there.
+    pc.installed.clear();
+    std::fs::remove_dir_all(pc.path("other/apps/one")).unwrap();
+    std::fs::remove_dir_all(pc.path("other/apps/Two")).unwrap();
+    std::fs::remove_dir_all(pc.path("scoop/apps/one")).unwrap();
+    let told = lines(&pc);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("scoop: leave Two: nix-win installed it in "));
+    assert!(told[0].ends_with("isn't the Scoop in use now"), "{told:?}");
+}
+
+#[test]
 fn an_app_that_a_killed_run_may_have_installed_stays_and_is_named() {
     let mut before = Pc::new(&[]).with_npm();
     before.winget = vec!["A.Other"];
@@ -1217,7 +1277,7 @@ fn a_rollback_does_not_take_a_package_of_another_node_for_the_one_it_installed()
             assert_eq!(pc.packages_of("nodejs24"), ["t3 1.0.0", "npm 12.0.0"]);
             use_node(&mut pc, "nodejs");
             if keeps.len() == 1 {
-                since.push(added(&[("scoop", "nodejs24")]));
+                since.push(pc.scoop_here(added(&[("scoop", "nodejs24")])));
                 if !is_there_before {
                     // The Node goes with it, and nothing else is told of it.
                     let goal = Goal::Rollback { since: &since };
@@ -1311,7 +1371,7 @@ fn a_package_that_nix_win_installed_in_two_nodes_goes_from_both() {
     );
     assert_eq!(lines.len(), 2);
 
-    since.push(added(&[("scoop", "nodejs")]));
+    since.push(pc.scoop_here(added(&[("scoop", "nodejs")])));
     let goal = Goal::Rollback { since: &since };
     let bare = pc.scoop("none", &["main/nodejs24"]);
     let (_, record, failed) = pc.run_all(&bare, goal);
@@ -1340,7 +1400,7 @@ fn a_package_that_moved_to_another_node_stays_nix_wins() {
         since.push(record);
     }
     assert_eq!(pc.packages_of("nodejs24"), ["t3 1.0.0", "npm 12.0.0"]);
-    since.push(record(&[("scoop", "nodejs24", "removed")]));
+    since.push(pc.scoop_here(record(&[("scoop", "nodejs24", "removed")])));
     let goal = Goal::Rollback { since: &since };
     let (told, _, _) = pc.run_all(&pc.scoop("none", &["main/nodejs24"]), goal);
     assert!(told.contains(&"npm: uninstall t3".into()), "{told:?}");
@@ -1501,7 +1561,7 @@ fn stays_with_the_npm_that_is_there(
     pc.vars = vec![("PATH", std::env::join_paths(path).unwrap().into())];
     let nodes = [old, new];
     let entries = with_node(&pc, "zap", &nodes[usize::from(!is_beside)..]);
-    let earlier = [added(&[("scoop", old)])];
+    let earlier = [pc.scoop_here(added(&[("scoop", old)]))];
     let goal = match goes_back {
         true => Goal::Rollback { since: &earlier },
         false => Goal::Switch,
@@ -1596,12 +1656,15 @@ fn npm_comes_with(node: &'static str) {
 
     assert_eq!(
         changes.expected(),
-        record(&[("scoop", node, "maybeAdded"), ("npm", "t3", "unread")])
+        pc.scoop_here(record(&[
+            ("scoop", node, "maybeAdded"),
+            ("npm", "t3", "unread")
+        ]))
     );
     let (record, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
     assert!(!failed.is_empty());
     // It turns out that t3 was there already.
-    assert_eq!(record, added(&[("scoop", node)]));
+    assert_eq!(record, pc.scoop_here(added(&[("scoop", node)])));
     let ran = pc.ran.borrow();
     let installs = ran
         .iter()

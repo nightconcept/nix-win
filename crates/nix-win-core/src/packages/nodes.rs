@@ -103,6 +103,16 @@ fn packages_in(folder: &Path) -> Result<BTreeSet<String>> {
     }
 }
 
+fn follow(path: &Path) -> PathBuf {
+    trial::resolved(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Without the prefix of a path with its links followed.
+fn written(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").map_or(text.clone(), Into::into)
+}
+
 impl Packages<'_> {
     /// Look at the Nodes in a Scoop plan. One whose packages can't be listed isn't removed.
     pub(super) fn nodes_of(&self, plan: &mut scoop::Plan) -> Nodes {
@@ -174,7 +184,6 @@ impl Packages<'_> {
     }
 
     pub(super) fn known_again(&self, folder: &Path) -> String {
-        let follow = |path: &Path| trial::resolved(path).unwrap_or_else(|_| path.to_path_buf());
         let mut folder = follow(folder);
         let apps = self.setup().map(|setup| follow(&setup.root.join("apps")));
         if let Ok(apps) = apps
@@ -186,8 +195,13 @@ impl Packages<'_> {
                 folder = inside.iter().fold(current, |path, part| path.join(part));
             }
         }
-        let text = folder.display().to_string();
-        text.strip_prefix(r"\\?\").map_or(text.clone(), Into::into)
+        written(&folder)
+    }
+
+    /// Scoop's root folder, written so that it is known again.
+    pub(super) fn known_root(&self) -> Option<String> {
+        let setup = self.setup().ok()?;
+        Some(written(&follow(&setup.root)))
     }
 
     /// The folder with the `node.exe` that an npm belongs to. An npm that updated itself is in a folder of

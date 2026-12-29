@@ -74,6 +74,10 @@ pub struct Packages<'a> {
 #[derive(Debug, Default)]
 pub struct Changes {
     scoop: Option<scoop::Plan>,
+    /// Scoop's root folder, as [`Packages::known_root`] writes it.
+    scoop_root: Option<String>,
+    /// The apps that nix-win installed in another root and that aren't in this one, each with that root.
+    scoop_elsewhere: Vec<(String, String)>,
     private_hosts: Vec<scoop::PrivateHost>,
     winget: Option<winget::Plan>,
     /// With the npm that is used now and won't be after Scoop's step. It only removes, and goes first.
@@ -110,7 +114,7 @@ impl OfNpm {
     fn expected(&self) -> AppRecord {
         let mut record = self.plan.expected();
         if let Some(folder) = &self.folder {
-            record.note_npm_folder(folder);
+            record.note_folder(Manager::Npm, folder);
         }
         record
     }
@@ -139,7 +143,10 @@ impl Changes {
     /// has the changes as planned only, so a rollback leaves those apps and names them.
     pub fn expected(&self) -> AppRecord {
         let mut record = AppRecord::default();
-        let scoop = self.scoop.as_ref().map(scoop::Plan::expected);
+        let mut scoop = self.scoop.as_ref().map(scoop::Plan::expected);
+        if let (Some(scoop), Some(root)) = (&mut scoop, &self.scoop_root) {
+            scoop.note_folder(Manager::Scoop, root);
+        }
         let winget = self.winget.as_ref().map(|plan| plan.expected());
         let npm = [&self.npm_before, &self.npm].map(|npm| npm.as_ref().map(OfNpm::expected));
         let npm_later = self.npm_later.as_ref();
@@ -211,6 +218,11 @@ impl Changes {
             }
             lines.push(line);
         }
+        lines.extend(self.scoop_elsewhere.iter().map(|(name, root)| {
+            format!(
+                "scoop: leave {name}: nix-win installed it in {root}, which isn't the Scoop in use now"
+            )
+        }));
         lines.extend(self.npm_elsewhere.iter().map(|(name, folder)| {
             format!(
                 "npm: leave {name}: nix-win installed it in {folder}, which npm doesn't use now"
@@ -297,7 +309,7 @@ impl<'a> Packages<'a> {
     /// a problem and doesn't stop the others. When winget's terms aren't accepted yet, that is a line, and
     /// `apply` accepts them and compares then.
     pub fn compare(&self, wanted: &Wanted, goal: Goal) -> Changes {
-        let (wanted, activation) = match goal {
+        let (mut wanted, activation) = match goal {
             Goal::Switch => (wanted.clone(), Activation::Switch),
             Goal::Rollback { since } => (wanted.clone().going_back(since), Activation::Rollback),
         };
@@ -307,12 +319,8 @@ impl<'a> Packages<'a> {
             npm_folders: wanted.npm_folders.clone(),
             ..Changes::default()
         };
-        if let Some(desired) = &wanted.scoop {
-            let plan = self.scoop(&wanted.private_hosts).and_then(|scoop| {
-                let observed = scoop.read(desired)?;
-                scoop::compare(desired, &observed, activation)
-            });
-            changes.scoop = kept(Manager::Scoop, plan, &mut changes.unread);
+        if let Some(desired) = wanted.scoop.take() {
+            self.compare_scoop(desired, &wanted, activation, &mut changes);
         }
         if let Some(plan) = &mut changes.scoop {
             changes.nodes = self.nodes_of(plan);
@@ -339,6 +347,47 @@ impl<'a> Packages<'a> {
             changes.npm_elsewhere = self.npm_elsewhere(desired, &changes);
         }
         changes
+    }
+
+    /// Of what a rollback removes, that is only what nix-win installed in the Scoop that is used now.
+    fn compare_scoop(
+        &self,
+        mut desired: scoop::Desired,
+        wanted: &Wanted,
+        activation: Activation,
+        changes: &mut Changes,
+    ) {
+        let root = self.known_root();
+        let is_here = |folder: &String| {
+            let mut root = root.iter();
+            root.any(|root| root.eq_ignore_ascii_case(folder))
+        };
+        let roots_of = |name: &String| wanted.scoop_roots.get(name).into_iter().flatten();
+        let installed = std::mem::take(&mut desired.retired);
+        let is_ours = |name: &String| roots_of(name).any(is_here);
+        let (ours, others) = installed.iter().cloned().partition(is_ours);
+        desired.retired = ours;
+        leave_those(&mut desired.left, others, &wanted.scoop_roots, "Scoop");
+        let left = std::mem::take(&mut desired.left).into_iter();
+        let left = left.map(|(name, why)| (name.to_ascii_lowercase(), why));
+        desired.left = left.collect();
+
+        let plan = self.scoop(&wanted.private_hosts).and_then(|scoop| {
+            let observed = scoop.read(&desired)?;
+            scoop::compare(&desired, &observed, activation)
+        });
+        changes.scoop = kept(Manager::Scoop, plan, &mut changes.unread);
+        let is_named = |name: &str| {
+            let mut plan = changes.scoop.iter().flat_map(|plan| &plan.changes);
+            plan.any(|change| change.name.eq_ignore_ascii_case(name) && !change.is_change())
+        };
+        for name in installed.iter().filter(|name| !is_named(name)) {
+            let is_there = |root: &&String| Path::new(root).join("apps").join(name).is_dir();
+            let elsewhere = roots_of(name).filter(|root| !is_here(root) && is_there(root));
+            let elsewhere = elsewhere.map(|root| (name.clone(), root.clone()));
+            changes.scoop_elsewhere.extend(elsewhere);
+        }
+        changes.scoop_root = root;
     }
 
     /// Compare with the npm that is used once Scoop is done, or leave that for later when it isn't there
@@ -379,7 +428,7 @@ impl<'a> Packages<'a> {
             let retired = std::mem::take(&mut desired.retired);
             let (retired, only_here) = retired.into_iter().partition(in_others);
             desired.retired = retired;
-            leave_those(&mut desired, only_here, folders);
+            leave_those(&mut desired.left, only_here, folders, GLOBAL_FOLDER);
             changes.npm_before = Some(before);
             if next.is_none() && !is_later {
                 if !desired.packages.is_empty() {
@@ -446,12 +495,22 @@ impl<'a> Packages<'a> {
         }
         if let Some(plan) = &changes.scoop {
             match self.scoop(&changes.private_hosts) {
-                Ok(scoop) => report.merge(match self.why_not_scoop(&scoop.setup) {
-                    Some(why) => not_changed(Manager::Scoop, plan, &why),
-                    None => scoop.apply_unless(plan, say, &|app, failed| {
-                        self.refuse_node(&changes.nodes, app, failed)
-                    }),
-                }),
+                Ok(scoop) => {
+                    let is_same = self.known_root() == changes.scoop_root;
+                    let is_other =
+                        || anyhow!("Scoop isn't in the folder from when the changes were listed");
+                    let why = (!is_same).then(is_other);
+                    let mut done = match why.or_else(|| self.why_not_scoop(&scoop.setup)) {
+                        Some(why) => not_changed(Manager::Scoop, plan, &why),
+                        None => scoop.apply_unless(plan, say, &|app, failed| {
+                            self.refuse_node(&changes.nodes, app, failed)
+                        }),
+                    };
+                    if let Some(root) = &changes.scoop_root {
+                        done.apps.note_folder(Manager::Scoop, root);
+                    }
+                    report.merge(done);
+                }
                 Err(e) => report.problems.push(unusable(Manager::Scoop, &e)),
             }
         }
@@ -524,7 +583,7 @@ impl<'a> Packages<'a> {
         }
         let mut report = npm.apply(plan, say);
         if let Some(folder) = listed_in {
-            report.apps.note_npm_folder(folder);
+            report.apps.note_folder(Manager::Npm, folder);
         }
         report
     }
@@ -592,7 +651,7 @@ impl<'a> Packages<'a> {
         let (retired, others) = retired.into_iter().partition(is_ours);
         desired.retired = retired;
         if of_npm.folder.is_some() {
-            leave_those(&mut desired, others, folders);
+            leave_those(&mut desired.left, others, folders, GLOBAL_FOLDER);
         } else {
             let why =
                 "npm can't tell its global folder, so it is unknown if nix-win installed it there";
@@ -680,11 +739,15 @@ impl<'a> Packages<'a> {
     }
 }
 
-/// Take these out of what a rollback removes, because this npm has another copy of them.
+const GLOBAL_FOLDER: &str = "global folder";
+
+/// Leave these in a rollback, because nix-win didn't install the copy that is here. `kind` is what the
+/// `folders` are.
 fn leave_those(
-    desired: &mut npm::Desired,
+    left: &mut BTreeMap<String, String>,
     names: Vec<String>,
     folders: &BTreeMap<String, BTreeSet<String>>,
+    kind: &str,
 ) {
     for name in names {
         let why = match folders.get(&name) {
@@ -695,9 +758,9 @@ fn leave_those(
                     folders.join(" and ")
                 )
             }
-            None => "it is unknown in which global folder nix-win installed it".into(),
+            None => format!("it is unknown in which {kind} nix-win installed it"),
         };
-        desired.left.insert(name, why);
+        left.insert(name, why);
     }
 }
 

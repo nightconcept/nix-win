@@ -386,9 +386,11 @@ their entries into a plan.
   For Scoop and npm that is an app that was missing right before its own install ran, by a read that would have
   shown it, and there right after (`AppRecord::note_installed`). For npm the record also has the global folder
   (`npmFolders`), with links followed and `current` in place of the version of a Node that this leads to. Any other version
-  keeps its own path. A rollback removes a package only from that folder. It leaves and names a copy in another one, and one whose record has no folder. A package that a change of
-  Node installed again keeps its owner (`Fate::Moved`). A rollback leaves and names an app of which
-  that isn't known, such as after a killed run or a failed read, and one that winget installed beside another.
+  keeps its own path. For Scoop it has the root folder (`scoopRoots`). A rollback removes an app only from that folder or
+  that Scoop, so one of the same name in another Scoop stays, also after you moved Scoop's folder. It leaves and names a
+  copy in another one, and one whose record has no folder. A package that a change of Node installed again keeps its owner
+  (`Fate::Moved`). A rollback leaves and names an app of which that isn't known, such as after a killed run or a failed read,
+  and one that winget installed beside another.
   It also names each app that a cleanup removed since and that the older generation doesn't declare: nix-win doesn't
   install that one again. Scoop rollbacks omit the purge flag. Other uninstallers control what happens to their app data.
 - **Whose a winget app is.** winget can miss an app that is installed until it runs that app's installer over it.
