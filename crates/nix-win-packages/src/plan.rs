@@ -446,14 +446,10 @@ impl AppRecord {
     pub fn merge(&mut self, other: Self) {
         for (manager, apps) in other.apps {
             for (name, fate) in apps {
-                let is_both = manager == Manager::Npm && self.get(manager, &name) == Some(fate);
                 self.set(manager, &name, fate);
-                // The same became of it in two folders. A record without one counts for all.
-                if let (false, Some(folder)) = (is_both, other.npm_folders.get(&name)) {
-                    self.npm_folders.insert(name, folder.clone());
-                }
             }
         }
+        self.npm_folders.extend(other.npm_folders);
     }
 
     /// Whose the apps of `manager` are, by `records` in the order they were made.

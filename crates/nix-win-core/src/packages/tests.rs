@@ -1212,11 +1212,21 @@ fn a_rollback_does_not_take_a_package_of_another_node_for_the_one_it_installed()
             assert_eq!(failed, [""; 0]);
             let mut since = vec![record];
             assert_eq!(pc.packages_of("nodejs24"), ["t3 1.0.0", "npm 12.0.0"]);
+            use_node(&mut pc, "nodejs");
             if keeps.len() == 1 {
                 since.push(added(&[("scoop", "nodejs24")]));
+                if !is_there_before {
+                    // The Node goes with it, and nothing else is told of it.
+                    let goal = Goal::Rollback { since: &since };
+                    let mut lines = pc
+                        .compare(&pc.scoop("none", &["main/nodejs"]), goal)
+                        .lines();
+                    lines.retain(|line| line.contains("t3"));
+                    let told = "npm: t3 goes out of use with nodejs24; its files stay";
+                    assert_eq!(lines, [told]);
+                }
             }
             pc.put_package("nodejs", "t3", "0.9.0");
-            use_node(&mut pc, "nodejs");
 
             let keeps: Vec<_> = keeps.iter().map(|node| format!("main/{node}")).collect();
             let keeps: Vec<_> = keeps.iter().map(String::as_str).collect();

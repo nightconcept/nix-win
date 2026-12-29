@@ -344,16 +344,13 @@ impl<'a> Packages<'a> {
     /// Compare with the npm that is used once Scoop is done, or leave that for later when it isn't there
     /// yet. What came with the npm that is used now, when that is another, is removed there.
     fn compare_npms(&self, desired: &npm::Desired, changes: &mut Changes) -> Result<()> {
-        // What an install that failed before left of a Node that comes is no npm to use.
-        let now = self.find_npm(&|node| changes.nodes.comes(node));
+        let now = self.find_npm(&|_| false);
         // A new Node of Scoop's goes before its others in the Path of a new terminal.
         let is_scoops = now.as_ref().is_none_or(|now| self.node_of(now).is_some());
         let comes = is_scoops && !changes.nodes.coming.is_empty();
         let next = match comes || now.is_none() {
             true => None,
-            false => self.find_npm(&|node| {
-                changes.nodes.comes(node) || changes.nodes.leaving(node).is_some()
-            }),
+            false => self.find_npm(&|node| changes.nodes.leaving(node).is_some()),
         };
         let is_later = comes || now.is_none() && changes.brings_npm();
         let mut desired = desired.clone();
