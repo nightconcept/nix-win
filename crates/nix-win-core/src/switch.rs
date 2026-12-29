@@ -7,8 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use nix_win_system::elevate::{self, Elevated, Operation, OperationResult, Turn};
 use nix_win_system::{
-    Comparison, Data, Key, Outcome, Pc, RawValue, Record, RegistryValue, Restart, Setting, Undo,
-    explorer_reads_at_start, file_place, left_as_it_is, restart_explorer,
+    Comparison, Data, Key, Outcome, Pc, RawValue, Record, RegistryValue, Restart, Setting, Taskbar,
+    Undo, explorer_reads_at_start, file_place, left_as_it_is, restart_explorer,
 };
 use serde_json::{Value, json};
 
@@ -999,12 +999,41 @@ impl Work<'_, '_> {
                 self.apply(want, leaving)?;
             }
         }
-        let admin = wanted.settings.iter().filter(|w| w.setting.needs_admin());
+        let is_ready = self.may_read_the_layout(wanted);
+        let policy = Taskbar::policy(self.engine.pc)?.map(|value| place(&value));
+        let admin = wanted.settings.iter().filter(|want| {
+            want.setting.needs_admin() && (is_ready || !policy.contains(&want.setting.key()))
+        });
         let (scripts, others): (Vec<_>, Vec<_>) = admin.partition(|w| is_script(&w.setting));
         let admin: Vec<&Want> = others.into_iter().chain(scripts).collect();
         self.administrator(&admin, leaving)?;
         self.undo_users(leaving, true)?;
         Ok(true)
+    }
+
+    // Whether Windows may read the taskbar's layout from now on. It does so from the moment that the
+    // policies are set.
+    fn may_read_the_layout(&mut self, wanted: &Wanted) -> bool {
+        let pc = self.engine.pc;
+        let mut settings = wanted.settings.iter().map(|want| &want.setting);
+        let Some((setting, Setting::Taskbar(taskbar))) =
+            settings.find(|s| is_taskbar(s)).map(|s| (s, s))
+        else {
+            return true;
+        };
+        // When it couldn't be written, that was told already.
+        if !is_so(setting, pc) {
+            return false;
+        }
+        let checked = match Taskbar::policy_is_on(pc) {
+            Ok(true) => return true,
+            Ok(false) => taskbar.check_targets(pc),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &checked {
+            self.failed(&setting.target(), error);
+        }
+        checked.is_ok()
     }
 
     fn user_part(&mut self, wanted: &Wanted) -> Result<bool> {
@@ -1172,12 +1201,19 @@ impl Work<'_, '_> {
 
     fn undone(&mut self, at: usize, target: &str, done: Result<Outcome>) {
         match done {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
                 let setting = &self.open.state.settings[at].setting;
                 if outcome.changed_by_hand.is_some() && file_of(setting).is_some() {
                     self.left.extend(setting.places());
                 }
-                if outcome.pending.is_none() {
+                let is_kept = match self.keep_the_first_pins(at, &mut outcome) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.failed(target, &error);
+                        false
+                    }
+                };
+                if outcome.pending.is_none() && is_kept {
                     self.open.state.settings.remove(at);
                 }
                 self.open.state.explorer |= outcome.restart_explorer;
@@ -1194,8 +1230,28 @@ impl Work<'_, '_> {
         }
     }
 
+    // The record is about to go, and with it the only other copy of pins that weren't put back.
+    fn keep_the_first_pins(&self, at: usize, outcome: &mut Outcome) -> Result<()> {
+        let Kept {
+            setting, record, ..
+        } = &self.open.state.settings[at];
+        if let (Setting::Taskbar(taskbar), Some(left)) = (setting, &mut outcome.changed_by_hand)
+            && let Some(files) = taskbar.pins_before(self.engine.pc, record)?
+        {
+            let folder = self.open.keep_folder(&setting.target(), &files)?;
+            left.push_str(&format!(
+                ". The pins from before nix-win are in {}, with how to get them back",
+                folder.display()
+            ));
+        }
+        Ok(())
+    }
+
     fn failed(&mut self, target: &str, error: &anyhow::Error) {
-        self.done.problems.push(format!("{target}: {error:#}"));
+        let why = format!("{target}: {error:#}");
+        if !self.done.problems.contains(&why) {
+            self.done.problems.push(why);
+        }
     }
 
     fn heed(&mut self, target: &str, outcome: Outcome) {
@@ -1448,12 +1504,14 @@ impl Work<'_, '_> {
                 taskbar = Some(at);
             }
         }
+        let mut target = "Explorer".to_string();
         let waits = match taskbar {
             Some(at) => {
                 let kept = &mut self.open.state.settings[at];
                 let Setting::Taskbar(taskbar) = &kept.setting else {
                     bail!("the state lost the taskbar");
                 };
+                target = kept.setting.target();
                 taskbar.restart(self.engine.pc, &mut kept.record)
             }
             None => restart_explorer(self.engine.pc).map(Restart::pending),
@@ -1461,7 +1519,7 @@ impl Work<'_, '_> {
         match waits {
             Ok(None) => self.open.state.explorer = false,
             Ok(Some(why)) => self.done.waits.push(why),
-            Err(error) => self.failed("Explorer", &error),
+            Err(error) => self.failed(&target, &error),
         }
         self.open.save()
     }

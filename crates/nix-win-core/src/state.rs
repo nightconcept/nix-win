@@ -1,5 +1,6 @@
 //! What nix-win remembers about this PC between two runs.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -189,6 +190,8 @@ pub trait Disk {
     fn save(&self, state: &str) -> Result<()>;
     /// Keep a copy of something that is about to be replaced. Gives the path of the copy.
     fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf>;
+    /// The same for several files, by their paths below a folder of their own. Gives its path.
+    fn keep_folder(&self, name: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<PathBuf>;
 }
 
 /// The folder of the state.
@@ -299,6 +302,31 @@ impl Disk for Store {
         };
         write().with_context(|| format!("failed to keep a copy of {name}"))
     }
+
+    fn keep_folder(&self, name: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<PathBuf> {
+        let above = self.folder.join("replaced");
+        let mut number = 1;
+        let mut write = || -> std::io::Result<PathBuf> {
+            std::fs::create_dir_all(&above)?;
+            let folder = loop {
+                let folder = above.join(format!("{}-{number}-{name}", now()));
+                match std::fs::create_dir(&folder) {
+                    Ok(()) => break folder,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                    Err(e) => return Err(e),
+                }
+            };
+            for (path, contents) in files {
+                let path = folder.join(path);
+                std::fs::create_dir_all(path.parent().unwrap_or(&folder))?;
+                let mut file = File::create_new(&path)?;
+                file.write_all(contents)?;
+                file.sync_all()?;
+            }
+            Ok(folder)
+        };
+        write().with_context(|| format!("failed to keep a copy of {name}"))
+    }
 }
 
 impl Open {
@@ -333,6 +361,10 @@ impl Open {
 
     pub fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
         self.disk.keep_replaced(name, contents)
+    }
+
+    pub fn keep_folder(&self, name: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<PathBuf> {
+        self.disk.keep_folder(name, files)
     }
 }
 
@@ -411,6 +443,15 @@ mod tests {
             std::fs::read(copy.unwrap()).unwrap()
         });
         assert_eq!(copies, [b"a", b"b"]);
+        let files = BTreeMap::from([(PathBuf::from("in\\a.lnk"), b"a".to_vec())]);
+        for number in 0..2 {
+            let folder = open.keep_folder("pins", &files).unwrap();
+            assert_eq!(
+                std::fs::read(folder.join("in/a.lnk")).unwrap(),
+                b"a",
+                "{number}"
+            );
+        }
         drop(open);
 
         let text = std::fs::read_to_string(&path).unwrap();

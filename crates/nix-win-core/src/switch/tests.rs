@@ -38,6 +38,8 @@ struct Bench {
     meanwhile: Meanwhile,
     saved: Rc<RefCell<String>>,
     replaced: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// The copies of the pins from before nix-win.
+    folders: Rc<RefCell<Vec<Folder>>>,
     said: RefCell<Vec<String>>,
 }
 
@@ -67,10 +69,13 @@ impl Meanwhile {
     }
 }
 
+type Folder = BTreeMap<PathBuf, Vec<u8>>;
+
 struct MemoryDisk {
     fake: FakePc,
     saved: Rc<RefCell<String>>,
     replaced: Rc<RefCell<Vec<Vec<u8>>>>,
+    folders: Rc<RefCell<Vec<Folder>>>,
 }
 
 impl Disk for MemoryDisk {
@@ -86,6 +91,12 @@ impl Disk for MemoryDisk {
 
     fn keep_replaced(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
         self.replaced.borrow_mut().push(contents.to_vec());
+        Ok(name.into())
+    }
+
+    fn keep_folder(&self, name: &str, files: &Folder) -> Result<PathBuf> {
+        self.fake.wrote()?;
+        self.folders.borrow_mut().push(files.clone());
         Ok(name.into())
     }
 }
@@ -363,6 +374,7 @@ fn bench() -> Bench {
         meanwhile,
         saved,
         replaced: Rc::default(),
+        folders: Rc::default(),
         said: RefCell::default(),
     }
 }
@@ -425,6 +437,7 @@ impl Bench {
             fake: self.fake.clone(),
             saved: self.saved.clone(),
             replaced: self.replaced.clone(),
+            folders: self.folders.clone(),
         };
         let folder = self.temp.path().join("state");
         let open = Open::new(&folder, Box::new(disk), &self.administrator, &say);
@@ -1460,6 +1473,172 @@ fn a_pin_that_the_user_adds_after_a_killed_restore_is_there_after_the_next() {
         kills += 1;
     }
     assert!(kills > 4);
+}
+
+// What someone who wants their pins of before finds in the copy.
+fn pins_in_the_copy(bench: &Bench) -> Vec<String> {
+    let folders = bench.folders.borrow();
+    let paths = folders.iter().flat_map(|files| files.keys());
+    let links = paths.filter_map(|path| path.strip_prefix("User Pinned\\TaskBar").ok());
+    links.map(|link| link.display().to_string()).collect()
+}
+
+#[test]
+fn the_first_pins_are_kept_when_the_user_changed_the_taskbar() {
+    type Run = fn(&Bench) -> Done;
+    let ways: [(&str, Run); 3] = [
+        ("restore", Bench::restore),
+        ("switch", |bench| bench.switch(&bench.plan("3", vec![]))),
+        ("rollback", |bench| {
+            bench.rollback(&bench.plan("1", vec![]), 1)
+        }),
+    ];
+    for (way, run) in ways {
+        for unseen in [false, true] {
+            let bench = with_a_taskbar();
+            bench.switch(&bench.plan("1", vec![]));
+            bench.fake.world().shell.folder_windows = u32::from(unseen);
+            bench.switch(&bench.plan("2", vec![pinned(&["One"])]));
+            bench.fake.world().shell.folder_windows = 0;
+            match unseen {
+                true => bench.explorer_starts(),
+                false => set_pins(&bench.fake.pc(), &["One".into(), "Mine".into()]),
+            }
+            let pins = pins_of(&bench.fake.pc());
+            assert_eq!(pins_in_the_copy(&bench), [""; 0]);
+            let done = run(&bench);
+            assert_eq!(done.problems, [""; 0], "{way}");
+            assert!(
+                done.left
+                    .iter()
+                    .any(|left| left.contains("are in the taskbar pins"))
+            );
+            assert_eq!(pins_of(&bench.fake.pc()), pins, "{way}");
+            assert_eq!(pins_in_the_copy(&bench)[0], "Firefox.lnk", "{way}");
+            // And that was all: nothing is left to nag about.
+            assert_eq!(bench.state().settings, []);
+            assert!(!bench.state().explorer_waits());
+        }
+    }
+}
+
+#[test]
+fn the_record_of_the_first_pins_goes_only_once_their_copy_is_there() {
+    for for_good in [false, true] {
+        let mut refused = 0;
+        for writes in 0.. {
+            let bench = with_a_taskbar();
+            bench.switch(&bench.plan("1", vec![pinned(&["One"])]));
+            set_pins(&bench.fake.pc(), &["One".into(), "Mine".into()]);
+            bench.fake.refuse_after(writes, for_good);
+            bench.run(|engine, open| drop(engine.restore(open, None)));
+            if !bench.fake.refuse_none() {
+                break;
+            }
+            let kept = bench.state().settings;
+            let is_known = kept.iter().any(|kept| is_taskbar(&kept.setting));
+            let has_copy = !pins_in_the_copy(&bench).is_empty();
+            assert!(is_known || has_copy, "{writes}");
+            bench.restore();
+            assert!(!pins_in_the_copy(&bench).is_empty(), "{writes}");
+            assert_eq!(bench.state().settings, [], "{writes}");
+            refused += 1;
+        }
+        assert!(refused > 8);
+    }
+}
+
+#[test]
+fn a_restore_that_was_killed_and_a_new_explorer_lose_neither_pins_nor_their_links() {
+    let mut kills = 0;
+    for writes in 0.. {
+        let bench = with_a_taskbar();
+        let pc = bench.fake.pc();
+        let links = pc.files.list(&pc.folders.pinned).unwrap();
+        bench.switch(&bench.plan("1", vec![pinned(&["Firefox", "One"])]));
+        bench.fake.refuse_after(writes, true);
+        // `Bench::run` starts Explorer again when the kill came while it was down.
+        bench.run(|engine, open| drop(engine.restore(open, None)));
+        if !bench.fake.refuse_none() {
+            break;
+        }
+        bench.restore();
+        assert_eq!(pins_of(&pc), ["Firefox"], "{writes}");
+        assert_eq!(
+            pc.files.list(&pc.folders.pinned).unwrap(),
+            links,
+            "{writes}"
+        );
+        assert_eq!(bench.state().settings, [], "{writes}");
+        kills += 1;
+    }
+    assert!(kills > 15);
+}
+
+#[test]
+fn no_restart_makes_explorer_read_a_pin_that_is_gone() {
+    for other in [false, true] {
+        let bench = with_a_taskbar();
+        let pc = bench.fake.pc();
+        let arke = Path::new("C:\\arke.exe");
+        bench.fake.world().shell.folder_windows = 1;
+        let mut settings = vec![pinned(&["C:\\arke.exe", "One"])];
+        let plan = bench.plan("1", settings.clone());
+        assert_eq!(bench.switch(&plan).waits.len(), 1);
+        bench.fake.world().shell.folder_windows = 0;
+        pc.files.remove(arke).unwrap();
+        if other {
+            settings.push(read_by_explorer());
+        }
+        let plan = bench.plan("2", settings);
+        for _ in 0..2 {
+            let done = bench.switch(&plan);
+            assert_eq!(done.problems.len(), 1, "{done:?}");
+            assert!(
+                done.problems[0].contains("arke.exe isn't there"),
+                "{done:?}"
+            );
+            assert!(done.problems[0].contains("out of taskbar.pins"), "{done:?}");
+        }
+        assert_eq!((bench.starts(), pins_of(&pc)), (0, vec!["Firefox".into()]));
+        assert!(bench.state().explorer_waits());
+        pc.files.write(arke, b"").unwrap();
+        let done = bench.switch(&plan);
+        assert_eq!((done.problems, done.waits), (vec![], vec![]));
+        assert_eq!((bench.starts(), pins_of(&pc).len()), (1, 2));
+        // An app that goes once Explorer has read its pin is in nobody's way.
+        pc.files.remove(arke).unwrap();
+        assert_eq!(bench.switch(&plan).problems, [""; 0]);
+    }
+}
+
+#[test]
+fn the_policies_of_the_taskbar_wait_for_its_layout() {
+    let bench = with_a_taskbar();
+    let pc = bench.fake.pc();
+    let machine = registry("HKLM\\SOFTWARE\\M", "V", json!(1));
+    let plan = bench.plan("1", vec![pinned(&["C:\\gone.exe"]), machine.clone()]);
+    let done = bench.switch(&plan);
+    assert_eq!(done.problems.len(), 1, "{done:?}");
+    assert!(!Taskbar::policy_is_on(&pc).unwrap());
+    assert!(is_so(&machine, &pc));
+
+    // The layout is there, and its pin goes before Windows may read it.
+    pc.files.write("C:\\gone.exe".as_ref(), b"").unwrap();
+    bench.administrator.how.set(Pretend::Decline);
+    bench.switch(&plan);
+    pc.files.remove("C:\\gone.exe".as_ref()).unwrap();
+    bench.administrator.how.set(Pretend::Agree);
+    let done = bench.switch(&plan);
+    assert!(
+        done.problems[0].contains("gone.exe isn't there"),
+        "{done:?}"
+    );
+    assert!(!Taskbar::policy_is_on(&pc).unwrap());
+    pc.files.write("C:\\gone.exe".as_ref(), b"").unwrap();
+    let done = bench.switch(&plan);
+    assert_eq!((done.problems, done.waits), (vec![], vec![]));
+    assert!(Taskbar::policy_is_on(&pc).unwrap());
 }
 
 #[test]
