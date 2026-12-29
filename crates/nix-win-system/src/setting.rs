@@ -116,6 +116,8 @@ pub struct Outcome {
     pub restart_windows: bool,
     /// Explorer has to restart before the change shows.
     pub restart_explorer: bool,
+    /// Explorer restarted for this, and so has read all that was written before.
+    pub restarted_explorer: bool,
     /// Why the work still waits, such as an open folder window. Keep the original state and try
     /// again at the next switch.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -796,6 +798,11 @@ macro_rules! settings {
                     })+
                     _ => bail!("{} isn't {}", self.target(), last.target()),
                 }
+            }
+
+            /// Whether Explorer still has to restart for an earlier apply.
+            pub fn restart_due(&self, record: &Record) -> Result<bool> {
+                match self { $(Self::$variant(k) => Ok(k.restart_due(&record.typed()?.applied)),)+ }
             }
 
             /// Whether applying this would set again what nix-win had set and what isn't so any

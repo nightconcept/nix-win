@@ -95,6 +95,13 @@ impl State {
         self.settings.iter().find(|kept| kept.setting.key() == key)
     }
 
+    /// Whether Explorer still has to restart for something that a run changed.
+    pub fn explorer_waits(&self) -> bool {
+        let mut settings = self.settings.iter();
+        self.explorer
+            || settings.any(|kept| kept.setting.restart_due(&kept.record).is_ok_and(|due| due))
+    }
+
     /// The generation that a rollback went to without finishing.
     pub fn unfinished_rollback(&self) -> Option<u64> {
         let run = self.runs.last().filter(|run| run.back)?;

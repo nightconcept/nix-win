@@ -919,6 +919,7 @@ impl Kind for Taskbar {
         record: &Record<TaskbarState>,
     ) -> Result<Outcome> {
         let original = &record.original;
+        let mut outcome = Outcome::changed();
         if Self::policy_is_on(pc)? && !original.files.contains_key(Path::new(LAYOUT)) {
             return Ok(Outcome {
                 pending: Some("the Start Layout policy still names the taskbar's layout".into()),
@@ -949,6 +950,7 @@ impl Kind for Taskbar {
                 let left = self.changed_by_hand(&self.read(pc)?, record);
                 return Ok(Outcome {
                     changed_by_hand: left,
+                    restarted_explorer: true,
                     ..Outcome::default()
                 });
             }
@@ -958,6 +960,7 @@ impl Kind for Taskbar {
                     ..Outcome::default()
                 });
             }
+            outcome.restarted_explorer = true;
         }
         let folder = &pc.folders.taskbar;
         let files = record.part(|state| state.files.clone());
@@ -966,7 +969,7 @@ impl Kind for Taskbar {
         for folder in original.missing_folders.iter().rev() {
             pc.files.remove_folder_if_empty(folder)?;
         }
-        Ok(Outcome::changed())
+        Ok(outcome)
     }
 }
 

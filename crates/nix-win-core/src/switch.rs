@@ -390,7 +390,7 @@ impl Engine<'_> {
             taken: BTreeMap::new(),
             refused: Vec::new(),
             explorer,
-            restarts_explorer: explorer || state.explorer,
+            restarts_explorer: explorer || state.explorer_waits(),
         };
         self.compare_user_edits(&user.edited, wanted, &mut changes)?;
         for kept in state.settings.iter().rev() {
@@ -726,6 +726,7 @@ impl Engine<'_> {
                 ..Done::default()
             },
             taskbar_due: false,
+            taskbar_failed: false,
             found: BTreeMap::new(),
             taken: changes.taken,
             adopted: BTreeMap::new(),
@@ -840,6 +841,7 @@ impl Engine<'_> {
             open,
             done: Done::default(),
             taskbar_due: false,
+            taskbar_failed: false,
             found: BTreeMap::new(),
             taken: BTreeMap::new(),
             adopted: BTreeMap::new(),
@@ -858,7 +860,6 @@ impl Engine<'_> {
         }
         work.administrator(&[], &all)?;
         work.undo_users(&all, false)?;
-        work.undo_users(&all, true)?;
         if work.open.state.nova_nix {
             match self.user.remove() {
                 Ok(text) => {
@@ -869,6 +870,8 @@ impl Engine<'_> {
                 Err(error) => work.done.problems.push(format!("nova-nix: {error:#}")),
             }
         }
+        // It restarts Explorer, which then reads what nova-nix put back too.
+        work.undo_users(&all, true)?;
         work.explorer()?;
         Ok(work.done)
     }
@@ -879,6 +882,8 @@ struct Work<'a, 'e> {
     open: &'a mut Open,
     done: Done,
     taskbar_due: bool,
+    /// An undo of the pins failed, and may have restarted Explorer before that.
+    taskbar_failed: bool,
     /// What the PC had for each wanted setting when the changes were listed, by its key. Of a file
     /// that nix-win has, only that may be replaced.
     found: BTreeMap<String, Value>,
@@ -1081,9 +1086,7 @@ impl Work<'_, '_> {
     }
 
     fn undo_users(&mut self, leaving: &BTreeSet<String>, taskbar: bool) -> Result<()> {
-        let of = |setting: &Setting| {
-            !setting.needs_admin() && matches!(setting, Setting::Taskbar(_)) == taskbar
-        };
+        let of = |setting: &Setting| !setting.needs_admin() && is_taskbar(setting) == taskbar;
         for key in self.still_there(leaving, of) {
             self.undo(&key)?;
         }
@@ -1140,6 +1143,8 @@ impl Work<'_, '_> {
         let done = kept.setting.undo(self.engine.pc, &mut kept.record);
         if done.is_ok() {
             self.open.state.explorer = before;
+        } else if is_taskbar(&kept.setting) {
+            self.taskbar_failed = true;
         }
         self.undone(at, &target, done);
         self.open.save()
@@ -1170,6 +1175,7 @@ impl Work<'_, '_> {
                     self.open.state.settings.remove(at);
                 }
                 self.open.state.explorer |= outcome.restart_explorer;
+                self.open.state.explorer &= !outcome.restarted_explorer;
                 self.heed(target, outcome);
             }
             Err(error) => {
@@ -1420,6 +1426,13 @@ impl Work<'_, '_> {
         if !self.taskbar_due && !self.open.state.explorer {
             return Ok(());
         }
+        if self.taskbar_failed {
+            let why = "the pins couldn't be put back, which restarts Explorer too";
+            self.done
+                .waits
+                .push(format!("restart of Explorer pending: {why}"));
+            return Ok(());
+        }
         self.say("Restarting Explorer, which can take half a minute");
         let mut taskbar = None;
         for (at, kept) in self.open.state.settings.iter().enumerate() {
@@ -1495,8 +1508,12 @@ fn applies(setting: &Setting, live: &Value, record: &Record) -> Result<bool> {
     )
 }
 
+fn is_taskbar(setting: &Setting) -> bool {
+    matches!(setting, Setting::Taskbar(_))
+}
+
 fn restarts_explorer(setting: &Setting) -> bool {
-    reads_at_start(setting) || matches!(setting, Setting::Taskbar(_))
+    reads_at_start(setting) || is_taskbar(setting)
 }
 
 fn reads_at_start(setting: &Setting) -> bool {

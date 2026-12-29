@@ -84,7 +84,7 @@ impl Session<'_> {
                 )
             }
         };
-        if state.explorer {
+        if state.explorer_waits() {
             differs(
                 "Explorer has to restart before all of it shows",
                 &format!("close every folder window and run {go_on}"),

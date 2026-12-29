@@ -431,6 +431,8 @@ impl Bench {
         let mut open = open.unwrap();
         let earlier = self.administrator.late.take();
         let done = work(&engine, &mut open);
+        let restarts = self.starts() - starts;
+        assert!(restarts < 2, "Explorer restarted {restarts} times");
         let was_killed = open.state != self.state();
         if was_killed && self.starts() > starts && pins() != before {
             self.unseen.set(true);
@@ -1335,4 +1337,99 @@ fn a_kill_while_a_value_of_explorer_goes_back_does_not_forget_the_restart() {
         bench.switch(&next);
         assert!(bench.starts() > starts, "killed after {writes} writes");
     }
+}
+
+const ADVANCED: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+
+// Win-rebuild's own, since nova-nix takes no binary value.
+fn read_by_explorer() -> Setting {
+    let value = json!({ "type": "binary", "value": "01" });
+    registry(ADVANCED, "V", value)
+}
+
+fn pinned(pins: &[&str]) -> Setting {
+    setting("taskbar", json!({ "pins": pins }))
+}
+
+fn with_a_taskbar() -> Bench {
+    let bench = bench();
+    let pc = bench.fake.pc();
+    pc.files.write("C:\\arke.exe".as_ref(), b"").unwrap();
+    bench.fake.world().shell.taskbar_process = 1;
+    set_pins(&pc, &["Firefox".into()]);
+    bench
+}
+
+#[test]
+fn explorer_restarts_once_for_all_that_a_run_changes() {
+    let all = || vec![pinned(&["C:\\arke.exe"]), read_by_explorer()];
+    type Run = fn(&Bench) -> Done;
+    let ways: [(&str, Run); 3] = [
+        ("all goes", |bench| bench.switch(&bench.plan("2", vec![]))),
+        ("the pins go", |bench| {
+            bench.switch(&bench.plan("2", vec![read_by_explorer()]))
+        }),
+        ("restore", Bench::restore),
+    ];
+    for (way, run) in ways {
+        let bench = with_a_taskbar();
+        bench.switch(&bench.plan("1", all()));
+        assert_eq!(bench.starts(), 1);
+        let done = run(&bench);
+        assert_eq!((done.problems.len(), done.waits.len()), (0, 0), "{way}");
+        assert_eq!(bench.starts(), 2, "{way}");
+        assert_eq!(pins_of(&bench.fake.pc()), ["Firefox"], "{way}");
+        assert!(!bench.state().explorer, "{way}");
+    }
+}
+
+#[test]
+fn a_run_that_fails_restarts_explorer_no_second_time() {
+    let mut put_off = 0;
+    for writes in 0.. {
+        let bench = with_a_taskbar();
+        let settings = vec![pinned(&["C:\\arke.exe"]), read_by_explorer()];
+        bench.switch(&bench.plan("1", settings));
+        let nothing = bench.plan("2", vec![]);
+        bench.fake.refuse_after(writes, false);
+        let done = bench.try_switch(&nothing, Target::Config, false);
+        let refused = bench.fake.refuse_none();
+        let waits = done.iter().flat_map(|done| &done.waits);
+        put_off += waits
+            .filter(|why| why.contains("couldn't be put back"))
+            .count();
+        assert_eq!(bench.switch(&nothing).waits, [""; 0]);
+        assert!(!bench.state().explorer_waits());
+        assert_eq!(pins_of(&bench.fake.pc()), ["Firefox"]);
+        if !refused {
+            break;
+        }
+    }
+    assert!(put_off > 0);
+}
+
+#[test]
+fn a_restart_for_the_pins_that_was_put_off_is_known_until_it_is_done() {
+    let bench = with_a_taskbar();
+    bench.switch(&bench.plan("1", vec![pinned(&["One"])]));
+    bench.fake.world().shell.folder_windows = 1;
+    let plan = bench.plan("2", vec![pinned(&["Two"])]);
+    let done = bench.switch(&plan);
+    assert!(done.waits[0].contains("a File Explorer window is open"));
+    let is_due = |bench: &Bench| {
+        let changes = bench.run(|engine, open| {
+            let changes = engine.compare(&open.state, None, &plan, Target::Config);
+            changes.unwrap()
+        });
+        assert_eq!(changes.lines(), [""; 0]);
+        assert_eq!(changes.restarts_explorer, bench.state().explorer_waits());
+        changes.restarts_explorer
+    };
+    assert!(is_due(&bench));
+    assert_eq!((bench.switch(&plan).waits.len(), bench.starts()), (1, 1));
+    assert!(is_due(&bench));
+    bench.fake.world().shell.folder_windows = 0;
+    assert_eq!((bench.switch(&plan).waits.len(), bench.starts()), (0, 2));
+    assert_eq!(pins_of(&bench.fake.pc()), ["Two"]);
+    assert!(!is_due(&bench));
 }
