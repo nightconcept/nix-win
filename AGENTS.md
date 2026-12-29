@@ -5,11 +5,15 @@ The plan and every decision: `~/git/home/docs/plans/nix-win.md`. Read it before 
 
 ## Commands
 
-`just build`, `just test`, `just check` (fmt, clippy with warnings denied, tests). Run `just check` before each commit.
+`just build`, `just test`, `just check` (fmt, clippy with warnings denied, tests, script tests). Run `just check` before each commit.
+`just test-scripts` tests `install.ps1` and `scripts/` with stand-ins, in Windows PowerShell and PowerShell 7. `install.ps1` stays
+ASCII and works in both. `just release-build` makes the files of a release: [docs/releasing.md](docs/releasing.md), which has CI too.
 `just e2e` runs the real nova-nix on `example/` with pinned inputs, and `win-rebuild` with a copy of this PC's Scoop in a
 temporary folder; run it when you change Nix modules, fetching, the plan or how a switch handles apps.
 
 How it fits together, the plan format and how to add a kind: [docs/architecture.md](docs/architecture.md).
+For users: [docs/getting-started.md](docs/getting-started.md), `options.md`, `upstream.md` and `undo.md` beside it. Change them with the options
+and commands they name.
 
 ## Rules
 
