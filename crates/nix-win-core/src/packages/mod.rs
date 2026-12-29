@@ -8,7 +8,7 @@
 //!    ends here.
 //! 3. Keep [`Changes::expected`] with the new generation, for when the run is killed.
 //! 4. [`Packages::apply`] carries them out. Call it without changes too: it also cleans up what a killed
-//!    run left. Keep the [`AppRecord`] it gives in place of the expected one, also when it gives an error.
+//!    run left. Keep the [`AppRecord`] it gives in place of the expected one, also when it gives problems.
 //!
 //! A generation can be applied more than once, and each time adds a record. A rollback needs all that were
 //! made since the older generation was the current one.
@@ -66,6 +66,8 @@ pub struct Packages<'a> {
     /// Looks up an environment variable.
     var: &'a dyn Fn(&str) -> Option<String>,
     scratch: PathBuf,
+    /// Leave every manager alone that isn't in this folder.
+    only_in: Option<PathBuf>,
 }
 
 /// What `apply` would do, and what isn't as declared.
@@ -79,6 +81,7 @@ pub struct Changes {
     npm_later: Option<npm::Desired>,
     /// Managers that can't be read, so nothing of theirs is changed.
     unread: Vec<Problem>,
+    gone: Vec<(Manager, String)>,
 }
 
 impl Changes {
@@ -149,6 +152,12 @@ impl Changes {
             }
             lines.push(line);
         }
+        lines.extend(self.gone.iter().map(|(manager, name)| {
+            format!(
+                "{manager}: {name} was there, and nix-win uninstalled it since. That generation doesn't \
+                 declare it, so nix-win doesn't install it again"
+            )
+        }));
         lines
     }
 
@@ -181,6 +190,29 @@ impl<'a> Packages<'a> {
             windows: SystemApps { runner },
             var,
             scratch: cache.join("packages"),
+            only_in: None,
+        }
+    }
+
+    /// Change nothing of a manager outside of `folder`. Its apps are read all the same.
+    pub fn only_in(self, folder: Option<PathBuf>) -> Self {
+        Self {
+            only_in: folder,
+            ..self
+        }
+    }
+
+    fn may_change(&self, places: &[&Path]) -> bool {
+        let is_in = |folder: &PathBuf| places.iter().all(|place| place.starts_with(folder));
+        self.only_in.as_ref().is_none_or(is_in)
+    }
+
+    /// Clean up what a killed run left behind besides its apps, which `apply` does too.
+    pub fn clean_up(&self) -> Result<()> {
+        let scoop = self.scoop(&[])?;
+        match self.may_change(&[&scoop.setup.config]) {
+            true => scoop.clean_up(),
+            false => Ok(()),
         }
     }
 
@@ -194,6 +226,7 @@ impl<'a> Packages<'a> {
         };
         let mut changes = Changes {
             private_hosts: wanted.private_hosts.clone(),
+            gone: wanted.gone.clone(),
             ..Changes::default()
         };
         if let Some(desired) = &wanted.scoop {
@@ -229,9 +262,9 @@ impl<'a> Packages<'a> {
     }
 
     /// Carry out the changes, and `say` each step before it starts. What fails doesn't stop the rest, and
-    /// the error names every app that isn't as declared. The record is what happened all the same: keep it
-    /// with the generation before you look at the error.
-    pub fn apply(&self, changes: &Changes, say: &dyn Fn(&str)) -> (AppRecord, Result<()>) {
+    /// there is a problem for each app that isn't as declared. The record is what happened all the same:
+    /// keep it with the generation before you look at the problems.
+    pub fn apply(&self, changes: &Changes, say: &dyn Fn(&str)) -> (AppRecord, Vec<Problem>) {
         let mut report = Report {
             problems: changes.unread.clone(),
             ..Report::default()
@@ -242,18 +275,24 @@ impl<'a> Packages<'a> {
         }
         if let Some(plan) = &changes.scoop {
             match self.scoop(&changes.private_hosts) {
+                Ok(scoop) if !self.may_change(&[&scoop.setup.root, &scoop.setup.config]) => {
+                    report.merge(not_changed(Manager::Scoop, plan));
+                }
                 Ok(scoop) => report.merge(scoop.apply(plan, say)),
                 Err(e) => report.problems.push(unusable(Manager::Scoop, &e)),
             }
         }
         if let Some(plan) = &changes.winget {
-            report.merge(self.winget().apply(plan, say));
+            // Its apps are in Windows' own places.
+            report.merge(match &self.only_in {
+                None => self.winget().apply(plan, say),
+                Some(_) => not_changed(Manager::Winget, plan),
+            });
         }
         if !npm_first {
             report.merge(self.apply_npm(changes, say));
         }
-        let outcome = report.outcome();
-        (report.apps, outcome)
+        (report.apps, report.problems)
     }
 
     fn apply_npm(&self, changes: &Changes, say: &dyn Fn(&str)) -> Report {
@@ -263,8 +302,14 @@ impl<'a> Packages<'a> {
         };
         let applied = npm.and_then(|later| {
             let plan = later.as_ref().or(changes.npm.as_ref());
-            plan.map(|plan| Ok(self.npm()?.apply(plan, say)))
-                .transpose()
+            plan.map(|plan| {
+                let npm = self.npm()?;
+                Ok(match self.may_change(&[&npm.program]) {
+                    true => npm.apply(plan, say),
+                    false => not_changed(Manager::Npm, plan),
+                })
+            })
+            .transpose()
         });
         match applied {
             Ok(applied) => applied.unwrap_or_default(),
@@ -334,6 +379,16 @@ impl<'a> Packages<'a> {
         let folders = on_path.into_iter().chain(in_scoop);
         let mut programs = folders.map(|folder| folder.join("npm.cmd"));
         programs.find(|program| program.is_file())
+    }
+}
+
+/// In place of an `apply` that [`Packages::only_in`] forbids.
+fn not_changed(manager: Manager, plan: &Plan) -> Report {
+    let why = anyhow!("NIX_WIN_CACHE is set, so only a manager in that folder is changed");
+    let problem = plan.has_changes().then(|| unusable(manager, &why));
+    Report {
+        problems: plan.problems.iter().cloned().chain(problem).collect(),
+        ..Report::default()
     }
 }
 

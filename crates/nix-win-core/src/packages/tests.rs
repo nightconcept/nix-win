@@ -389,7 +389,7 @@ fn a_manager_that_cannot_be_read_does_not_stop_the_others() {
 
     // Everything fails on this PC, and each app is named.
     let said = RefCell::new(Vec::new());
-    let (record, result) = pc.with(|packages| {
+    let (record, failed) = pc.with(|packages| {
         packages.apply(&changes, &|step| said.borrow_mut().push(step.to_string()))
     });
     assert_eq!(record, AppRecord::default());
@@ -399,7 +399,8 @@ fn a_manager_that_cannot_be_read_does_not_stop_the_others() {
         "{said:?}"
     );
     assert_eq!(said.last().unwrap(), "npm: update t3 1.0.0 -> 2.0.0");
-    let error = result.unwrap_err().to_string();
+    let failed: Vec<_> = failed.iter().map(ToString::to_string).collect();
+    let error = failed.join("\n");
     for part in [told[0], "scoop: one: ", "scoop: old: ", "npm: t3: "] {
         assert!(error.contains(part), "{part} in {error}");
     }
@@ -430,8 +431,8 @@ fn a_dry_run_reports_what_a_stopped_run_left_and_apply_undoes_it() {
     assert_eq!(read("home/.config/scoop/config.json"), config);
     assert!(pc.path(backup).exists());
 
-    let (record, result) = pc.with(|packages| packages.apply(&changes, &|_| {}));
-    result.unwrap();
+    let (record, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+    assert_eq!(failed, []);
     assert_eq!(record, AppRecord::default());
     assert_eq!(read("home/.config/scoop/config.json"), r#"{"proxy":"p"}"#);
     assert!(!pc.path(backup).exists());
@@ -588,8 +589,8 @@ fn npm_comes_with(node: &'static str) {
         changes.expected(),
         record(&[("scoop", node, "maybeAdded"), ("npm", "t3", "unread")])
     );
-    let (record, result) = pc.with(|packages| packages.apply(&changes, &|_| {}));
-    assert!(result.is_err());
+    let (record, failed) = pc.with(|packages| packages.apply(&changes, &|_| {}));
+    assert!(!failed.is_empty());
     // It turns out that t3 was there already.
     assert_eq!(record, added(&[("scoop", node)]));
     let ran = pc.ran.borrow();

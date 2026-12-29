@@ -15,6 +15,8 @@ pub struct Wanted {
     pub(super) winget: Option<winget::Desired>,
     pub(super) npm: Option<npm::Desired>,
     pub(super) private_hosts: Vec<PrivateHost>,
+    /// What a rollback can't bring back, since the older generation doesn't declare it.
+    pub(super) gone: Vec<(Manager, String)>,
 }
 
 #[derive(Deserialize)]
@@ -317,12 +319,15 @@ impl Wanted {
 
     /// The same for a rollback: the only apps to remove are those that nix-win surely installed `since`.
     pub(super) fn going_back(mut self, since: &[AppRecord]) -> Self {
-        let undeclared = |manager, declared: Vec<&str>| {
+        let mut gone = Vec::new();
+        let mut undeclared = |manager, declared: Vec<&str>| {
             let mut since = AppRecord::since(since, manager);
             let is_not =
                 |name: &String| !declared.iter().any(|kept| kept.eq_ignore_ascii_case(name));
             since.ours.retain(is_not);
             since.left.retain(|name, _| is_not(name));
+            let lost = std::mem::take(&mut since.gone).into_iter();
+            gone.extend(lost.filter(is_not).map(|name| (manager, name)));
             since
         };
         let is_any = |since: &Since| *since != Since::default();
@@ -347,6 +352,7 @@ impl Wanted {
             desired.cleanup = npm::Cleanup::None;
             (desired.retired, desired.left) = (since.ours, since.left);
         }
+        self.gone = gone;
         self
     }
 }

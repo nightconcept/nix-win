@@ -258,6 +258,8 @@ pub struct Since {
     pub ours: Vec<String>,
     /// To be left, each with the reason, since it isn't certain that nix-win put them there.
     pub left: BTreeMap<String, String>,
+    /// On the PC before, and nix-win took them away last.
+    pub gone: Vec<String>,
 }
 
 impl AppRecord {
@@ -359,8 +361,8 @@ impl AppRecord {
 
     /// Whose the apps of `manager` are, by `records` in the order they were made.
     ///
-    /// An app whose first change is a removal was there before. One that was last seen missing was installed
-    /// by hand if it is there now. Neither is in the result.
+    /// An app whose first change is a removal was there before, and is only told if it is still gone. One
+    /// that was last seen missing was installed by hand if it is there now, and isn't in the result.
     ///
     /// A winget app is nix-win's only by [`Fate::New`]. What winget itself saw or missed, as in records from
     /// before there was that, settles nothing.
@@ -383,6 +385,9 @@ impl AppRecord {
         let mut since = Since::default();
         for (name, first, last) in first_and_last.into_values() {
             match (first, last) {
+                (Fate::Removed | Fate::MaybeRemoved, Fate::Removed) => {
+                    since.gone.push(name.clone())
+                }
                 (Fate::Removed | Fate::MaybeRemoved, _) | (_, Fate::Removed | Fate::Absent) => {}
                 (Fate::Unread, _)
                 | (_, Fate::MaybeAdded | Fate::MaybeRemoved | Fate::Unread | Fate::Unchanged) => {
@@ -490,6 +495,7 @@ mod tests {
                 ("unread", Added),
                 ("failed", Added),
                 ("lost", Absent),
+                ("was-there-too", Removed),
             ]),
             record(&[("more", Added), ("beside", AddedBeside)]),
         ];
@@ -497,6 +503,7 @@ mod tests {
         let records: Vec<AppRecord> = serde_json::from_str(&kept).unwrap();
         let since = AppRecord::since(&records, Manager::Npm);
         assert_eq!(since.ours, ["done-later", "failed", "more", "new"]);
+        assert_eq!(since.gone, ["gone", "was-there-too"]);
         assert!(
             since
                 .left

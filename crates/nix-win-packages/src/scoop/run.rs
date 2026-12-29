@@ -26,6 +26,12 @@ fn new_version(action: &Action) -> Option<&str> {
 }
 
 impl Scoop<'_> {
+    /// Undo what a killed run left behind besides its apps: a pause in Scoop's config, and a copy of a
+    /// token. `apply` begins with this.
+    pub fn clean_up(&self) -> Result<()> {
+        recover(&self.setup)
+    }
+
     /// Carry out a plan, and `say` each step before it starts.
     ///
     /// Everything is downloaded before the first app changes. An app keeps its installed version, and
@@ -36,7 +42,7 @@ impl Scoop<'_> {
     /// and the next `read` or `apply` tries again.
     pub fn apply(&self, plan: &Plan, say: &dyn Fn(&str)) -> Report {
         let mut report = Report::begin(plan, |change| is_new(plan, change));
-        if let Err(error) = recover(&self.setup) {
+        if let Err(error) = self.clean_up() {
             report.problem(SCOOP, "nothing was changed", &error);
             return report;
         }
