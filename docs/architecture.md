@@ -348,8 +348,13 @@ their entries into a plan.
   Node comes, npm is compared again after Scoop's step, with that Node's npm, and the declared packages are installed there
   in the same run. That is also so in a rollback, and when the other Node comes beside the first: Scoop puts the last one
   first in the Path. The old Node stays, with its packages, when the new one didn't come, and when its packages can't be
-  listed or it has one that wasn't listed. The records tell which packages were there before, so a rollback takes none of
+  listed or it has one that wasn't listed. If they can't be listed at any switch, each ends as partial and says that
+  `scoop uninstall <node>` removes it. When the new Node didn't come, the declared packages are installed and updated in
+  the npm that is there. The records tell which packages were there before, so a rollback takes none of
   those, and names each that a `zap` deleted.
+- **Each npm runs with its own Node first in the Path,** whatever the terminal has there, because the install scripts of a
+  package run the first `node` in it. npm 12 blocks those scripts unless the user's npm settings allow them (`allow-scripts`),
+  and then says that the install worked. nix-win doesn't change that setting.
 - **A failure** doesn't stop the other apps or the settings. The switch ends as partial and names the app, and the next one
   tries again. Until a run did all that a generation asks of the apps, `State::apps_since` keeps the records from before it
   for the next rollback, so an app that couldn't be uninstalled isn't forgotten.

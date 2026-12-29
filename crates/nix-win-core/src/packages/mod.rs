@@ -456,21 +456,20 @@ impl<'a> Packages<'a> {
         npm.apply(plan, say)
     }
 
-    /// The npm that Scoop has just brought. A package that it has and that would be removed wasn't listed
-    /// before the run, so it stays.
+    /// The npm that Scoop has just brought, or the one that is there when it didn't come. A package that it
+    /// has and that would be removed wasn't listed before the run, so it stays.
     fn compare_later(
         &self,
         desired: &npm::Desired,
         nodes: &Nodes,
         say: &dyn Fn(&str),
     ) -> Result<OfNpm> {
-        let program = match &nodes.coming {
-            Some(coming) => self.npm_of_node(coming)?,
+        let coming = nodes.coming.as_ref();
+        let coming = coming.and_then(|node| self.npm_of_node(node).ok());
+        let program = match coming.filter(|npm| npm.is_file()) {
+            Some(program) => program,
             None => self.npm()?.program,
         };
-        if !program.is_file() {
-            bail!("Scoop didn't bring {}", program.display());
-        }
         let plan = self.compare_npm(desired, &program)?.without_removals();
         let left = plan.changes.iter().filter(|change| !change.is_change());
         left.for_each(|change| say(&change.to_string()));

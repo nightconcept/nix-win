@@ -1193,6 +1193,30 @@ fn a_node_whose_packages_cannot_be_listed_stays_and_is_named() {
 }
 
 #[test]
+fn the_npm_that_is_there_is_used_when_the_new_node_does_not_come() {
+    for is_beside in [false, true] {
+        let pc = Pc::with_nodes(&[("nodejs", &["since"])]);
+        pc.write("broken", "");
+        let nodes = if is_beside { &NODES[..] } else { &NODES[1..] };
+        let entries = with_node(&pc, "zap", nodes);
+        let (_, record, failed) = pc.run_all(&entries, Goal::Switch);
+        assert!(failed.iter().any(|why| why.starts_with("scoop: nodejs24")));
+        assert!(
+            !failed.iter().any(|why| why.starts_with("npm")),
+            "{failed:?}"
+        );
+        let all = ["t3 1.0.0", "since 1.0.0", "npm 12.0.0"];
+        assert_eq!(pc.packages_of("nodejs"), all);
+
+        // It was nix-win that brought t3 there.
+        let since = [record];
+        let bare = pc.scoop("none", &["main/nodejs"]);
+        pc.run_all(&bare, Goal::Rollback { since: &since });
+        assert_eq!(pc.packages_of("nodejs"), all[1..]);
+    }
+}
+
+#[test]
 fn a_node_from_elsewhere_is_used_before_one_that_scoop_brings() {
     let pc = Pc::with_nodes(&[]).with_npm();
     let (_, _, failed) = pc.run_all(&with_node(&pc, "none", &["nodejs24"]), Goal::Switch);
