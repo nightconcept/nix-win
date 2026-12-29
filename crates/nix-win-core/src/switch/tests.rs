@@ -19,6 +19,7 @@ use crate::wanted::Want;
 
 mod any_failure;
 mod apps;
+mod apps_story;
 mod edits;
 
 /// A PC, everything a switch works with on it, and the state that was saved last.

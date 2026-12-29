@@ -8,7 +8,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nix_win_system::FoundTask;
 
+use super::apps_story::{AppsStory, Ran};
 use super::*;
+
+/// These found something that none of the first seeds did, before there were apps.
+const FOUND: [u64; 19] = [
+    1_087_861, 3_014_917, 3_018_181, 3_048_188, 4_030_129, 31_005_591, 31_006_956, 31_008_626,
+    31_017_147, 32_000_981, 33_003_000, 33_004_835, 33_005_207, 33_006_125, 33_055_200, 33_064_072,
+    33_086_969, 33_184_089, 33_186_364,
+];
 
 const TARGETS: usize = 24;
 
@@ -739,11 +747,40 @@ struct Story<'a> {
     /// Nothing fails and nobody edits, so nothing may be in a switch's way.
     is_calm: bool,
     finds_more: bool,
+    /// The apps, in the seeds that have some.
+    apps: Option<AppsStory>,
+    /// How many runs got as far as the apps.
+    runs_of_apps: usize,
 }
 
 impl Story<'_> {
     fn note(&self, step: String) {
         self.truth.borrow_mut().steps.push(step);
+    }
+
+    fn begin(&mut self, wanted: &Wanted, target: Target) {
+        self.the_apps_begin(wanted, target.into());
+        let mut truth = self.truth.borrow_mut();
+        truth.begin(&self.bench.fake);
+        truth.asks(wanted);
+    }
+
+    fn the_apps_begin(&mut self, wanted: &Wanted, ran: Ran) {
+        if let Some(apps) = &mut self.apps {
+            apps.begin(&wanted.path, ran);
+        }
+    }
+
+    fn the_apps_ran(&mut self, done: &Result<Done>) {
+        let runs = self.bench.state().runs;
+        let run = (runs.len() > self.runs_of_apps).then(|| runs[runs.len() - 1].generation);
+        self.runs_of_apps = runs.len();
+        if let Some(apps) = &mut self.apps {
+            let said = self.bench.said.borrow();
+            let note = |step| self.truth.borrow_mut().steps.push(step);
+            let checked = apps.ran(&self.bench.apps, &said, run, done, note);
+            checked.unwrap_or_else(|why| panic!("{why}\n{self}"));
+        }
     }
 
     fn others_work(&mut self, what: &str, by_hand: bool, work: impl FnOnce(&Pc)) {
@@ -867,6 +904,11 @@ impl Story<'_> {
 
     // Nobody means anything by it, and nobody is to be told.
     fn time_passes(&mut self, random: &mut Random) {
+        if let Some(apps) = &mut self.apps
+            && let Some(step) = apps.time_passes(&self.bench.apps)
+        {
+            self.note(step);
+        }
         self.bench.administrator.finish_late();
         self.come_and_go();
         for name in ["a", "b"] {
@@ -1110,6 +1152,7 @@ impl Story<'_> {
     fn ran(&mut self, what: &str, done: &Result<Done>) {
         self.bench.meanwhile.0.take();
         self.note(format!("{what}: {done:#?}"));
+        self.the_apps_ran(done);
         self.assert_no_edit_is_made_up(done);
         let mut truth = self.truth.borrow_mut();
         truth.unseen = self.bench.unseen.get();
@@ -1358,8 +1401,7 @@ impl Story<'_> {
 
     // As a user who reads the refusal and then insists.
     fn goes_to(&mut self, wanted: &Wanted, target: Target) -> Done {
-        self.truth.borrow_mut().begin(&self.bench.fake);
-        self.truth.borrow_mut().asks(wanted);
+        self.begin(wanted, target);
         let mut done = self.bench.try_switch(wanted, target, false);
         self.ran(&format!("then to {target:?} {:?}", wanted.path), &done);
         let is_theirs = |why: &anyhow::Error| why.to_string().contains("rename yours or delete");
@@ -1367,14 +1409,12 @@ impl Story<'_> {
             self.others_work("someone deletes theirs", true, |pc| {
                 pc.tasks.delete("\\x\\y\\T").unwrap()
             });
-            self.truth.borrow_mut().begin(&self.bench.fake);
-            self.truth.borrow_mut().asks(wanted);
+            self.begin(wanted, target);
             done = self.bench.try_switch(wanted, target, false);
             self.ran("again", &done);
         }
         if done.is_err() {
-            self.truth.borrow_mut().begin(&self.bench.fake);
-            self.truth.borrow_mut().asks(wanted);
+            self.begin(wanted, target);
             done = self.bench.try_switch(wanted, target, true);
             self.ran("with --force", &done);
         }
@@ -1498,15 +1538,7 @@ fn any_failure_or_kill_leaves_a_pc_that_switches_rolls_back_and_restores() {
             let (from, to) = range.split_once("..").unwrap();
             (from.parse().unwrap()..to.parse().unwrap()).collect()
         }
-        // The last ones found something that none of the first did.
-        Err(_) => (0..300)
-            .chain([1_087_861, 3_014_917, 3_018_181, 3_048_188, 4_030_129])
-            .chain([31_005_591, 31_006_956, 31_008_626, 31_017_147, 32_000_981])
-            .chain([
-                33_184_089, 33_186_364, 33_003_000, 33_004_835, 33_005_207, 33_006_125, 33_055_200,
-                33_064_072, 33_086_969,
-            ])
-            .collect::<Vec<u64>>(),
+        Err(_) => (0..300).chain(FOUND).collect::<Vec<u64>>(),
     };
     let red: Vec<u64> = seeds
         .into_iter()
@@ -1593,6 +1625,9 @@ fn run_seed(seed: u64) {
     let runs = before
         .iter()
         .map(|(name, is)| (name.clone(), Some(is.clone())));
+    // They have random numbers of their own too.
+    let has_apps = seed / 10 % 2 == 1 && !FOUND.contains(&seed);
+    let apps = has_apps.then(|| AppsStory::new(seed, is_calm, &bench.apps));
     let mut story = Story {
         bench: &bench,
         places: settings.values().cloned().collect(),
@@ -1608,12 +1643,17 @@ fn run_seed(seed: u64) {
         comers,
         is_calm,
         finds_more,
+        apps,
+        runs_of_apps: 0,
     };
     // Half of them have nobody else, to see that none of nix-win's own work looks like it.
     let others = random.chance() && !is_calm;
 
     for (name, wanted) in plans {
         let wanted = bench.plan(&name, wanted);
+        if let Some(apps) = &mut story.apps {
+            apps.declare(&bench, &wanted);
+        }
         story.time_passes(random);
         if others {
             story.others_edit(random);
@@ -1647,8 +1687,12 @@ fn run_seed(seed: u64) {
             bench.user.fails.set(false);
             bench.fake.refuse_none();
         }
+        if let Some(apps) = &mut story.apps {
+            apps.goes_wrong(&bench.apps);
+        }
         bench.seen.fail_read_after(reads.filter(|_| !is_calm));
         let (what, done) = if random.below(8) == 0 {
+            story.the_apps_begin(&wanted, Ran::Restore);
             let done = bench.run(|engine, open| engine.restore(open, None));
             ("restore".to_string(), done)
         } else if older {
@@ -1657,12 +1701,14 @@ fn run_seed(seed: u64) {
                 .iter()
                 .find(|w| w.path.ends_with(format!("{}/plan.json", generation.plan)));
             let target = Target::Generation(generation.number);
+            story.the_apps_begin(plan.unwrap(), target.into());
             let done = bench.try_switch(plan.unwrap(), target, force);
             (format!("rollback to {}", generation.number), done)
         } else {
             let own = wanted.settings.iter().map(|want| json!(want.setting));
             let user = wanted.user_registry.iter().map(|value| json!(value));
             let wants: Vec<String> = own.chain(user).map(|s| format!("\n    {s}")).collect();
+            story.the_apps_begin(&wanted, Ran::Switch);
             let done = bench.try_switch(&wanted, Target::Config, force);
             (format!("switch to{}\n ", wants.concat()), done)
         };
@@ -1692,7 +1738,14 @@ fn run_seed(seed: u64) {
         .iter()
         .find(|w| w.path.ends_with(format!("{}/plan.json", older.plan)))
         .unwrap();
-    story.goes_to(wanted, Target::Generation(older.number));
+    let target = Target::Generation(older.number);
+    if let Some(apps) = &mut story.apps {
+        apps.goes_wrong(&bench.apps);
+        story.begin(wanted, target);
+        let done = bench.try_switch(wanted, target, false);
+        story.ran("a first try, where apps can fail", &done);
+    }
+    story.goes_to(wanted, target);
     story.time_passes(random);
     if others {
         story.others_edit(random);
@@ -1700,6 +1753,7 @@ fn run_seed(seed: u64) {
     bench.fake.world().shell.folder_windows = 0;
 
     story.truth.borrow_mut().begin(&bench.fake);
+    story.the_apps_begin(wanted, Ran::Restore);
     let done = bench.restore();
     story.ran("restore", &Ok(done.clone()));
     assert_eq!(done.problems, Vec::<String>::new(), "{story}");

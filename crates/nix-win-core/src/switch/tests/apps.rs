@@ -14,6 +14,7 @@ pub type Installed = BTreeMap<String, String>;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Broken {
     LeavesNothing,
+    DoesItAllTheSame,
 }
 
 #[derive(Debug, Default)]
