@@ -180,6 +180,13 @@ pub struct Installed {
     pub architecture: Option<Architecture>,
 }
 
+impl Installed {
+    /// An install that never got as far as a version, so it can't be needing anything.
+    fn never_came(&self) -> bool {
+        self.version.is_none() && !self.unreadable
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedBucket {
     pub name: String,
@@ -473,8 +480,7 @@ impl Observed {
     ) -> std::result::Result<BTreeSet<String>, String> {
         closure(apps, |key| match self.installed(key) {
             _ if settled(key) => Some(&[]),
-            // An install that never got as far as a version can't be needing anything.
-            Some(app) if app.version.is_some() || app.unreadable => app.depends.as_deref(),
+            Some(app) if !app.never_came() => app.depends.as_deref(),
             _ => Some(&[]),
         })
     }

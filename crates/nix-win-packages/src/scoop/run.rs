@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::compare::list;
 use super::config::{Paused, TokenConfig, recover};
 use super::read::Record;
-use super::{Download, Manifest, Plan, Scoop, cache, is_nightly};
+use super::{Download, Installed, Manifest, Plan, Scoop, app_key, cache, is_nightly};
 use crate::run::{check, run};
 use crate::{Action, Change, Manager, Output, Report};
 
@@ -157,7 +157,8 @@ impl Scoop<'_> {
         report: &mut Report,
     ) {
         let is_uninstall = |change: &&Change| change.action == Action::Uninstall;
-        for change in plan.changes.iter().filter(is_uninstall) {
+        let uninstalls: Vec<_> = plan.changes.iter().filter(is_uninstall).collect();
+        for (at, change) in uninstalls.iter().copied().enumerate() {
             let still_needed = if failed_buckets.is_empty() {
                 plan.observed.needed_by(failed.iter().cloned(), |_| false)
             } else {
@@ -181,8 +182,11 @@ impl Scoop<'_> {
             };
             let with_data = plan.changes.contains(&purge);
             say(&change.to_string());
+            let going: BTreeSet<_> = uninstalls[at + 1..].iter().map(|c| lower(c)).collect();
             let result = self.watch(plan, change, report, || {
-                self.uninstall(&change.name, with_data)
+                self.uninstall(&change.name, with_data, || {
+                    self.refuse_needed(&change.name, plan, &going)
+                })
             });
             if !report.record(change, result) {
                 failed.insert(lower(change));
@@ -263,6 +267,48 @@ impl Scoop<'_> {
         Ok(())
     }
 
+    /// An app that stays can have come to need it after the plan was made, with an update by hand. `going`
+    /// are the apps that this run removes after it.
+    fn refuse_needed(&self, app: &str, plan: &Plan, going: &BTreeSet<String>) -> Result<()> {
+        let app = app.to_ascii_lowercase();
+        let installs = |app: &str| {
+            let mut changes = plan.changes.iter();
+            changes.any(|change| change.is_install() && lower(change) == app)
+        };
+        for other in self.app_folders()? {
+            let key = other.to_ascii_lowercase();
+            if key == app || going.contains(&key) {
+                continue;
+            }
+            let folder = self.setup.app_dir(&other);
+            let seen = plan.observed.installed(&other);
+            // An update that stopped half way leaves no `current`.
+            let version = seen.and_then(|seen| seen.version.as_deref());
+            let manifest = Manifest::installed(&folder.join("current"))
+                .or_else(|| Manifest::installed(&folder.join(version?)));
+            let depends = match manifest {
+                Some(manifest) => manifest.depends,
+                // What the plan would install needs nothing that the plan removes.
+                None if seen.is_some_and(Installed::never_came) || installs(&key) => continue,
+                None => {
+                    bail!("it stays with its data, because it is unknown what {other} needs now")
+                }
+            };
+            for need in &depends {
+                match app_key(need) {
+                    Ok(need) if need != app => {}
+                    Ok(_) => bail!("it stays with its data, because {other} needs it now"),
+                    Err(_) => {
+                        bail!(
+                            "it stays with its data, because it is unknown what {other} needs now"
+                        )
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Scoop exits with 0 after most failures, even when it went back to the old version, so the outcome
     /// is read from the disk.
     fn expect_installed(&self, app: &str, version: &str, output: &Output) -> Result<()> {
@@ -294,7 +340,7 @@ impl Scoop<'_> {
             Action::Install { .. } => self.scoop(&install)?,
             Action::Repair { .. } => self.scoop(&["reset", app])?,
             Action::Reinstall { .. } => {
-                self.uninstall(app, false)?;
+                self.uninstall(app, false, || Ok(()))?;
                 self.scoop(&install)
                     .and_then(|output| {
                         self.expect_installed(app, version, &output)?;
@@ -330,8 +376,10 @@ impl Scoop<'_> {
             .with_context(|| format!("couldn't move the old {} aside", old.display()))
     }
 
-    fn uninstall(&self, app: &str, purge: bool) -> Result<()> {
+    /// `check` is asked last, right before Scoop starts.
+    fn uninstall(&self, app: &str, purge: bool, check: impl FnOnce() -> Result<()>) -> Result<()> {
         self.refuse_busy(app, false)?;
+        check()?;
         let output = if purge {
             self.scoop(&["uninstall", app, "--purge"])?
         } else {
@@ -405,7 +453,7 @@ mod tests {
 
     use super::*;
     use crate::scoop::{
-        App, Architecture, Bucket, Checkout, Cleanup, Desired, Installed, Observed, ObservedBucket,
+        App, Architecture, Bucket, Checkout, Cleanup, Desired, Observed, ObservedBucket,
         PrivateHost, Setup, compare,
     };
     use crate::testing::{Fake, exit, ok};
@@ -873,6 +921,51 @@ mod tests {
             ["scoop: stuck: Scoop didn't uninstall it: ERROR in use"]
         );
         assert_eq!(world.version("a-lib").as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn an_app_that_another_needs_since_the_plan_stays_with_its_data() {
+        const NOW: &str = r#"{"version":"3.0","depends":"main/Extra"}"#;
+        for (app, now) in [
+            ("app", Some(NOW)),
+            ("app", Some("{")),
+            ("app", None),
+            ("by-hand", Some(NOW)),
+            ("by-hand", None),
+        ] {
+            let mut world = World::new();
+            world.bucket("main", REV);
+            world.offer("main", "app", &[]);
+            world.declare("main", "app");
+            world.install("main", "app", "2.0", Some(&[]));
+            world.install("main", "extra", "1.0", Some(&[]));
+            world.install("main", "far", "1.0", Some(&[]));
+            let plan = world.plan();
+            let purges = plan.changes.iter().filter(|c| c.action == Action::Purge);
+            assert_eq!(purges.count(), 2);
+            let needs_far = r#"{"version":"1.0","depends":"far"}"#;
+            let manifest =
+                |app: &str| world.path(&format!("scoop/apps/{app}/current/scoop-manifest.json"));
+            std::fs::write(manifest("extra"), needs_far).unwrap();
+            if app == "by-hand" {
+                install_files(&world.path("scoop"), app, "1.0");
+            }
+            match now {
+                Some(now) => std::fs::write(manifest(app), now).unwrap(),
+                None => std::fs::remove_file(manifest(app)).unwrap(),
+            }
+
+            let (setup, runner) = (world.setup(), &world.runner());
+            let report = Scoop { runner, setup }.apply(&plan, &|_| {});
+            assert!(!runner.lines().concat().contains("'uninstall'"));
+            assert_eq!(report.done, []);
+            let told = lines(&report);
+            assert_eq!(told.len(), 2, "{told:?}");
+            for (line, name) in told.iter().zip(["extra", "far"]) {
+                assert!(line.starts_with(&format!("scoop: {name}: ")), "{line}");
+            }
+            assert!(told[0].contains(app), "{told:?}");
+        }
     }
 
     #[test]

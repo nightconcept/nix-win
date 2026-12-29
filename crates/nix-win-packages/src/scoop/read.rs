@@ -214,7 +214,7 @@ impl Scoop<'_> {
         })
     }
 
-    fn app_folders(&self) -> Result<Vec<String>> {
+    pub(super) fn app_folders(&self) -> Result<Vec<String>> {
         let folder = self.setup.root.join("apps");
         let list = || -> std::io::Result<Vec<String>> {
             let mut names = Vec::new();
