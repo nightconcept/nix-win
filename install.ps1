@@ -16,7 +16,7 @@
     Where the repo is or goes. By default a folder with the repo's name in your profile.
 
 .PARAMETER HostName
-    The name of this PC below windowsConfigurations. By default the name of the computer.
+    The name of this PC below windowsConfigurations. By default the name of the computer, in capitals or not.
 
 .PARAMETER KeySetup
     A PowerShell script in the repo that sets up your keys, such as scripts\keys.ps1. It runs once.
@@ -33,14 +33,14 @@
 param(
     [string]$Flake,
     [string]$Folder,
-    [string]$HostName = $env:COMPUTERNAME,
+    [string]$HostName,
     [string]$KeySetup,
     [switch]$Update
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-# Every exit code is looked at below, whatever a profile sets.
+# With $true, a program that fails would end the script before its message for that step.
 $PSNativeCommandUseErrorActionPreference = $false
 
 # `just release-build` writes these two in the copy that belongs to a release.
@@ -53,6 +53,9 @@ $ScoopInstallerUrl = 'https://raw.githubusercontent.com/ScoopInstaller/Install/e
 $ScoopInstallerSha256 = '4d2e09ddc6deba5268dc8125f5234c16327cc3f39b104172e91fe3838ac9c639'
 
 $ProgramFolder = Join-Path $env:LOCALAPPDATA 'Programs\nix-win'
+$SetupFolder = Join-Path $ProgramFolder 'setup'
+# A run that is killed leaves files here, which the next one must not take for its own.
+$Staging = Join-Path $SetupFolder "run-$([guid]::NewGuid().ToString('N'))"
 $UserEnvironment = 'HKCU:\Environment'
 $MachineEnvironment = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 $VcRuntime = 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64'
@@ -70,6 +73,26 @@ function Test-Administrator {
 function Find-Program([string]$Name) {
     Get-Command $Name -CommandType Application -ErrorAction Ignore |
         Select-Object -First 1 -ExpandProperty Source
+}
+
+function Resolve-Folder([string]$Path) {
+    $whole = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $trimmed = $whole.TrimEnd('\', '/')
+    if ($trimmed.EndsWith(':')) { "$trimmed\" } else { $trimmed }
+}
+
+function Test-MissingOrEmpty([string]$Path) {
+    -not (Test-Path -LiteralPath $Path) -or -not (Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1)
+}
+
+# Windows PowerShell and PowerShell 7 each write another encoding by default.
+function Write-Note([string]$File, [string[]]$Lines) {
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($File))
+    [IO.File]::WriteAllLines($File, $Lines)
+}
+
+function Read-Note([string]$File) {
+    if (Test-Path -LiteralPath $File) { [IO.File]::ReadAllLines($File) }
 }
 
 function Read-SavedPath([string]$Key, [switch]$AsWritten) {
@@ -96,7 +119,10 @@ function Add-ToUserPath([string]$Entry) {
         # As it is written, or a %variable% in it would be lost.
         $old = [string](Read-SavedPath $UserEnvironment -AsWritten)
         $new = (@($old.TrimEnd(';')) + $Entry | Where-Object { $_ }) -join ';'
-        Set-ItemProperty $UserEnvironment -Name Path -Value $new -Type ExpandString
+        # In a value of another kind, a %variable% is only text.
+        $key = Get-Item $UserEnvironment
+        $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { 'ExpandString' }
+        Set-ItemProperty $UserEnvironment -Name Path -Value $new -Type $kind
         Send-EnvironmentChange
     }
     Update-ProcessPath
@@ -109,23 +135,35 @@ function Get-Sha256([string]$File) {
     finally { $stream.Dispose() }
 }
 
-# Puts a download at $File only when it has the hash.
+function Assert-Sha256([string]$File, [string]$Sha256, [string]$What) {
+    $found = Get-Sha256 $File
+    if ($found -ne $Sha256) {
+        Remove-Item -LiteralPath $File
+        throw "$What isn't the expected file, so it was deleted.`n  wanted: $Sha256`n  got:    $found"
+    }
+}
+
 function Save-Download([string]$Url, [string]$Sha256, [string]$File) {
-    $null = New-Item -ItemType Directory -Force (Split-Path $File)
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 'Tls12'
     try {
         # Invoke-WebRequest of Windows PowerShell is many times slower.
-        (New-Object Net.WebClient).DownloadFile($Url, "$File.partial")
+        (New-Object Net.WebClient).DownloadFile($Url, $File)
     } catch {
-        Remove-Item "$File.partial" -ErrorAction Ignore
         throw "The download of $Url failed: $($_.Exception.GetBaseException().Message)`nCheck the network."
     }
-    $found = Get-Sha256 "$File.partial"
-    if ($found -ne $Sha256) {
-        Remove-Item "$File.partial"
-        throw "The download of $Url isn't the expected file, so it was deleted.`n  wanted: $Sha256`n  got:    $found"
+    Assert-Sha256 $File $Sha256 "The download of $Url"
+}
+
+# Windows closes the file when this run ends, however it ends.
+function Enter-Turn {
+    $null = [IO.Directory]::CreateDirectory($SetupFolder)
+    try { [IO.File]::Open((Join-Path $SetupFolder 'lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch {
+        $why = $_.Exception.GetBaseException()
+        # ERROR_SHARING_VIOLATION
+        if ($why.HResult -ne -2147024864) { throw $why }
+        throw 'Another install.ps1 is at work on this PC. Wait until it is done.'
     }
-    Move-Item "$File.partial" $File -Force
 }
 
 function Install-WithWinget([string]$Name, [string]$Id, [scriptblock]$IsHere) {
@@ -139,7 +177,9 @@ function Install-WithWinget([string]$Name, [string]$Id, [scriptblock]$IsHere) {
     $code = $LASTEXITCODE
     Update-ProcessPath
     if (-not (& $IsHere)) {
-        throw "winget didn't install $Name (exit code $code). Its own message is above.`nTo try it by hand: winget install --id $Id --exact"
+        throw ("winget didn't install $Name (exit code $code). Its own message is above.`n" +
+            "If it asks for a restart, restart Windows. If it can't read its sources or doesn't know an option,`n" +
+            "update App Installer in the Microsoft Store. To try it by hand: winget install --id $Id --exact")
     }
 }
 
@@ -148,80 +188,117 @@ function Test-VcRuntime {
     [bool]($found -and $found.PSObject.Properties['Installed'] -and $found.Installed -eq 1)
 }
 
-function Install-Scoop {
-    $root = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }
-    # Is there from the start of the installation to its end.
-    $unfinished = Join-Path $ProgramFolder 'setup\scoop-unfinished.txt'
-    if (Test-Path $unfinished) {
-        if (Test-Path $root) {
-            # Scoop's installer refuses a folder with something in it.
-            $aside = "$root.unfinished-$(Get-Date -Format yyyyMMdd-HHmmss)"
-            Write-Step "The last installation of Scoop didn't finish. Moving what it left to $aside"
-            Move-Item $root $aside
-        }
-        Remove-Item $unfinished
+# In the order of win-rebuild, `Setup::locate` in crates/nix-win-packages/src/scoop/mod.rs.
+function Find-ScoopRoot {
+    if ($env:SCOOP) { return Resolve-Folder $env:SCOOP }
+    $configs = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
+    $file = Join-Path $configs 'scoop\config.json'
+    if (Test-Path -LiteralPath $file) {
+        # The error of the parser is left out: it can quote the file, which may hold a token.
+        $config = try { [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { $null }
+        if ($config -isnot [Management.Automation.PSCustomObject]) { throw "Scoop's settings in $file aren't valid JSON.`nRepair that file." }
+        $root = $config.PSObject.Properties['root_path']
+        if ($root -and $root.Value -is [string] -and $root.Value) { return Resolve-Folder $root.Value }
     }
-    if (Test-Path (Join-Path $root 'apps\scoop\current\bin\scoop.ps1')) { return Write-Step 'Scoop is here already' }
-    if ((Test-Path $root) -and (Get-ChildItem $root -Force | Select-Object -First 1)) {
-        throw "$root has files in it but no Scoop, and Scoop only installs into an empty folder.`nMove that folder away."
+    Resolve-Folder (Join-Path $env:USERPROFILE 'scoop')
+}
+
+function Test-ScoopUsed([string]$Root) {
+    $apps = Join-Path $Root 'apps'
+    $others = if (Test-Path -LiteralPath $apps) { Get-ChildItem -LiteralPath $apps -Force | Where-Object Name -NE 'scoop' }
+    [bool]$others -or -not (Test-MissingOrEmpty (Join-Path $Root 'persist'))
+}
+
+function Install-Scoop {
+    $root = Find-ScoopRoot
+    $program = Join-Path $root 'apps\scoop\current\bin\scoop.ps1'
+    # Is there from the start of an installation to its end: the folder, and whether the installer made it.
+    $note = Join-Path $SetupFolder 'scoop-unfinished.txt'
+    $started, $made = Read-Note $note
+    $isOurs = $started -eq $root
+    # Scoop's installer makes the shim after all of its downloads.
+    $isHalf = $isOurs -and -not (Test-ScoopUsed $root) -and -not (Test-Path -LiteralPath (Join-Path $root 'shims\scoop.ps1'))
+    if ((Test-Path -LiteralPath $program) -and -not $isHalf) {
+        if ($isOurs) { Remove-Item -LiteralPath $note }
+        return Write-Step "Scoop is here already, in $root"
+    }
+    if (-not (Test-MissingOrEmpty $root)) {
+        if (-not $isHalf) {
+            throw "$root has files in it but no working Scoop, and Scoop only installs into an empty folder.`nLook what is in it, and move it away."
+        }
+        if ($made -ne 'made') {
+            throw "The last installation of Scoop didn't finish, and $root was there before it.`nEmpty that folder."
+        }
+        $aside = "$root.unfinished-$(Get-Date -Format yyyyMMdd-HHmmss)"
+        Write-Step "The last installation of Scoop didn't finish. Moving what it left to $aside"
+        [IO.Directory]::Move($root, $aside)
+    }
+    $other = Get-Command scoop -ErrorAction Ignore | Select-Object -First 1
+    if ($other) {
+        throw "There is a scoop command, $($other.Source), but no Scoop in $root.`nSet the variable SCOOP to the folder of your Scoop."
     }
     Write-Step "Installing Scoop in $root"
-    $installer = Join-Path $ProgramFolder 'setup\scoop-installer.ps1'
+    $installer = Join-Path $Staging 'scoop-installer.ps1'
     Save-Download $ScoopInstallerUrl $ScoopInstallerSha256 $installer
-    Set-Content $unfinished $root
+    Write-Note $note $root, $(if (Test-Path -LiteralPath $root) { 'was there' } else { 'made' })
     & (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $installer -ScoopDir $root
     $code = $LASTEXITCODE
-    if ($code -or -not (Test-Path (Join-Path $root 'apps\scoop\current\bin\scoop.ps1'))) {
+    if (Test-MissingOrEmpty $root) { Remove-Item -LiteralPath $note }
+    if ($code -or -not (Test-Path -LiteralPath $program)) {
         throw "Scoop's installer failed (exit code $code). Its own message is above."
     }
-    Remove-Item $unfinished
+    Remove-Item -LiteralPath $note
     Update-ProcessPath
 }
 
 function Get-Flake {
-    if (Test-Path (Join-Path $Folder 'flake.nix')) {
+    if (Test-Path -LiteralPath (Join-Path $Folder 'flake.nix')) {
         return Write-Step "The flake is here already, in $Folder. It stays as it is; update it with git pull"
     }
-    if ((Test-Path $Folder) -and (Get-ChildItem $Folder -Force | Select-Object -First 1)) {
+    if (-not (Test-MissingOrEmpty $Folder)) {
         throw "$Folder has files in it but no flake.nix.`nMove it away, or name another folder with -Folder."
     }
     Write-Step "Cloning $Flake to $Folder"
     # A clone that is stopped leaves its folder, so this one gets its name only at the end.
-    $partial = "$Folder.nix-win-partial"
-    if (Test-Path $partial) { Remove-Item $partial -Recurse -Force }
-    $null = New-Item -ItemType Directory -Force (Split-Path $Folder)
-    # Git for Windows would change the line ends, and with them the files that the config makes.
-    & (Find-Program git) clone --config core.autocrlf=false -- $Flake $partial
-    if ($LASTEXITCODE) {
-        throw "Git couldn't clone the repo. Its own message is above.`nCheck the address and that you may read it."
+    $partial = "$Folder.nix-win-partial-$([guid]::NewGuid().ToString('N'))"
+    $null = [IO.Directory]::CreateDirectory($partial)
+    try {
+        # Git for Windows would change the line ends, and with them the files that the config makes.
+        & (Find-Program git) clone --config core.autocrlf=false -- $Flake $partial
+        if ($LASTEXITCODE) {
+            throw "Git couldn't clone the repo. Its own message is above.`nCheck the address and that you may read it."
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $partial 'flake.nix'))) { throw "The repo at $Flake has no flake.nix at its top." }
+        if (Test-Path -LiteralPath $Folder) { [IO.Directory]::Delete($Folder) }
+        [IO.Directory]::Move($partial, $Folder)
+    } finally {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force -ErrorAction Ignore }
     }
-    if (-not (Test-Path (Join-Path $partial 'flake.nix'))) { throw "The repo at $Flake has no flake.nix at its top." }
-    if (Test-Path $Folder) { [IO.Directory]::Delete($Folder) }
-    Move-Item $partial $Folder
 }
 
 function Invoke-KeySetup {
     $script = Join-Path $Folder $KeySetup
-    if (-not (Test-Path $script -PathType Leaf)) { throw "There is no $script.`nGive the path below the repo with -KeySetup." }
-    $done = Join-Path $ProgramFolder 'setup\keys-done.txt'
-    if ((Get-Content $done -ErrorAction Ignore) -eq $script) {
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "There is no $script.`nGive the path below the repo with -KeySetup." }
+    $done = Join-Path $SetupFolder 'keys-done.txt'
+    if ((Read-Note $done) -eq $script) {
         return Write-Step "The key setup ran already. To repeat it: pwsh -File `"$script`""
     }
     Write-Step "Running the key setup, $script"
-    # Git brings a gpg, which a key setup may need.
-    $tools = Join-Path (Split-Path (Split-Path (Find-Program git))) 'usr\bin'
+    # Git brings a gpg, which a key setup may need. The git in the Path can be a shim in another folder.
+    $tools = [IO.Path]::GetFullPath("$(& (Find-Program git) --exec-path)\..\..\..\usr\bin")
     $path = $env:Path
     $env:Path = "$path;$tools"
-    try { & (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $script }
-    finally { $env:Path = $path }
+    try {
+        if (-not (Find-Program gpg)) { Write-Step 'There is no gpg on this PC, and this Git brings none. Install one if your key setup needs it' }
+        & (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $script
+    } finally { $env:Path = $path }
     if ($LASTEXITCODE) { throw "The key setup failed (exit code $LASTEXITCODE). Its own message is above." }
-    $null = New-Item -ItemType Directory -Force (Split-Path $done)
-    Set-Content $done $script
+    Write-Note $done $script
 }
 
 function Get-ProductVersion([string]$File) {
     $version = $null
-    if ([version]::TryParse((Get-Item $File).VersionInfo.ProductVersion, [ref]$version)) { $version }
+    if ([version]::TryParse((Get-Item -LiteralPath $File).VersionInfo.ProductVersion, [ref]$version)) { $version }
 }
 
 function Find-RunningWinRebuild([string]$Program) {
@@ -239,32 +316,37 @@ function Find-RunningWinRebuild([string]$Program) {
 
 function Install-WinRebuild {
     $program = Join-Path $ProgramFolder 'win-rebuild.exe'
-    if (Test-Path $program) {
+    if (Test-Path -LiteralPath $program) {
         if ((Get-Sha256 $program) -eq $WinRebuildSha256) {
             Add-ToUserPath $ProgramFolder
             return Write-Step "win-rebuild $WinRebuildVersion is here already"
         }
         $installed = Get-ProductVersion $program
         if ($installed -and $installed -gt [version]$WinRebuildVersion) {
+            # Only the file itself says that it is newer, so a setup doesn't start it.
+            if (-not $Update) {
+                throw ("$program says it is version $installed, and this install.ps1 can only check $WinRebuildVersion.`n" +
+                    "Take install.ps1 of the release v$installed, $ReleasePage. If there is none, delete that file.")
+            }
             Add-ToUserPath $ProgramFolder
-            return Write-Step "win-rebuild $installed is here, which is newer than $WinRebuildVersion. It stays"
+            return Write-Step "win-rebuild says it is version $installed, which is newer than $WinRebuildVersion. It stays"
         }
     }
     Write-Step "Installing win-rebuild $WinRebuildVersion in $ProgramFolder"
-    $new = Join-Path $ProgramFolder 'setup\win-rebuild.exe'
+    $new = Join-Path $Staging 'win-rebuild.exe'
     $beside = Join-Path $PSScriptRoot 'win-rebuild.exe'
-    if ((Test-Path $beside) -and (Get-Sha256 $beside) -eq $WinRebuildSha256) {
-        $null = New-Item -ItemType Directory -Force (Split-Path $new)
-        Copy-Item $beside $new -Force
+    if ((Test-Path -LiteralPath $beside) -and (Get-Sha256 $beside) -eq $WinRebuildSha256) {
+        Copy-Item -LiteralPath $beside $new
     } else {
         Save-Download "$ReleasePage/download/v$WinRebuildVersion/win-rebuild.exe" $WinRebuildSha256 $new
     }
     # A switch starts this file once more for its administrator's step, so it has to be the same until the end.
     $running = Find-RunningWinRebuild $program
     if ($running) { throw "win-rebuild is running (process $($running.Id)), so it can't be replaced.`nWait until it is done." }
+    Assert-Sha256 $new $WinRebuildSha256 'The new win-rebuild.exe'
     try {
-        if (Test-Path $program) { [IO.File]::Replace($new, $program, [NullString]::Value) }
-        else { Move-Item $new $program }
+        if (Test-Path -LiteralPath $program) { [IO.File]::Replace($new, $program, [NullString]::Value) }
+        else { [IO.File]::Move($new, $program) }
     } catch {
         throw "$program can't be replaced: $($_.Exception.GetBaseException().Message)`nClose what uses it."
     }
@@ -273,7 +355,8 @@ function Install-WinRebuild {
 
 function Invoke-Switch {
     $program = Join-Path $ProgramFolder 'win-rebuild.exe'
-    $config = "$Folder#$HostName"
+    # Without a name, win-rebuild takes the computer's and doesn't mind capitals.
+    $config = if ($HostName) { "$Folder#$HostName" } else { $Folder }
     Write-Step "Listing what a switch to $config would change. The first time takes some minutes"
     & $program dry-activate --flake $config
     if ($LASTEXITCODE) {
@@ -292,6 +375,34 @@ function Invoke-Switch {
     Write-Step 'Done. Open a new terminal to use the new programs and variables'
 }
 
+# An SSH address needs its user name, such as git@, which is no secret.
+function Assert-NoSecret([string]$Address) {
+    if ($Address -match '^[a-z]:[\\/]|^\\\\|^/[^/]|^\.' -and $Address -notmatch '://') { return }
+    $isPlain = if ($Address -match '://') {
+        $Address -match '^(ssh://[^/\\:@?#%]+@|[a-z][a-z0-9+.-]*://)(\[[0-9a-f:.]+\]|[^/\\:@?#%]*)(:\d*)?(/[^?#]*)?$'
+    } else {
+        $Address -match '^([^/\\:@?#]+@)?[^@?#]*(/[^?#]*)?$' -and $Address -notmatch '^/|^[^/\\@]*:[^@]*@'
+    }
+    if (-not $isPlain) {
+        throw ("The address of the flake has a login, a ? or a # in it. It isn't shown here, since that can be a secret,`n" +
+            'and Git would write it down in the clone. Give the plain address: Git asks for a login.')
+    }
+}
+
+function Resolve-Arguments {
+    Assert-NoSecret $Flake
+    if (-not $Folder) {
+        if ($Flake -notmatch '([^/\\:]+?)(\.git)?[/\\]*$') { throw 'Name the address of your flake with -Flake, or use -Update.' }
+        $script:Folder = Join-Path $env:USERPROFILE $Matches[1]
+    }
+    # Windows PowerShell makes a quote of the last backslash in "C:\my folder\".
+    if ($Folder -match '["#]') { throw 'The folder has a " or a # in it. Write it without a backslash at its end, or name another one.' }
+    $script:Folder = Resolve-Folder $Folder
+    if (Test-Path -LiteralPath (Join-Path $Folder 'flake.nix')) { return }
+    if (-not $Flake) { throw "$Folder has no flake.nix.`nName the address of your flake with -Flake." }
+    if ($Folder.EndsWith('\')) { throw "$Folder is a whole drive.`nName a folder on it with -Folder." }
+}
+
 function Invoke-Setup {
     if (Test-Administrator) {
         throw "This is an administrator's window, and Scoop and your settings belong to you, not to the administrator.`nOpen a normal one. Windows asks for permission where it is needed."
@@ -299,37 +410,36 @@ function Invoke-Setup {
     if (-not $WinRebuildSha256) {
         throw "This install.ps1 is from the source of nix-win and names no win-rebuild.`nTake the one of a release: $ReleasePage"
     }
-    if ($Update) {
+    if (-not $Update) { Resolve-Arguments }
+    $turn = Enter-Turn
+    try {
+        # What a run left that was killed. No other one is at work.
+        Get-ChildItem -LiteralPath $SetupFolder -Filter 'run-*' -Directory | Remove-Item -Recurse -Force -ErrorAction Ignore
+        $null = [IO.Directory]::CreateDirectory($Staging)
+        if ($Update) {
+            Install-WinRebuild
+            return Write-Step 'Done. Open a new terminal if this one does not find win-rebuild'
+        }
+        Update-ProcessPath
+        Install-WithWinget 'PowerShell 7' 'Microsoft.PowerShell' { Find-Program pwsh }
+        Install-WithWinget 'Git' 'Git.Git' { Find-Program git }
+        Install-WithWinget 'the Visual C++ runtime' 'Microsoft.VCRedist.2015+.x64' { Test-VcRuntime }
+        Install-Scoop
+        Get-Flake
+        if ($KeySetup) { Invoke-KeySetup }
         Install-WinRebuild
-        return Write-Step 'Done. Open a new terminal if this one does not find win-rebuild'
+        Invoke-Switch
+    } finally {
+        Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction Ignore
+        $turn.Dispose()
     }
-    if ($Flake -match '^https?://[^/]*@' -or $Flake -match '://[^/@]*:[^/@]*@') {
-        throw "The address of the flake has a login in it, which Git would write down in the clone.`nLeave it out: Git asks for it."
-    }
-    if (-not $Folder) {
-        if ($Flake -notmatch '([^/\\:]+?)(\.git)?[/\\]*$') { throw 'Name the address of your flake with -Flake, or use -Update.' }
-        $script:Folder = Join-Path $env:USERPROFILE $Matches[1]
-    }
-    $script:Folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder)
-    if (-not $Flake -and -not (Test-Path (Join-Path $Folder 'flake.nix'))) {
-        throw "$Folder has no flake.nix.`nName the address of your flake with -Flake."
-    }
-    Update-ProcessPath
-    Install-WithWinget 'PowerShell 7' 'Microsoft.PowerShell' { Find-Program pwsh }
-    Install-WithWinget 'Git' 'Git.Git' { Find-Program git }
-    Install-WithWinget 'the Visual C++ runtime' 'Microsoft.VCRedist.2015+.x64' { Test-VcRuntime }
-    Install-Scoop
-    Get-Flake
-    if ($KeySetup) { Invoke-KeySetup }
-    Install-WinRebuild
-    Invoke-Switch
 }
 
 function Start-Setup {
     try { Invoke-Setup }
     catch {
         $script:ExitCode = 1
-        Write-Host "`nStopped: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "`nStopped: $($_.Exception.GetBaseException().Message)" -ForegroundColor Red
         Write-Host 'Then run the same command again. It skips what is done.'
     }
 }

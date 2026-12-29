@@ -2,7 +2,7 @@
 Tests install.ps1 in the PowerShell that runs this file. Each PC here is a folder of its own with stand-ins for winget,
 Scoop's installer, win-rebuild and every download, and a registry key of its own for the variables.
 #>
-param([Parameter(Mandatory)][string]$WinRebuilds)
+param([Parameter(Mandatory)][string]$WinRebuilds, [int]$Part = 0, [int]$Parts = 1)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -10,10 +10,12 @@ $repo = Split-Path $PSScriptRoot
 $shell = (Get-Process -Id $PID).Path
 # The git.exe that Git puts in the Path. The one below it needs more of the Path than a new PC has.
 $realGit = (Resolve-Path "$(git --exec-path)\..\..\..\cmd\git.exe").Path
-$realPwsh = (Get-Command pwsh.exe -CommandType Application | Select-Object -First 1).Source
+# The first one in the Path can be a shim, which finds nothing with the Path of a new PC.
+$realPwsh = pwsh -NoProfile -Command '(Get-Process -Id $PID).Path'
 $root = Join-Path ([IO.Path]::GetTempPath()) "nix-win-install-$(Get-Random)"
 $registry = "Software\nix-win-test-$(Get-Random)"
 $failures = 0
+$cases = 0
 
 function Assert-That([bool]$IsTrue, [string]$What) {
     if ($IsTrue) { return }
@@ -30,7 +32,6 @@ function Write-File([string]$File, [string]$Text) {
 
 function Get-Hash([string]$File) { (Get-FileHash $File -Algorithm SHA256).Hash.ToLower() }
 
-# Run git on a repo of the test, without the settings of this PC.
 function Invoke-Git([string]$Folder) {
     $env:GIT_CONFIG_GLOBAL = 'NUL'
     & $realGit -C $Folder -c user.name=test -c user.email=test@example.com -c core.autocrlf=false @args
@@ -44,7 +45,6 @@ function New-Pc([string]$Name) {
     foreach ($key in 'user', 'machine') { $null = New-Item "HKCU:\$registry\$Name\$key" -Force }
     Set-ItemProperty "HKCU:\$registry\$Name\user" Path '%SystemRoot%\mine;' -Type ExpandString
 
-    # What each id installs, and the Path that its installer leaves behind.
     Write-File "$pc\start\winget.cmd" (@"
 @echo off
 echo winget %3 %4 %5 %6>>"$pc\log.txt"
@@ -65,16 +65,19 @@ exit /b 0
     Write-File "$pc\scoop-installer.ps1" @"
 param([string]`$ScoopDir)
 Add-Content '$pc\log.txt' 'scoop'
+if (Test-Path '$pc\fail-scoop-early') { exit 1 }
 if (Test-Path `$ScoopDir\*) { 'the folder is not empty'; exit 1 }
 `$null = New-Item -ItemType Directory "`$ScoopDir\apps\scoop\current\bin"
 Set-Content "`$ScoopDir\apps\scoop\current\bin\scoop.ps1" ''
 if (Test-Path '$pc\fail-scoop') { exit 3 }
+`$null = New-Item -ItemType Directory "`$ScoopDir\shims"
+Set-Content "`$ScoopDir\shims\scoop.ps1" ''
 "@
     # As Git for Windows is set up.
     Write-File "$pc\gitconfig" "[core]`n`tautocrlf = true`n"
     Write-File "$pc\repo\flake.nix" "{ }`n"
     Write-File "$pc\repo\scripts\keys.ps1" @"
-Add-Content '$pc\log.txt' "keys `$(`$PSVersionTable.PSVersion.Major) `$(`$env:Path.EndsWith('git\usr\bin'))"
+Add-Content '$pc\log.txt' "keys `$(`$PSVersionTable.PSVersion.Major) `$([bool](Get-Command gpg.exe -ErrorAction Ignore))"
 if (Test-Path '$pc\fail-keys') { exit 4 }
 "@
     Invoke-Git "$pc\repo" init -q
@@ -83,7 +86,6 @@ if (Test-Path '$pc\fail-keys') { exit 4 }
     Copy-Item "$WinRebuilds\0.2.0.exe" "$pc\releases\download\v0.2.0\win-rebuild.exe"
     Copy-Item "$repo\install.ps1" "$pc\install.ps1"
 
-    # install.ps1 itself, with the places of this PC in it.
     Write-File "$pc\run.ps1" @"
 param([string]`$Flake, [string]`$Folder, [string]`$HostName, [string]`$KeySetup, [switch]`$Update)
 . '$pc\install.ps1' @PSBoundParameters
@@ -96,8 +98,9 @@ param([string]`$Flake, [string]`$Folder, [string]`$HostName, [string]`$KeySetup,
 `$MachineEnvironment = 'HKCU:\$registry\$Name\machine'
 `$VcRuntime = 'HKCU:\$registry\$Name\vc'
 function Test-Administrator { Test-Path '$pc\is-administrator' }
-# A win-rebuild whose path Windows hides, for as many looks as the file says.
+# Windows hides the path of a win-rebuild for as many looks as the file says.
 function Get-Process {
+    if (Test-Path '$pc\tamper') { Get-Item "`$ProgramFolder\setup\run-*\win-rebuild.exe" | Add-Content -Value 'other' }
     `$looks = [int](Get-Content '$pc\hidden.txt' -ErrorAction Ignore)
     if (-not `$looks) { return Microsoft.PowerShell.Management\Get-Process @args }
     Set-Content '$pc\hidden.txt' (`$looks - 1)
@@ -110,13 +113,13 @@ exit `$ExitCode
     $pc
 }
 
-# Runs install.ps1 on a PC, with what the user types. Keeps what it says, its exit code and what it started.
-function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [string]$Script = 'run.ps1') {
+function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [string]$Script = 'run.ps1', [string]$Scoop) {
     $set = @{
         Path = "$Pc\start;$env:SystemRoot\System32;$env:SystemRoot"
         USERPROFILE = "$Pc\profile"
         LOCALAPPDATA = "$Pc\profile\AppData\Local"
-        SCOOP = $null
+        SCOOP = $(if ($Scoop) { $Scoop })
+        XDG_CONFIG_HOME = $null
         GIT_CONFIG_GLOBAL = "$Pc\gitconfig"
         STAND_IN = $Pc
     }
@@ -133,7 +136,7 @@ function Invoke-Install([string]$Pc, [string]$Answer, [string[]]$Arguments, [str
     } finally {
         foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
     }
-    $script:log = @(Get-Content "$Pc\log.txt" -ErrorAction Ignore)
+    $script:log = @(Get-Content "$Pc\log.txt" -Encoding UTF8 -ErrorAction Ignore)
 }
 
 function Assert-Log([string[]]$Wanted) {
@@ -141,6 +144,7 @@ function Assert-Log([string[]]$Wanted) {
 }
 
 function Test-Case([string]$Name, [scriptblock]$Test) {
+    if ($script:cases++ % $Parts -ne $Part) { return }
     Write-Host "test: $Name"
     & $Test
 }
@@ -164,26 +168,36 @@ try {
         $path = (Get-Item "HKCU:\$registry\fresh\user").GetValue('Path', '', 'DoNotExpandEnvironmentNames')
         Assert-That ($path -eq "%SystemRoot%\mine;$program") "the user's Path is kept and extended, not '$path'"
         Assert-That ([IO.File]::ReadAllText("$pc\profile\repo\flake.nix") -eq "{ }`n") 'the clone has the line ends of the repo'
+        $left = (Get-ChildItem "$program\setup" | Sort-Object Name).Name -join ' '
+        Assert-That ($left -eq 'keys-done.txt lock') "only the notes of the setup are left, not '$left'"
 
         Invoke-Install $pc '' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"
         Assert-Log "win-rebuild dry-activate --flake $config"
         Assert-Said "win-rebuild switch --flake `"$config`""
+
+        Invoke-Install $pc '' @('-Flake', $address)
+        Assert-Log "win-rebuild dry-activate --flake $pc\profile\repo"
     }
 
     Test-Case 'after a stop at each step the same command goes on' {
         $pc = New-Pc stopped
-        $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri, '-Folder', "$pc\my config", '-HostName', 'desk', '-KeySetup', 'scripts\keys.ps1'
+        # Has what a wildcard would read as another name, and a letter that most code pages lack.
+        $folder = "$pc\my [$([char]0x141)] config"
+        $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri, '-Folder', "$folder/", '-HostName', 'desk', '-KeySetup', 'scripts\keys.ps1'
         $release = "$pc\releases\download\v0.2.0\win-rebuild.exe"
         $keys = 'keys 7 True'
-        $list = "win-rebuild dry-activate --flake $pc\my config#desk"
+        $list = "win-rebuild dry-activate --flake $folder#desk"
+        $someoneElses = "$folder.nix-win-partial\mine.txt"
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($someoneElses))
+        [IO.File]::WriteAllText($someoneElses, 'mine')
 
-        # Each stop is made, seen and taken away. The next run starts with the step that stopped.
+        # The next run starts with the step that stopped.
         $stops = @(
             if ($powershell7) {
                 @{ Fail = 'fail-Microsoft.PowerShell'; Says = "winget didn't install PowerShell 7 (exit code 5)"; Log = $powershell7 }
             }
-            @{ Fail = 'fail-Git.Git'; Says = "winget didn't install Git (exit code 5)"; Log = $powershell7 + $git }
+            @{ Fail = 'fail-Git.Git'; Says = 'If it asks for a restart, restart Windows'; Log = $powershell7 + $git }
             @{ Fail = 'fail-Microsoft.VCRedist.2015+.x64'; Says = "winget didn't install the Visual C++ runtime"; Log = @($git, $runtime) }
             @{ Fail = 'fail-scoop'; Says = "Scoop's installer failed (exit code 3)"; Log = @($runtime, 'scoop') }
             @{ Move = "$pc\repo"; Says = "Git couldn't clone the repo"; Log = @('scoop') }
@@ -196,8 +210,6 @@ try {
             if ($stop['Fail']) { Write-File "$pc\$($stop.Fail)" '' }
             if ($stop['Move']) { Move-Item $stop.Move "$pc\moved" }
             if ($stop['Damage']) { Add-Content $stop.Damage 'more' }
-            # What a clone leaves that was killed.
-            Write-File "$pc\my config.nix-win-partial\flake.nix" 'half'
             Invoke-Install $pc 'yes' $arguments
             Assert-That ($code -eq 1) "exit code 1, not $code"
             Assert-Said $stop.Says
@@ -209,6 +221,8 @@ try {
         }
         $aside = @(Get-Item "$pc\profile\scoop.unfinished-*")
         Assert-That ($aside.Count -eq 1) 'the unfinished Scoop is kept beside the new one'
+        Assert-That ([IO.File]::Exists($someoneElses)) "a folder beside the clone that isn't ours stays"
+        Assert-That (@(Get-ChildItem $pc -Filter 'my *').Count -eq 2) 'a clone that failed leaves nothing'
 
         Write-File "$pc\fail-switch" ''
         Invoke-Install $pc 'yes' $arguments
@@ -217,7 +231,117 @@ try {
         Remove-Item "$pc\fail-switch"
         Invoke-Install $pc 'y' $arguments
         Assert-That ($code -eq 0) "exit code 0, not $code"
-        Assert-Log @($list, "win-rebuild switch --flake $pc\my config#desk")
+        Assert-Log @($list, "win-rebuild switch --flake $folder#desk")
+    }
+
+    Test-Case 'only what a stopped run made of Scoop is moved aside' {
+        $pc = New-Pc scoop
+        $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri
+        $scoop = "$pc\profile\scoop"
+        $note = "$pc\profile\AppData\Local\Programs\nix-win\setup\scoop-unfinished.txt"
+        $stays = {
+            param([string]$Root)
+            Assert-That (Test-Path $Root) "$Root stays"
+            Assert-That (-not (Get-Item "$Root.unfinished-*")) "$Root isn't moved"
+        }
+
+        Write-File "$pc\fail-scoop-early" ''
+        Invoke-Install $pc '' $arguments
+        Assert-Said "Scoop's installer failed (exit code 1)"
+        Assert-That (-not (Test-Path $note)) 'an installer that left nothing leaves no note'
+        Remove-Item "$pc\fail-scoop-early"
+
+        Write-File "$pc\fail-scoop" ''
+        Invoke-Install $pc '' $arguments
+        Remove-Item "$pc\fail-scoop"
+        Write-File "$scoop\persist\vscode\data.txt" 'mine'
+        Invoke-Install $pc '' $arguments
+        Assert-That ($code -eq 0) "exit code 0, not $code"
+        Assert-Said "Scoop is here already, in $scoop"
+        & $stays $scoop
+
+        Write-File $note "$scoop`r`nmade`r`n"
+        Remove-Item "$scoop\apps" -Recurse
+        Invoke-Install $pc '' $arguments
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said 'has files in it but no working Scoop'
+        & $stays $scoop
+
+        Write-File "$pc\other\apps\scoop\current\bin\scoop.ps1" ''
+        Invoke-Install $pc '' $arguments -Scoop "$pc\other\"
+        Assert-That ($code -eq 0) "exit code 0, not $code"
+        & $stays "$pc\other"
+        Assert-That (Test-Path $note) "the note about another folder stays"
+
+        $null = New-Item -ItemType Directory "$pc\empty"
+        Write-File "$pc\fail-scoop" ''
+        Invoke-Install $pc '' $arguments -Scoop "$pc\empty"
+        Remove-Item "$pc\fail-scoop"
+        Invoke-Install $pc '' $arguments -Scoop "$pc\empty"
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said 'Empty that folder'
+        & $stays "$pc\empty"
+    }
+
+    Test-Case 'Scoop is found where its settings say it is' {
+        $pc = New-Pc scoop-settings
+        $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri, '-Folder', "$pc\flake\"
+        $settings = "$pc\profile\.config\scoop\config.json"
+        Write-File "$pc\far\apps\scoop\current\bin\scoop.ps1" ''
+        Write-File $settings (ConvertTo-Json @{ root_path = "$pc\far" })
+        Invoke-Install $pc '' $arguments
+        Assert-That ($code -eq 0) "exit code 0, not $code"
+        Assert-Said "Scoop is here already, in $pc\far"
+        Assert-That ($log -notcontains 'scoop') "Scoop's installer isn't started"
+
+        Write-File $settings '{ "gh_token": "hunter2"'
+        Invoke-Install $pc '' $arguments
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said "aren't valid JSON"
+        Assert-That (-not $said.Contains('hunter2')) "what is in the settings isn't shown"
+
+        # Scoop's own installer does nothing when there is a scoop command, and reports success.
+        Remove-Item $settings
+        Write-File "$pc\start\scoop.cmd" ''
+        Invoke-Install $pc '' $arguments
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said 'Set the variable SCOOP to the folder of your Scoop'
+    }
+
+    Test-Case 'the Path keeps its kind' {
+        $pc = New-Pc path
+        $key = "HKCU:\$registry\path\user"
+        $program = "$pc\profile\AppData\Local\Programs\nix-win"
+        $read = { $item = Get-Item $key; "$($item.GetValueKind('Path')) $($item.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))" }
+        Set-ItemProperty $key Path '%SystemRoot%\literal' -Type String
+        Invoke-Install $pc '' '-Update'
+        Assert-That ((& $read) -eq "String %SystemRoot%\literal;$program") "it is plain text still, not '$(& $read)'"
+        Remove-ItemProperty $key Path
+        Invoke-Install $pc '' '-Update'
+        Assert-That ((& $read) -eq "ExpandString $program") "a new one can have variables, not '$(& $read)'"
+    }
+
+    Test-Case 'one run at a time, and only checked files are put in place' {
+        $pc = New-Pc turns
+        $setup = "$pc\profile\AppData\Local\Programs\nix-win\setup"
+        $program = "$pc\profile\AppData\Local\Programs\nix-win\win-rebuild.exe"
+        Write-File "$setup\run-killed\win-rebuild.exe" 'half'
+        $other = [IO.File]::Open("$setup\lock", 'OpenOrCreate', 'ReadWrite', 'None')
+        try { Invoke-Install $pc '' '-Update' } finally { $other.Dispose() }
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said 'Another install.ps1 is at work'
+        Assert-That (Test-Path "$setup\run-killed") "the other run's files stay"
+
+        Write-File "$pc\tamper" ''
+        Invoke-Install $pc '' '-Update'
+        Remove-Item "$pc\tamper"
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said "The new win-rebuild.exe isn't the expected file"
+        Assert-That (-not (Test-Path $program)) "a file that changed after its check isn't installed"
+
+        Invoke-Install $pc '' '-Update'
+        Assert-That ($code -eq 0) "exit code 0, not $code"
+        Assert-That (-not (Test-Path "$setup\run-*")) 'nothing is left of the killed run'
     }
 
     Test-Case 'an update replaces win-rebuild, but not while it runs and not with an older one' {
@@ -270,8 +394,31 @@ try {
         Copy-Item "$WinRebuilds\0.3.0.exe" $program -Force
         Invoke-Install $pc '' '-Update'
         Assert-That ($code -eq 0) "exit code 0, not $code"
-        Assert-Said 'win-rebuild 0.3.0 is here, which is newer than 0.2.0'
+        Assert-Said 'win-rebuild says it is version 0.3.0, which is newer than 0.2.0'
         Assert-That ((Get-Hash $program) -eq (Get-Hash "$WinRebuilds\0.3.0.exe")) 'the newer one stays'
+
+        Invoke-Install $pc 'yes' @('-Flake', ([Uri]"$pc\repo").AbsoluteUri)
+        Assert-That ($code -eq 1) "exit code 1, not $code"
+        Assert-Said 'Take install.ps1 of the release v0.3.0'
+        Assert-That (-not ($log -like 'win-rebuild *')) "a setup doesn't start one that it can't check"
+    }
+
+    Test-Case 'an address that can have a secret in it is refused without showing it' {
+        . "$repo\install.ps1"
+        $secrets = 'https://me:hunter2@example.invalid/me/repo', 'https://hunter2@example.invalid/me/repo',
+            'https://me:hunt/hunter2@example.invalid/repo', 'https://example.invalid/repo?access_token=hunter2',
+            'https://example.invalid/repo#hunter2', 'ssh://me:hunter2@example.invalid/repo',
+            '//me:hunter2@example.invalid/repo', 'me:hunter2@example.invalid/repo', 'example.invalid/repo?token=hunter2'
+        foreach ($address in $secrets) {
+            $said = try { Assert-NoSecret $address; 'accepted' } catch { "$_" }
+            Assert-That ($said -like '*has a login, a `? or a # in it*' -and $said -notmatch 'hunter2|example\.invalid') "$address is refused, not '$said'"
+        }
+        $plain = '', 'https://example.invalid:3000/me/repo.git', 'ssh://git@example.invalid:22/me/repo',
+            'git@example.invalid:me/repo.git', 'file:///C:/repo', 'D:\a@b\c#\repo', '..\repo'
+        foreach ($address in $plain) {
+            $said = try { Assert-NoSecret $address; 'accepted' } catch { "$_" }
+            Assert-That ($said -eq 'accepted') "'$address' is accepted"
+        }
     }
 
     Test-Case 'what cannot work is refused before anything is installed' {
@@ -285,8 +432,10 @@ try {
         }
         & $refused 'names no win-rebuild' @('-Update') 'install.ps1'
         & $refused 'Name the address of your flake' @()
-        & $refused 'has a login in it' @('-Flake', 'https://me:hunter2@example.com/me/repo')
-        Assert-That (-not $said.Contains('hunter2')) "the password isn't shown"
+        & $refused 'has a login, a ? or a # in it' @('-Flake', 'https://example.invalid/repo?access_token=hunter2')
+        Assert-That (-not $said.Contains('hunter2') -and -not $said.Contains('example.invalid')) "the address isn't shown"
+        & $refused 'Write it without a backslash at its end' @('-Flake', 'https://example.invalid/repo', '-Folder', "$pc\a#b")
+        & $refused 'is a whole drive' @('-Flake', 'https://example.invalid/repo', '-Folder', "$env:SystemDrive\")
         & $refused 'has no flake.nix' @('-Folder', "$pc\nothing")
         Write-File "$pc\is-administrator" ''
         & $refused "This is an administrator's window" @('-Update')
@@ -297,7 +446,7 @@ try {
         Write-File "$pc\profile\scoop\mine.txt" 'mine'
         $arguments = '-Flake', ([Uri]"$pc\repo").AbsoluteUri
         Invoke-Install $pc 'yes' $arguments
-        Assert-Said 'has files in it but no Scoop'
+        Assert-Said 'has files in it but no working Scoop'
         Remove-Item "$pc\profile\scoop" -Recurse
         Invoke-Install $pc 'yes' $arguments
         Assert-Said 'has files in it but no flake.nix'

@@ -1,5 +1,5 @@
 <#
-Tests install.ps1 in Windows PowerShell and in PowerShell 7.
+Tests install.ps1 in Windows PowerShell and in PowerShell 7, in three parts each to save time.
 Only Windows PowerShell can build the stand-ins for win-rebuild.exe, so this runs there.
 #>
 $ErrorActionPreference = 'Stop'
@@ -21,15 +21,18 @@ public static class Program {
 "@
     }
     $runs = foreach ($shell in 'powershell.exe', 'pwsh.exe') {
-        $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install.ps1`" -WinRebuilds `"$folder`""
-        $run = Start-Process $shell $arguments -PassThru -NoNewWindow -RedirectStandardOutput "$folder\$shell.txt" -RedirectStandardError "$folder\$shell.errors.txt"
-        # Without a look at its handle, the exit code is lost.
-        $null = $run.Handle
-        @{ Process = $run; Shell = $shell }
+        foreach ($part in 0..2) {
+            $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install.ps1`" -WinRebuilds `"$folder`" -Part $part -Parts 3"
+            $said = "$folder\$shell-$part"
+            $run = Start-Process $shell $arguments -PassThru -NoNewWindow -RedirectStandardOutput "$said.txt" -RedirectStandardError "$said.errors.txt"
+            # Without a look at its handle, the exit code is lost.
+            $null = $run.Handle
+            @{ Process = $run; Said = $said }
+        }
     }
     foreach ($run in $runs) {
         $run.Process.WaitForExit()
-        Get-Content "$folder\$($run.Shell).txt", "$folder\$($run.Shell).errors.txt"
+        Get-Content "$($run.Said).txt", "$($run.Said).errors.txt"
         if ($run.Process.ExitCode) { $failed = $true }
     }
 } finally {
