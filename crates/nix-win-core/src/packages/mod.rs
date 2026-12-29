@@ -484,15 +484,22 @@ impl<'a> Packages<'a> {
     }
 
     fn npm_at(&self, program: PathBuf) -> Npm<'_> {
+        let mut env = Vec::new();
+        // The scripts of a package run the first `node` in the Path. This terminal may have none there yet,
+        // or another one.
+        if let Some(node) = self.folder_of_node(&program) {
+            let path = (self.var)("PATH").unwrap_or_default();
+            env.push(("PATH".into(), format!("{};{path}", node.display())));
+        }
         // npm writes to its cache also when it only looks.
-        let cache = self.only_in.iter().map(|_| {
+        if self.only_in.is_some() {
             let cache = self.scratch.join("npm-cache").display().to_string();
-            ("npm_config_cache".into(), cache)
-        });
+            env.push(("npm_config_cache".into(), cache));
+        }
         Npm {
             runner: self.runner,
             program,
-            env: cache.collect(),
+            env,
         }
     }
 

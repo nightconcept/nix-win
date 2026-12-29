@@ -152,6 +152,18 @@ impl Packages<'_> {
         Ok(apps.join(node).join("current").join("npm.cmd"))
     }
 
+    /// The folder with the `node.exe` that an npm belongs to. An npm that updated itself is in a folder of
+    /// its own: `bin` in the Node's, which Scoop keeps in `persist`.
+    pub(super) fn folder_of_node(&self, npm: &Path) -> Option<PathBuf> {
+        let near = npm.ancestors().skip(1).take(2).map(Path::to_path_buf);
+        let of_scoop = self.node_of(npm).and_then(|node| {
+            let npm = self.npm_of_node(&node).ok()?;
+            Some(npm.parent()?.to_path_buf())
+        });
+        let mut folders = near.chain(of_scoop);
+        folders.find(|folder| folder.join("node.exe").is_file())
+    }
+
     /// The Node of Scoop's that a file is of.
     pub(super) fn node_of(&self, file: &Path) -> Option<String> {
         let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
