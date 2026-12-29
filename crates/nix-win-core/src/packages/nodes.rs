@@ -168,7 +168,7 @@ impl Packages<'_> {
     }
 
     /// The global folder of an npm, written so that it is known again: with every link followed, and by way
-    /// of `current` in the folders of a Node, since the version there changes with an update.
+    /// of `current` in the version of a Node that this leads to, since that changes with an update.
     pub(super) fn known_folder(&self, npm: &Npm) -> Result<String> {
         Ok(self.known_again(&npm.global_folder()?))
     }
@@ -179,11 +179,11 @@ impl Packages<'_> {
         let apps = self.setup().map(|setup| follow(&setup.root.join("apps")));
         if let Ok(apps) = apps
             && let Ok(inside) = folder.strip_prefix(&apps)
+            && let Some(app) = inside.iter().next()
         {
-            let mut parts = inside.iter();
-            if let (Some(app), Some(_)) = (parts.next(), parts.next()) {
-                let current = apps.join(app).join("current");
-                folder = parts.fold(current, |path, part| path.join(part));
+            let current = apps.join(app).join("current");
+            if let Ok(inside) = folder.strip_prefix(follow(&current)) {
+                folder = inside.iter().fold(current, |path, part| path.join(part));
             }
         }
         let text = folder.display().to_string();

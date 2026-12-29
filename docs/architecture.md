@@ -383,8 +383,8 @@ their entries into a plan.
   gets the records since the older generation, and removes only what nix-win was seen to install in that time.
   For Scoop and npm that is an app that was missing right before its own install ran, by a read that would have
   shown it, and there right after (`AppRecord::note_installed`). For npm the record also has the global folder
-  (`npmFolders`), with links followed and `current` in place of a Node's version. A rollback removes a package only from
-  that folder. It leaves and names a copy in another one, and one whose record has no folder. A package that a change of
+  (`npmFolders`), with links followed and `current` in place of the version of a Node that this leads to. Any other version
+  keeps its own path. A rollback removes a package only from that folder. It leaves and names a copy in another one, and one whose record has no folder. A package that a change of
   Node installed again keeps its owner (`Fate::Moved`). A rollback leaves and names an app of which
   that isn't known, such as after a killed run or a failed read, and one that winget installed beside another.
   It also names each app that a cleanup removed since and that the older generation doesn't declare: nix-win doesn't

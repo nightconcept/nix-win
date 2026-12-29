@@ -1344,14 +1344,40 @@ fn a_package_that_moved_to_another_node_stays_nix_wins() {
     assert_eq!(pc.packages_of("nodejs24"), ["npm 12.0.0"]);
 }
 
+fn link(from: PathBuf, to: PathBuf) {
+    let paths = [from, to].map(|path| path.display().to_string().replace('/', "\\"));
+    let mut mklink = Command::new("cmd");
+    mklink.args(["/d", "/c", "mklink", "/J"]).args(paths);
+    assert!(mklink.output().unwrap().status.success());
+}
+
+#[test]
+fn a_rollback_tells_the_versions_of_one_node_apart() {
+    let pc = Pc::new(&[]).with_npm();
+    let node = "scoop/apps/nodejs";
+    for version in ["22.0.0", "24.0.0"] {
+        pc.write(&format!("{node}/{version}/bin/x"), "");
+    }
+    let current = pc.path(&format!("{node}/current"));
+    link(current, pc.path(&format!("{node}/24.0.0")));
+    let newer = format!("{node}/24.0.0/bin");
+    let since = [pc.npm_in(&newer, added(&[("npm", "since")]))];
+    let lines = || pc.compare(&[], Goal::Rollback { since: &since }).lines();
+    for folder in [newer, format!("{node}/current/bin")] {
+        pc.write("prefix", &folder);
+        assert_eq!(lines(), ["npm: uninstall since"], "{folder}");
+    }
+    // The user's own copy, in the older version that is still there.
+    pc.write("prefix", &format!("{node}/22.0.0/bin"));
+    let told = lines();
+    assert!(
+        told.len() == 1 && told[0].starts_with("npm: leave since: nix-win installed it in "),
+        "{told:?}"
+    );
+}
+
 #[test]
 fn a_global_folder_is_known_again_after_an_update_of_its_node() {
-    let link = |from: PathBuf, to: PathBuf| {
-        let paths = [from, to].map(|path| path.display().to_string().replace('/', "\\"));
-        let mut mklink = Command::new("cmd");
-        mklink.args(["/d", "/c", "mklink", "/J"]).args(paths);
-        assert!(mklink.output().unwrap().status.success());
-    };
     let pc = Pc::new(&[]);
     let folder = |path: &str| pc.with(|packages| packages.known_again(&pc.path(path)));
     let node = "scoop/apps/nodejs";
@@ -1375,6 +1401,7 @@ fn a_global_folder_is_known_again_after_an_update_of_its_node() {
         known.push((persist, own, folder(&format!("{node}/current"))));
     }
     assert_eq!(known[0], known[1]);
+    assert!(folder(&format!("{node}/1.0/own")).ends_with(r"nodejs\1.0\own"));
     let (persist, own, current) = &known[0];
     assert!(persist.ends_with(r"scoop\persist\nodejs\bin"), "{persist}");
     assert!(own.ends_with(r"scoop\apps\nodejs\current\own"), "{own}");
