@@ -10,6 +10,7 @@ test:
 # Tests install.ps1 and the scripts for releases with stand-ins for every download and installer.
 test-scripts:
     sh tests/cargo-test.sh
+    powershell -NoProfile -ExecutionPolicy Bypass -File tests/run.ps1
 
 fmt:
     cargo fmt --all -- --check
