@@ -1,37 +1,56 @@
 #!/bin/sh
-# Runs `cargo test` with the arguments given, and fails unless every test program reached its end.
-#
 # cargo passes on the exit code of a test program. When a virus scanner ends one with exit code 0, cargo
 # takes that for a pass and goes on. This shell keeps only the last 8 bits of a code, so 256 looks like 0 too.
-# So a program passed only if "test result: ok" came after its "Running" line.
+# So a program passed only if the result of the test harness is the last thing it printed: with --nocapture, a
+# test can print such a line too.
 
-{ cargo test "$@" 2>&1; echo "cargo-test-exit $?"; } | {
-    code=1 programs=0 unfinished= current=
+export CARGO_TERM_COLOR=never
+# A process that a test left running keeps the pipe open, so this line is the end and not the closed pipe.
+end="cargo-test-exit-$$"
+{ cargo test "$@" 2>&1; printf '\n%s %s\n' "$end" "$?"; } | {
+    code=1 programs=0 unfinished= current= name= failed=
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
-            "cargo-test-exit "*)
-                code=${line#cargo-test-exit }
-                continue
+            "$end "*)
+                code=${line#"$end "}
+                break
                 ;;
-            # A program that was stopped in the middle of a line has the next one's name behind it.
             *"     Running "*" ("*")"* | *"   Doc-tests "*)
+                case $line in
+                    "     Running "* | "   Doc-tests "*) ;;
+                    # The program before was stopped in the middle of a line.
+                    *) current=$name ;;
+                esac
                 unfinished="$unfinished$current"
-                current="  ${line##*     Running }
+                name="  ${line##*     Running }
 "
+                current=$name
                 programs=$((programs + 1))
                 ;;
-            "test result: ok."*) current= ;;
+            "test result: ok. "[0-9]*" passed; "[0-9]*" failed; "[0-9]*" ignored; "[0-9]*" measured; "[0-9]*" filtered out; finished in "[0-9]*s)
+                current= failed=
+                ;;
+            # rustdoc adds the time of all doc tests after their result.
+            "" | "all doctests ran in "*) ;;
+            "error: test failed"* | "error: doctest failed"*)
+                failed=1
+                current=$name
+                ;;
+            *) current=$name ;;
         esac
         printf '%s\n' "$line"
     done
-    # When a test fails, cargo stops there and has said why.
     if [ "$code" -ne 0 ]; then
         exit "$code"
     fi
+    if [ -n "$failed" ]; then
+        printf '\nerror: a test program failed, with an exit code that looks like 0:\n%s' "$name"
+        exit 1
+    fi
     unfinished="$unfinished$current"
     if [ -n "$unfinished" ]; then
-        printf '\nerror: cargo reports success, but these test programs ended before their result:\n%s' "$unfinished"
-        printf 'Something stopped them, such as a virus scanner. Run this again.\n'
+        printf '\nerror: cargo reports success, but the result was not the last line of these test programs:\n%s' "$unfinished"
+        printf 'Something stopped them, such as a virus scanner, or a process that they left still printed. Run this again.\n'
         exit 1
     fi
     if [ "$programs" -eq 0 ]; then
