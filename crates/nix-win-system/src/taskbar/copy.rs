@@ -14,15 +14,28 @@ pub const EXPLORER: [&str; 2] = [TASKBAR, FUNCTIONS];
 
 // Explorer saves its own pins as it exits, so all the rest comes after that. It comes back whatever
 // fails. Only what the copy has is written: other shortcuts there are someone else's. Copy-Item
-// can't replace a hidden file, such as a desktop.ini, so those are shown first.
+// can't replace a hidden file, such as a desktop.ini, so those are shown first. The list is last:
+// Explorer drops the pins of a list whose links aren't there. What is there now is saved first, so
+// whatever fails later loses nothing.
 const PUT_BACK: &str = r#"
 try {
     $open = 0
     $taskbar = [NixWinTaskbar]::Owner()
     if ($taskbar -ne 0) { $open = Exit-Shell $taskbar }
     if ($open -ne 0) { throw 'close every folder window and run this again; nothing was changed' }
-    & "$env:SystemRoot\System32\reg.exe" import "$PSScriptRoot\Taskband.reg"
-    if ($LASTEXITCODE -ne 0) { throw "the list of the pins couldn't be read back" }
+    $reg = "$env:SystemRoot\System32\reg.exe"
+    $list = "$PSScriptRoot\Taskband.reg"
+    if (-not (Test-Path -LiteralPath $list)) { throw "$list is missing; nothing was changed" }
+    $now = "$PSScriptRoot\Pins before $(Get-Date -Format 'yyyy-MM-dd HH-mm-ss-fff')"
+    $null = New-Item -ItemType Directory $now
+    if (Test-Path -LiteralPath "Registry::$key") {
+        $null = & $reg export $key "$now\Taskband.reg"
+        if ($LASTEXITCODE -ne 0) { throw "couldn't save the pins that you have now; nothing was changed" }
+    }
+    if (Test-Path -LiteralPath $pinned) {
+        Copy-Item -LiteralPath $pinned -Destination "$now\User Pinned" -Recurse -Force
+    }
+    "The pins that you had until now are saved in $now"
     if (Test-Path -LiteralPath $links) {
         $null = New-Item -ItemType Directory -Force $pinned
         $from = (Get-Item -LiteralPath $links).FullName
@@ -34,6 +47,8 @@ try {
         }
         Get-ChildItem -LiteralPath $links | Copy-Item -Destination $pinned -Recurse -Force
     }
+    & $reg import $list
+    if ($LASTEXITCODE -ne 0) { throw "the list of the pins couldn't be read back" }
 } finally {
     Start-Shell
 }
@@ -49,7 +64,8 @@ pub fn files(
     let how = format!(
         "The pins of the taskbar from before nix-win. To get them back in place of those that you\r\n\
          have now, close every folder window, open PowerShell in this folder, not as administrator,\r\n\
-         and run this. It restarts Explorer.\r\n\r\n\
+         and run this. It restarts Explorer, and first saves the pins that you have now in a folder\r\n\
+         beside it.\r\n\r\n\
          powershell -NoProfile -ExecutionPolicy Bypass -File \".\\{SCRIPT}\"\r\n\r\n\
          If it says that something failed, run it again. If no taskbar comes back, run explorer from\r\n\
          Task Manager. If the config has taskbar.pins, take that out and switch first.\r\n"
@@ -57,7 +73,7 @@ pub fn files(
     let mut files = BTreeMap::from([
         ("Taskband.reg".into(), reg_file(key, &original.taskband)),
         ("How to get these pins back.txt".into(), how.into_bytes()),
-        (SCRIPT.into(), script(pinned, explorer).into_bytes()),
+        (SCRIPT.into(), script(key, pinned, explorer).into_bytes()),
     ]);
     for (path, contents) in &original.pinned {
         files.insert(Path::new(LINKS).join(path), contents.0.clone());
@@ -67,7 +83,7 @@ pub fn files(
 
 // Windows PowerShell reads a file as UTF-8 only with the mark at its start. PowerShell also ends a
 // text in single quotes at a curly one.
-fn script(pinned: &Path, explorer: [&str; 2]) -> String {
+fn script(key: &str, pinned: &Path, explorer: [&str; 2]) -> String {
     let mut quoted = String::new();
     for c in pinned.display().to_string().chars() {
         quoted.push(c);
@@ -78,6 +94,7 @@ fn script(pinned: &Path, explorer: [&str; 2]) -> String {
     let text = format!(
         "\u{feff}$ErrorActionPreference = 'Stop'\n\
          $PSNativeCommandUseErrorActionPreference = $false\n\
+         $key = '{key}'\n\
          $pinned = '{quoted}'\n\
          $links = \"$PSScriptRoot\\{LINKS}\"\n\
          {}{PUT_BACK}",
@@ -236,12 +253,14 @@ function Start-Shell {
         }
 
         fn links(&self) -> BTreeMap<PathBuf, String> {
-            use crate::files::{Files, LiveFiles};
-            let links = LiveFiles.list(&self.temp.path().join("pinned")).unwrap();
-            let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
-            links
-                .into_iter()
-                .map(|(path, bytes)| (path, text(bytes)))
+            links_in(&self.temp.path().join("pinned"))
+        }
+
+        /// The folders with what was there before each run.
+        fn saved(&self) -> Vec<PathBuf> {
+            let folder = std::fs::read_dir(self.temp.path().join("copy")).unwrap();
+            let all = folder.map(|entry| entry.unwrap().path());
+            all.filter(|path| path.display().to_string().contains("Pins before "))
                 .collect()
         }
 
@@ -253,6 +272,13 @@ function Start-Shell {
                 .trim()
                 .to_string()
         }
+    }
+
+    fn links_in(folder: &Path) -> BTreeMap<PathBuf, String> {
+        use crate::files::{Files, LiveFiles};
+        let links = LiveFiles.list(folder).unwrap().into_iter();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        links.map(|(path, bytes)| (path, text(bytes))).collect()
     }
 
     fn original(links: &[&str]) -> TaskbarState {
@@ -316,7 +342,8 @@ function Start-Shell {
             let hidden = bench.temp.path().join("pinned\\TaskBar\\desktop.ini");
             let hide = ["+h", "+s", hidden.to_str().unwrap()];
             Tools::default().run("attrib.exe", &hide).unwrap();
-            let mut wanted = bench.links();
+            let before = bench.links();
+            let mut wanted = before.clone();
             wanted.extend(links.map(|link| (link.into(), "of before".into())));
             bench.copy(&original, 0);
             // Someone has a link open. Once they don't, the same again does it.
@@ -326,10 +353,13 @@ function Start-Shell {
             let done = bench.run(powershell);
             assert!(!done.status.success(), "{}", shown(&done));
             assert!(!shown(&done).contains("are back"));
-            assert_eq!(bench.starts(), "1 2");
+            assert_eq!(bench.starts(), "9");
+            // The hidden file too.
+            assert_eq!(links_in(&bench.saved()[0].join(LINKS)), before);
             drop(open);
             let done = bench.run(powershell);
             assert!(done.status.success(), "{}", shown(&done));
+            assert_eq!(bench.starts(), "9\r\n1 2");
             assert_is_back(&bench, original, wanted);
         });
     }
@@ -362,14 +392,29 @@ function Start-Shell {
             assert_eq!(bench.get("", "Favorites"), Some(RawValue::binary(&[7])));
             assert_eq!((bench.links(), bench.starts()), (before, "7".into()));
 
-            // Without the list no link is written.
+            // Nothing changes either where the list is missing.
             let bench = Bench::new();
             let before = bench.links();
             bench.copy(&original, 0);
-            std::fs::remove_file(bench.temp.path().join("copy\\Taskband.reg")).unwrap();
+            let list = bench.temp.path().join("copy\\Taskband.reg");
+            std::fs::remove_file(&list).unwrap();
             let done = bench.run(powershell);
             assert!(!done.status.success(), "{}", shown(&done));
-            assert_eq!((bench.links(), bench.starts()), (before, "9".into()));
+            assert_eq!(
+                (bench.links(), bench.starts()),
+                (before.clone(), "9".into())
+            );
+            assert!(bench.saved().is_empty());
+
+            // Windows can't read the list, and what was there is saved.
+            std::fs::write(&list, "no list").unwrap();
+            let done = bench.run(powershell);
+            assert!(!done.status.success(), "{}", shown(&done));
+            assert!(!shown(&done).contains("are back"));
+            let saved = bench.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(links_in(&saved[0].join(LINKS)), before);
+            assert!(saved[0].join("Taskband.reg").is_file());
         });
     }
 }
