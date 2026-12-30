@@ -25,7 +25,7 @@ const FOUND_WITH_APPS: [u64; 8] = [
 ];
 
 /// The same of those with more of the desktop.
-const FOUND_WITH_THE_DESKTOP: [u64; 3] = [541, 33_928_673, 33_977_632];
+const FOUND_WITH_THE_DESKTOP: [u64; 4] = [541, 33_928_673, 33_977_632, 34_036_785];
 
 const TARGETS: usize = 24;
 
@@ -569,6 +569,8 @@ struct Truth {
     mine: BTreeMap<String, Mine>,
     /// The things that someone else wrote and nix-win didn't since.
     by_hand: BTreeSet<String>,
+    /// The startup entries that nix-win turned on, also when Windows noted a time beside that since.
+    turned_on: BTreeSet<String>,
     /// What this run wrote after anyone else.
     written: BTreeSet<String>,
     /// What nix-win said that it leaves.
@@ -695,6 +697,7 @@ impl Truth {
                 self.mine.remove(&name);
             }
             self.unseen_edits.remove(&name);
+            self.turned_on.remove(&name);
             let is_replaced = self.replaced.iter().any(|(of, _)| *of == name);
             let is_back = self.ours.get(&name).is_some_and(|of| *of == [is.clone()]);
             // Whoever replaces an edit may say that it was the original.
@@ -752,12 +755,13 @@ impl Truth {
     /// Someone else does something now. With `by_hand` they mean it.
     fn others_work(&mut self, fake: &FakePc, what: &str, by_hand: bool, work: impl FnOnce()) {
         self.nix_win_worked(fake);
-        let turned_on = turned_on_by_nix_win(fake);
+        self.turned_on.extend(turned_on_by_nix_win(fake));
         work();
         self.look_at_the_pins(fake);
         let now = atoms(fake);
         for (name, was, is) in changed(&self.last, &now) {
             self.steps.push(format!("{what}: {name} is {is:?}"));
+            let was_turned_on = self.turned_on.remove(&name);
             self.written.remove(&name);
             self.may_be_unseen(&name, was.clone());
             // It is an edit only where nix-win has something. An entry that it made is on without a
@@ -802,7 +806,7 @@ impl Truth {
             }
             // It was on before nix-win too, so to `atoms` that was back. If the config then asks for
             // off, an undo turns it on, and otherwise it is left off.
-            if !self.ours.contains_key(&name) && turned_on.contains(&name) {
+            if !self.ours.contains_key(&name) && was_turned_on {
                 self.ours.insert(name, vec![was, is]);
                 continue;
             }
@@ -1643,6 +1647,7 @@ impl Story<'_> {
         truth.too_late.clear();
         truth.by_hand.retain(|name| !written.contains(name));
         truth.is_running = false;
+        truth.turned_on.retain(|name| self.is_held(name));
         // What the user's part wrote is known even when the administrator's step told no end.
         let is_known = |name: &String| {
             let is_users = done.is_ok() && name.starts_with("hkcu");
