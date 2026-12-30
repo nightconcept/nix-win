@@ -13,7 +13,8 @@ const LINKS: &str = "User Pinned";
 pub const EXPLORER: [&str; 2] = [TASKBAR, FUNCTIONS];
 
 // Explorer saves its own pins as it exits, so all the rest comes after that. It comes back whatever
-// fails. Only what the copy has is written: other shortcuts there are someone else's.
+// fails. Only what the copy has is written: other shortcuts there are someone else's. Copy-Item
+// can't replace a hidden file, such as a desktop.ini, so those are shown first.
 const PUT_BACK: &str = r#"
 try {
     $open = 0
@@ -24,6 +25,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "the list of the pins couldn't be read back" }
     if (Test-Path -LiteralPath $links) {
         $null = New-Item -ItemType Directory -Force $pinned
+        $from = (Get-Item -LiteralPath $links).FullName
+        foreach ($link in Get-ChildItem -LiteralPath $from -Recurse -File) {
+            $there = $pinned + $link.FullName.Substring($from.Length)
+            if (Test-Path -LiteralPath $there) {
+                (Get-Item -LiteralPath $there -Force).Attributes = 'Normal'
+            }
+        }
         Get-ChildItem -LiteralPath $links | Copy-Item -Destination $pinned -Recurse -Force
     }
 } finally {
@@ -57,13 +65,20 @@ pub fn files(
     files
 }
 
-// Windows PowerShell reads a file as UTF-8 only with the mark at its start.
+// Windows PowerShell reads a file as UTF-8 only with the mark at its start. PowerShell also ends a
+// text in single quotes at a curly one.
 fn script(pinned: &Path, explorer: [&str; 2]) -> String {
-    let pinned = pinned.display().to_string().replace('\'', "''");
+    let mut quoted = String::new();
+    for c in pinned.display().to_string().chars() {
+        quoted.push(c);
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+    }
     let text = format!(
         "\u{feff}$ErrorActionPreference = 'Stop'\n\
          $PSNativeCommandUseErrorActionPreference = $false\n\
-         $pinned = '{pinned}'\n\
+         $pinned = '{quoted}'\n\
          $links = \"$PSScriptRoot\\{LINKS}\"\n\
          {}{PUT_BACK}",
         explorer.concat()
@@ -150,7 +165,7 @@ function Start-Shell {
         fn new() -> Self {
             // A place whose name PowerShell could take for something else.
             let temp = tempfile::Builder::new()
-                .prefix("nix-win-test-it's [é] ")
+                .prefix("nix-win-test-it's O’B‘r‚i‛en [é] ")
                 .tempdir()
                 .unwrap();
             let name = temp.path().file_name().unwrap().to_string_lossy();
@@ -293,9 +308,14 @@ function Start-Shell {
             let bench = Bench::new();
             let links = [
                 "TaskBar\\Firefox.lnk",
+                "TaskBar\\desktop.ini",
                 "ImplicitAppShortcuts\\a1\\Notes.lnk",
             ];
             let original = original(&links);
+            bench.write(Path::new("pinned\\TaskBar\\desktop.ini"), b"of the user");
+            let hidden = bench.temp.path().join("pinned\\TaskBar\\desktop.ini");
+            let hide = ["+h", "+s", hidden.to_str().unwrap()];
+            Tools::default().run("attrib.exe", &hide).unwrap();
             let mut wanted = bench.links();
             wanted.extend(links.map(|link| (link.into(), "of before".into())));
             bench.copy(&original, 0);
